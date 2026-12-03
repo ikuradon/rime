@@ -7,7 +7,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import { createKit, pair, recover, register, replaceKit } from "../e2e-i6/browser.mjs";
-import { stage, test } from "../e2e-i6/flow.mjs";
+import { requestSignature, stage, test, verifySignature } from "../e2e-i6/flow.mjs";
 import { kitOrigin, webOrigin } from "../e2e-i6/server.mjs";
 import { beginAndRevoke } from "./hold-support.mjs";
 import { readDeviceSecret, storage, writer } from "./writer.mjs";
@@ -40,6 +40,25 @@ async function openKit(page, file) {
   await expect(page.getByRole("heading", { name: "権限ログの復旧" })).toBeVisible();
 }
 
+async function oldPermissionStopped(server, client, paired, publicKey) {
+  const previous = server.latest(client.key).job;
+  const request = await client.sign("F9 does not carry the previous permission");
+  await expect
+    .poll(async () => {
+      const job = server.latest(client.key);
+      if (job.job === previous) return client.count(request.id) > 0;
+      if (job.state === "queued") {
+        await paired.deliver(job);
+        return false;
+      }
+      return ["awaiting_approval", "completed"].includes(job.state) || client.count(request.id) > 0;
+    })
+    .toBe(true);
+  expect(client.verified(request.id, request.draft, publicKey)).toBe(false);
+  const latest = server.latest(client.key);
+  if (latest.job !== previous) expect(latest.signed).toBe(0);
+}
+
 test.use({ protocol: "shared" });
 
 test("a kit repairs a stopped log through a new browser within the fixed round", async ({
@@ -63,6 +82,15 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
   const originalKeys = server.keys();
   try {
     const account = await author.account();
+    const userKey = originalKeys.find(({ purpose }) => purpose === "user").key;
+    const existingClient = await stage("verify that the old approval signs before X", async () => {
+      await owner.ready(author.key);
+      const client = await world.connect(owner);
+      const { request, job } = await requestSignature(server, client, "permission before X");
+      await owner.deliver(job);
+      await verifySignature(server, client, request, userKey, author.key);
+      return client;
+    });
     await stage("publish the membership with both kits", async () => {
       await expect
         .poll(
@@ -303,6 +331,9 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
         await paired.page.goto(`${webOrigin}/devices`);
         await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        const pairedKey = db.devices().find(({ name }) => name === "Paired browser").key;
+        await paired.ready(pairedKey);
+        await oldPermissionStopped(server, existingClient, paired, userKey);
         await shoot(paired.page, "paired-resumed", pictures);
       },
     );

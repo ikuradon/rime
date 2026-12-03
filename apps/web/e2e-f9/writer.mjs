@@ -4,18 +4,21 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
 import { webOrigin } from "../e2e-i6/server.mjs";
 
-const pkg = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
-let loaded;
+const currentWasm = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
+const modules = new Map();
 
-async function wasm() {
-  if (loaded) return loaded;
+async function wasm(directory) {
+  const pkg = directory === undefined ? currentWasm : pathToFileURL(`${directory}/`);
+  const loaded = modules.get(pkg.href);
+  if (loaded !== undefined) return loaded;
   const module = await import(new URL("rime_wasm.js", pkg).href);
   module.initSync({ module: readFileSync(new URL("rime_wasm_bg.wasm", pkg)) });
-  loaded = module;
+  modules.set(pkg.href, module);
   return module;
 }
 
@@ -51,8 +54,8 @@ export function readDeviceSecret(page) {
   });
 }
 
-export async function writer(secret) {
-  const module = await wasm();
+export async function writer(secret, wasmDirectory) {
+  const module = await wasm(wasmDirectory);
   const key = module.DeviceKey.open(Uint8Array.from(secret));
   const base = Number(process.env["RIME_I6_C3_PORT_BASE"]);
   async function call(method, target, body) {
@@ -85,7 +88,7 @@ export async function writer(secret) {
       return (await call("GET", "/v1/devices")).account_id;
     },
     /** 現在の head の後に、印のある記録を一件書く。 */
-    async appendMarked(plaintext) {
+    async appendMarked(plaintext, rules = currentSyncRules().rules_id) {
       const account = await this.account();
       const { wraps } = await call("GET", "/v1/sync/keys/self");
       const epochKeys = module.openWrap(key, account, wraps.at(-1));
@@ -98,7 +101,7 @@ export async function writer(secret) {
             after: head,
             created_at: Math.floor(Date.now() / 1000),
             unique_tags: [],
-            rules_id: currentSyncRules().rules_id,
+            rules_id: rules,
           },
           plaintext,
         );
@@ -195,6 +198,17 @@ export function holdFixture(server) {
           "SELECT purpose, hex(pair_id) AS pair FROM enrollments WHERE recipient = unhex(?) AND phase = 'active' ORDER BY purpose",
         )
         .all(key);
+    },
+    // Preserve the real enrollment and provenance. Set its effective head to the fixture's X.
+    placeEnrollmentsAt(account, head, recipients) {
+      const update = main.prepare(`UPDATE enrollments
+         SET member_activation_seq = ?, member_activation_hash = unhex(?),
+             member_activation_version = (SELECT version FROM counters WHERE kind = 2 AND subject = unhex(?))
+         WHERE account_id = unhex(?) AND recipient = unhex(?) AND kind = 'reshare'
+           AND member_activation_seq IS NOT NULL`);
+      return recipients.map(
+        (key) => update.run(head.seq, head.hash, account, account, key).changes,
+      );
     },
     /** 公開 intent が残っている（段階 U）。 */
     pending() {

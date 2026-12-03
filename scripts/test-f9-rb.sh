@@ -25,6 +25,35 @@ cargo build -p rime-server --locked
 just build-wasm
 pnpm --filter @rime/web exec vp build
 pnpm --filter @rime/kit exec vp build
+node apps/web/scripts/check-ui-harness.mjs
+writer_markers='appendMarked|injected publication failure|injected reconciliation failure|expected a published log head'
+if grep -rEl "$writer_markers" "$RIME_WEB_BUILD_DIR" "$RIME_KIT_BUILD_DIR"; then
+  echo 'The F9 test writer or fault injection is present in a product build' >&2
+  exit 1
+else
+  result=$?
+  if ((result != 1)); then exit "$result"; fi
+fi
+
+# Use an R-c1-era release with the same store schema and the previous rules catalog.
+# Keep the archived sources and build outputs inside this worktree's target directory.
+previous_revision=c6771dd2accf3c052be5219e2c6b7058dcce69b9
+previous_source="$PWD/target/f9-rb/previous-source"
+previous_target="$PWD/target/f9-rb/previous-build"
+if [[ ! -f "$previous_source/Cargo.toml" ]]; then
+  mkdir -p "$previous_source"
+  git archive "$previous_revision" | tar -x -C "$previous_source"
+fi
+CARGO_TARGET_DIR="$previous_target" cargo build --manifest-path "$previous_source/Cargo.toml" -p rime-server --locked
+export RIME_F9_PREVIOUS_KIT="$PWD/target/f9-rb/previous-kit"
+(
+  cd "$previous_source"
+  pnpm install --frozen-lockfile
+  CARGO_TARGET_DIR="$previous_target" wasm-pack build crates/rime-wasm --target web --release --locked
+  RIME_KIT_BUILD_DIR="$RIME_F9_PREVIOUS_KIT" pnpm --filter @rime/kit exec vp build
+)
+export RIME_F9_PREVIOUS_SERVER="$previous_target/debug/rime-server"
+export RIME_F9_PREVIOUS_WASM="$previous_source/crates/rime-wasm/pkg"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/f9-rb/tls.XXXXXX")"
 export RIME_C3_TLS

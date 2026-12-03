@@ -42,7 +42,10 @@ export async function kitPage(world, file) {
  * 呼び出し側は `close` で片付ける。
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- setup and failed-setup cleanup own the same fixtures
-export async function incident(world, { reservedKits = 0 } = {}) {
+export async function incident(
+  world,
+  { reservedKits = 0, reserveAfterX = false, writeIncident = writeMarkedIncident } = {},
+) {
   const { server } = world;
   const owner = await world.newDevice();
   const first = server.kitPath("first.rime");
@@ -80,11 +83,7 @@ export async function incident(world, { reservedKits = 0 } = {}) {
         return key;
       });
     expect(spares).toHaveLength(reservedKits);
-    for (const key of spares) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- each kit has its own reservation
-      const reply = await author.call("POST", `/v1/devices/${key}/revoke`, {});
-      expect(reply.state).toBe("revocation_pending");
-    }
+    if (!reserveAfterX) await reserveKits(author, spares);
     await stage("publish the membership with the kits", async () => {
       await expect
         .poll(
@@ -97,9 +96,9 @@ export async function incident(world, { reservedKits = 0 } = {}) {
         .toBe(true);
     });
     await stage("a test-only writer records X and a later entry", async () => {
-      await author.appendMarked(Uint8Array.of(0x7b));
-      await author.appendMarked(Uint8Array.of(0x7b));
+      await writeIncident(author, owner.page);
     });
+    if (reserveAfterX) await reserveKits(author, spares);
   } catch (error) {
     close();
     throw error;
@@ -107,9 +106,22 @@ export async function incident(world, { reservedKits = 0 } = {}) {
   return { account, first, second, spares, db, fixture, close };
 }
 
+async function writeMarkedIncident(author) {
+  await author.appendMarked(Uint8Array.of(0x7b));
+  await author.appendMarked(Uint8Array.of(0x7b));
+}
+
+async function reserveKits(author, spares) {
+  for (const key of spares) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each kit has its own reservation
+    const reply = await author.call("POST", `/v1/devices/${key}/revoke`, {});
+    expect(reply.state).toBe("revocation_pending");
+  }
+}
+
 /** 最初のキットが回を始め、同意の後に失効を確定する（N を開く前）。 */
-export async function beginAndRevoke(world, file) {
-  const used = await world.kitPage();
+export async function beginAndRevoke(world, file, page) {
+  const used = page ?? (await world.kitPage());
   await stage("the first kit begins and revokes after consent", async () => {
     await used.goto(kitOrigin);
     await used.getByLabel("復旧キットのファイル").setInputFiles(file);
