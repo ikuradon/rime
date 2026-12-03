@@ -38,6 +38,14 @@ test("a same-series log with old marks is diagnosed again after the server relea
         expect(knownSyncRules(previous.rules_id)?.series).toBe(current.series);
         await historical.appendMarked(Uint8Array.of(0x7b), previous.rules_id);
         await historical.appendMarked(Uint8Array.of(0x7b), previous.rules_id);
+        const { head } = await historical.call("GET", "/v1/sync/records/after/0");
+        // No repair round exists yet. The stale writer is rejected by the deployed rule.
+        await world.server.restart("shared");
+        await expect(
+          historical.appendMarked(Uint8Array.of(0x7b), previous.rules_id),
+        ).rejects.toThrow("POST /v1/sync/records: 409");
+        expect((await historical.call("GET", "/v1/sync/records/after/0")).head).toEqual(head);
+        await world.server.restart("shared", oldServer);
       } finally {
         historical.free();
       }
