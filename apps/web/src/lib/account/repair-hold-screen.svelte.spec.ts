@@ -169,9 +169,22 @@ test("(1) a held round replaced before the cancellation is shown again and not c
   expect(kit.cancel).not.toHaveBeenCalled();
 });
 
+test("asks again when the cancellation inquiry changes the same round's hold status", async () => {
+  const { kit, typed } = fakeKit({
+    begin: () => Promise.resolve(other(heldFound)),
+    discover: () => Promise.resolve({ ...heldFound, round: roundUntil(NOW + 1800), held: false }),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await screen.findByText(repairInProgress(2));
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(repairOccupied(2))).toBeTruthy();
+  expect(kit.cancel).not.toHaveBeenCalled();
+});
+
 test("(1) a refused cancellation says so without guessing, and an unverified kit is not invited to restart", async () => {
   let refuse = true;
-  const { typed } = fakeKit({
+  const { kit, typed } = fakeKit({
     begin: () => Promise.resolve(other({ ...heldFound, outside: false })),
     discover: () => Promise.resolve({ ...heldFound, outside: false }),
     cancel: () => (refuse ? Promise.reject(new ApiFailure("forbidden", 403)) : Promise.resolve()),
@@ -192,6 +205,7 @@ test("(1) a refused cancellation says so without guessing, and an unverified kit
   });
   await fireEvent.click(cancel);
   expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+  expect(kit.canRestart).toHaveBeenCalledExactlyOnceWith(false);
   expect(screen.queryByText(REPAIR_CANCELLED_RESTART)).toBeNull();
   expect(screen.queryByRole("button", { name: "このキットで復旧を始める" })).toBeNull();
 });

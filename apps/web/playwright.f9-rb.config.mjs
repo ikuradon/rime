@@ -9,7 +9,7 @@ export default defineConfig({
   workers: 1,
   forbidOnly: true,
   retries: 0,
-  reporter: [["list"]],
+  reporter: [["list"], ["./e2e-f9/diagnostics.mjs"]],
   use: {
     browserName: "chromium",
     channel: "chromium",

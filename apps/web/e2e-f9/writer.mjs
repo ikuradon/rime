@@ -4,18 +4,20 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
-import { webOrigin } from "../e2e-i6/server.mjs";
 
-const pkg = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
-let loaded;
+const currentWasm = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
+const modules = new Map();
 
-async function wasm() {
-  if (loaded) return loaded;
+async function wasm(directory) {
+  const pkg = directory === undefined ? currentWasm : pathToFileURL(`${directory}/`);
+  const loaded = modules.get(pkg.href);
+  if (loaded !== undefined) return loaded;
   const module = await import(new URL("rime_wasm.js", pkg).href);
   module.initSync({ module: readFileSync(new URL("rime_wasm_bg.wasm", pkg)) });
-  loaded = module;
+  modules.set(pkg.href, module);
   return module;
 }
 
@@ -51,15 +53,17 @@ export function readDeviceSecret(page) {
   });
 }
 
-export async function writer(secret) {
-  const module = await wasm();
+export async function writer(secret, wasmDirectory, stagingOrigin) {
+  const module = await wasm(wasmDirectory);
   const key = module.DeviceKey.open(Uint8Array.from(secret));
   const base = Number(process.env["RIME_I6_C3_PORT_BASE"]);
+  const origin = stagingOrigin ?? `https://127.0.0.1:${base}`;
+  const upstream = stagingOrigin ?? `http://127.0.0.1:${base + 2}`;
   async function call(method, target, body) {
     const bytes =
       body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
     const authorization = key.signRequest({
-      origin: webOrigin,
+      origin,
       method,
       target,
       body: bytes,
@@ -70,9 +74,10 @@ export async function writer(secret) {
     const headers = { authorization };
     if (bytes.length > 0) headers["content-type"] = "application/json";
     if (target.startsWith("/v1/sync/")) headers["x-rime-protocol"] = "2";
-    const response = await fetch(`http://127.0.0.1:${base + 2}${target}`, {
+    const response = await fetch(`${upstream}${target}`, {
       method,
       headers,
+      redirect: "error",
       ...(bytes.length > 0 ? { body: bytes } : {}),
     });
     if (!response.ok) throw new Error(`${method} ${target}: ${response.status}`);
@@ -85,7 +90,7 @@ export async function writer(secret) {
       return (await call("GET", "/v1/devices")).account_id;
     },
     /** 現在の head の後に、印のある記録を一件書く。 */
-    async appendMarked(plaintext) {
+    async appendMarked(plaintext, rules = currentSyncRules().rules_id) {
       const account = await this.account();
       const { wraps } = await call("GET", "/v1/sync/keys/self");
       const epochKeys = module.openWrap(key, account, wraps.at(-1));
@@ -98,7 +103,7 @@ export async function writer(secret) {
             after: head,
             created_at: Math.floor(Date.now() / 1000),
             unique_tags: [],
-            rules_id: currentSyncRules().rules_id,
+            rules_id: rules,
           },
           plaintext,
         );
@@ -177,7 +182,35 @@ export function holdFixture(server) {
         .all();
     },
     head() {
-      return Number(main.prepare("SELECT max(seq) AS seq FROM sync_entries").get().seq);
+      const head = main.prepare("SELECT max(seq) AS seq FROM sync_entries").get()?.seq;
+      if (typeof head !== "number") throw new TypeError("expected a published log head");
+      return head;
+    },
+    expireKit(key, at) {
+      const updated = main
+        .prepare(
+          "UPDATE devices SET revocation_at = ? WHERE device_key = unhex(?) AND state = 'revocation_pending'",
+        )
+        .run(at, key);
+      if (updated.changes !== 1) throw new Error("expected a scheduled kit revocation");
+    },
+    activePairs(key) {
+      return main
+        .prepare(
+          "SELECT purpose, hex(pair_id) AS pair FROM enrollments WHERE recipient = unhex(?) AND phase = 'active' ORDER BY purpose",
+        )
+        .all(key);
+    },
+    // Preserve the real enrollment and provenance. Set its effective head to the fixture's X.
+    placeEnrollmentsAt(account, head, recipients) {
+      const update = main.prepare(`UPDATE enrollments
+         SET member_activation_seq = ?, member_activation_hash = unhex(?),
+             member_activation_version = (SELECT version FROM counters WHERE kind = 2 AND subject = unhex(?))
+         WHERE account_id = unhex(?) AND recipient = unhex(?) AND kind = 'reshare'
+           AND member_activation_seq IS NOT NULL`);
+      return recipients.map(
+        (key) => update.run(head.seq, head.hash, account, account, key).changes,
+      );
     },
     /** 公開 intent が残っている（段階 U）。 */
     pending() {
@@ -211,8 +244,14 @@ export function holdFixture(server) {
     },
     /** 終わっていない回の世代（無ければ undefined）。 */
     openGeneration() {
-      return local.prepare("SELECT generation AS g FROM log_repair_rounds WHERE ended = 0").get()
-        ?.g;
+      return this.openRound()?.generation;
+    },
+    openRound() {
+      return local
+        .prepare(
+          "SELECT hex(repair_id) AS id, generation, expires_at FROM log_repair_rounds WHERE ended = 0",
+        )
+        .get();
     },
     /** 回が終わり、公開 intent も保留も残っていない（中止の副 DB の取引）。 */
     cancelled() {

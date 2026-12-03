@@ -41,16 +41,26 @@ export async function kitPage(world, file) {
  * オーナーと二つのキット（X の前に保存）を用意し、メンバー版の公開の後、試験専用の書き手で X と後続を記録する。
  * 呼び出し側は `close` で片付ける。
  */
-export async function incident(world) {
+// oxlint-disable-next-line eslint/max-lines-per-function -- setup and failed-setup cleanup own the same fixtures
+export async function incident(
+  world,
+  { reservedKits = 0, reserveAfterX = false, writeIncident = writeMarkedIncident } = {},
+) {
   const { server } = world;
   const owner = await world.newDevice();
   const first = server.kitPath("first.rime");
   const second = server.kitPath("second.rime");
-  await stage("register the owner and save two kits before X", async () => {
+  await stage("register the owner and save kits before X", async () => {
     await register(owner.page);
     await createKit(owner.page, await world.kitPage(), first);
     await owner.page.goto(`${webOrigin}/devices`);
     await createKit(owner.page, await world.kitPage(), second);
+    for (let index = 1; index < reservedKits; index += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- all kits are activated from the same owner window
+      await owner.page.goto(`${webOrigin}/devices`);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- activate each kit before adding the next
+      await createKit(owner.page, await world.kitPage(), server.kitPath(`spare-${index}.rime`));
+    }
   });
   const db = storage(server);
   const fixture = holdFixture(server);
@@ -61,9 +71,20 @@ export async function incident(world) {
     fixture.close();
   };
   let account;
+  let spares;
   try {
     account = await author.account();
-    await stage("publish the membership with both kits", async () => {
+    spares = db
+      .devices()
+      .filter(({ kit }) => kit !== null)
+      .slice(1, reservedKits + 1)
+      .map(({ key }) => {
+        if (typeof key !== "string") throw new TypeError("expected a kit key");
+        return key;
+      });
+    expect(spares).toHaveLength(reservedKits);
+    if (!reserveAfterX) await reserveKits(author, spares);
+    await stage("publish the membership with the kits", async () => {
       await expect
         .poll(
           async () => {
@@ -75,19 +96,32 @@ export async function incident(world) {
         .toBe(true);
     });
     await stage("a test-only writer records X and a later entry", async () => {
-      await author.appendMarked(Uint8Array.of(0x7b));
-      await author.appendMarked(Uint8Array.of(0x7b));
+      await writeIncident(author, owner.page);
     });
+    if (reserveAfterX) await reserveKits(author, spares);
   } catch (error) {
     close();
     throw error;
   }
-  return { account, first, second, db, fixture, close };
+  return { account, first, second, spares, db, fixture, close };
+}
+
+async function writeMarkedIncident(author) {
+  await author.appendMarked(Uint8Array.of(0x7b));
+  await author.appendMarked(Uint8Array.of(0x7b));
+}
+
+async function reserveKits(author, spares) {
+  for (const key of spares) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each kit has its own reservation
+    const reply = await author.call("POST", `/v1/devices/${key}/revoke`, {});
+    expect(reply.state).toBe("revocation_pending");
+  }
 }
 
 /** 最初のキットが回を始め、同意の後に失効を確定する（N を開く前）。 */
-export async function beginAndRevoke(world, file) {
-  const used = await world.kitPage();
+export async function beginAndRevoke(world, file, page) {
+  const used = page ?? (await world.kitPage());
   await stage("the first kit begins and revokes after consent", async () => {
     await used.goto(kitOrigin);
     await used.getByLabel("復旧キットのファイル").setInputFiles(file);

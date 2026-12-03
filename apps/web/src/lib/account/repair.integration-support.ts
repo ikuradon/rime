@@ -22,9 +22,13 @@ import { append } from "../ui/client-settings.ts";
 import { browser, required } from "../ui/flow-support.ts";
 import { settingsOf } from "../ui/session-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
+import type { SyncWasm } from "../sync/wasm.ts";
 import { checkpointState } from "../sync/checkpoint.ts";
 import { memberRoles } from "../sync/rotate.ts";
 import { carriedApprovalIndex, emptyState, type State } from "../sync/state.ts";
+import { recordTags } from "../sync/record-tags.ts";
+import type { LogRecord } from "../sync/types.ts";
+import { encodeLogRecord } from "../sync/wire.ts";
 import type { launchDeviceServer } from "./integration-support.ts";
 import { fixtureRecipient } from "./integration-support.ts";
 import { devices, KitEnrollment } from "./index.ts";
@@ -105,11 +109,25 @@ export async function createKit(
   }
 }
 
-/** 試験だけの書き手: 現行の規則の印を付けた、公開部は正当で平文が読めない記録（X）と、その後の block。 */
+/** 試験だけの書き手。公開部が正当な、読めない X と後続の読める記録を作れる。 */
 export async function appendMarked(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
-  plaintext: Uint8Array,
+  contents: Uint8Array | LogRecord,
+) {
+  const record = await markedFixtureRecord(owner, after, contents);
+  const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
+    op_id: opId(),
+    record,
+  });
+  expect(reply.result).toBe("appended");
+  return record.header;
+}
+
+export async function markedFixtureRecord(
+  owner: Pick<Account, "api" | "key" | "accountId">,
+  after: SyncHead,
+  contents: Uint8Array | LogRecord,
 ) {
   const wasm = await kitWasm();
   const { wraps } = await owner.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
@@ -117,23 +135,18 @@ export async function appendMarked(
   if (!wrap) throw new Error("no epoch keys");
   const keys = wasm.openWrap(owner.key, owner.accountId, wrap);
   try {
-    const record = wasm.sealRecord(
+    const raw = contents instanceof Uint8Array;
+    return wasm.sealRecord(
       owner.key,
       keys,
       {
         after,
         created_at: owner.api.now(),
-        unique_tags: [],
+        unique_tags: raw ? [] : recordTags(keys, contents),
         rules_id: currentSyncRules().rules_id,
       },
-      plaintext,
+      raw ? contents : encodeLogRecord(contents, 2),
     );
-    const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
-      op_id: opId(),
-      record,
-    });
-    expect(reply.result).toBe("appended");
-    return record.header;
   } finally {
     keys.free();
   }
@@ -228,7 +241,7 @@ export async function rotateMarked(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
   body: State = emptyState(),
-): Promise<SyncHead> {
+): Promise<{ head: SyncHead; anchor: Uint8Array }> {
   const wasm = await kitWasm();
   const { api, key, accountId } = owner;
   const { epoch, memberVersion } = await lastCheckpoint(api);
@@ -268,8 +281,22 @@ export async function rotateMarked(
         base: publish.base,
         wraps: sealed.wraps.slice(start, start + MAX_EPOCH_WRAPS_PER_REQUEST),
       });
-    return await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+    const head = await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+    return { head, anchor: sealedAnchorBytes(sealed) };
   } finally {
     sealed.free();
+  }
+}
+
+function sealedAnchorBytes(sealed: ReturnType<SyncWasm["sealCheckpoint"]>): Uint8Array {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- This fixture uses the generated WASM SealedCheckpoint, whose anchor() is omitted from the writer interface.
+  const checkpoint = sealed as typeof sealed & {
+    anchor(): ReturnType<SyncWasm["TrustAnchor"]["fromBytes"]>;
+  };
+  const anchor = checkpoint.anchor();
+  try {
+    return anchor.toBytes();
+  } finally {
+    anchor.free();
   }
 }

@@ -49,7 +49,9 @@ test("accepts a well-formed message only from the pinned window, origin and nonc
     dispatch({ data: { ...data, nonce: "b".repeat(64) } });
     dispatch({ data: { ...data, data: "not null" } });
     dispatch({ data: { ...data, kind: "stored" } });
-    await Promise.resolve();
+    await new Promise<void>((done) => {
+      setTimeout(done, 0);
+    });
     expect(accepted).not.toHaveBeenCalled();
     dispatch();
     await wait;
@@ -58,6 +60,20 @@ test("accepts a well-formed message only from the pinned window, origin and nonc
     await expect(channel.wait("active")).rejects.toThrow("recovery_channel");
     channel.send("retired", null);
     expect(postMessage).toHaveBeenCalledExactlyOnceWith({ ...data, kind: "retired" }, origin);
+  } finally {
+    channel.close();
+  }
+});
+
+test("a waiting repair recipient requires the current exchange and a recognized offer result", async () => {
+  const { channel, data, dispatch } = setup();
+  try {
+    const reply = channel.wait("repair-offered");
+    const offer = { ...data, kind: "repair-offered" };
+    dispatch({ data: { ...offer, nonce: "b".repeat(64), data: { result: "cancelled" } } });
+    dispatch({ data: { ...offer, data: { result: "unknown" } } });
+    dispatch({ data: { ...offer, data: { result: "offered" } } });
+    await expect(reply).resolves.toEqual({ result: "offered" });
   } finally {
     channel.close();
   }
