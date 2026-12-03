@@ -165,6 +165,8 @@ async function readPages(
             requiredHead.seq >= repaired.head.seq,
         );
         adopt(row, repaired);
+        // 越えた H+1 を、この端末が確かめた最新の復旧の ID にする（設定の写しの束縛。「権限と一回性」）。
+        row.repair = { ...row.head };
         start = structuredClone(row);
         trace.crossed.push({ head: { ...row.head }, anchor: row.anchor.slice() });
         restart = true;

@@ -8,6 +8,8 @@
     LEGACY_IN_FLIGHT,
     NEWER_COPY,
     NOT_RECORDED,
+    REPAIRED,
+    REPAIRED_KEPT,
     RESIDUE,
     SAVED,
     STOPPED,
@@ -98,6 +100,10 @@
         <p class="warning" role="alert">{NOT_RECORDED}</p>
       {:else if phase === "newer"}
         <p class="warning" role="alert">{NEWER_COPY}</p>
+      {:else if phase === "repaired"}
+        <p class="warning" role="alert">{REPAIRED}</p>
+      {:else if phase === "repaired_kept"}
+        <p class="warning" role="alert">{REPAIRED_KEPT}</p>
       {:else}
         <p class="warning" role="alert">{UNKNOWN_OUTCOME}</p>
       {/if}
@@ -194,6 +200,10 @@
       <p class="warning" role="status">{noticeKey(client)} {NOT_RECORDED}</p>
     {:else if phase === "newer"}
       <p class="warning" role="status">{noticeKey(client)} {NEWER_COPY}</p>
+    {:else if phase === "repaired"}
+      <p class="warning" role="status">{noticeKey(client)} {REPAIRED}</p>
+    {:else if phase === "repaired_kept"}
+      <p class="warning" role="status">{noticeKey(client)} {REPAIRED_KEPT}</p>
     {:else}
       <p class="warning" role="status">{noticeKey(client)} {UNKNOWN_OUTCOME}</p>
     {/if}

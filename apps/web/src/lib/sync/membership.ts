@@ -6,7 +6,7 @@ import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import { anchorEpoch, restore, scope } from "./recovery.ts";
+import { anchorEpoch, repairOfAnchor, restore, scope } from "./recovery.ts";
 import { invariant, u64 } from "./wire.ts";
 
 // The roster has no member_version. Recheck even if the visible roster has
@@ -50,6 +50,14 @@ export async function publishMembership(
   const before = row.head;
   const capsule = await store.readRecovery();
   await readLatest(options, row, 0);
+  // 4.7 の受け手: キットが越えた復旧の H+1（認証済みの offer で受け取ったアンカーと照合した capsule の値）を、この端末の
+  // 最新の復旧の ID にする。古い state を戻すかに関わらない（公開が確定した後に行の保存だけが失敗し、確定済みの
+  // checkpoint の読み直しから完了する再開でも、ID を保存してから capsule を消す）。自分で越えた、より新しい復旧は残す。
+  if (capsule) {
+    const repair = repairOfAnchor(options, capsule);
+    invariant(repair !== null);
+    if (repair !== undefined && row.repair === undefined) row.repair = repair;
+  }
   let grant: Uint8Array | undefined;
   if (capsule && sameHead(row.head, capsule.head) && row.state === undefined) {
     await anchorEpoch(options, row);

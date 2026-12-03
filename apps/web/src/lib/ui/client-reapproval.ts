@@ -9,6 +9,7 @@ import {
   removeCopy,
   withApprovalLock,
   writeCopy,
+  type ApprovalStage,
   type CancelReason,
   type LegacyApproval,
   type PendingApproval,
@@ -127,6 +128,36 @@ export class ApprovalBasisStale extends Error {
   }
 }
 
+/**
+ * 写しが、このスナップショットの最新の復旧の ID に束縛されていない（docs/i6-log-repair.md の「権限と一回性」）。復旧の
+ * 前の写し、旧い復旧の ID の写し、復旧の後の ID の無い写しのどれか。HTTP も追記も進めずに、写しを片付ける。
+ * `stage`: 続きを止めた段階（その段階の送信・追記はしていない）。`removed`: 写しを消せたと確かめた（false は消せなかった）。
+ * 照合した時点では、どちらも未定（`advance` が片付けてから添える）。
+ */
+export class ApprovalRepaired extends Error {
+  constructor(
+    readonly operationId: string,
+    readonly stage?: ApprovalStage,
+    readonly removed?: boolean,
+  ) {
+    super("approval copy is not bound to the latest repair");
+  }
+}
+
+/**
+ * 写しの復旧の ID が、検証済みのスナップショットの最新の復旧の ID と同じか（どちらも無いことを含む）。復旧を越えて
+ * いない端末（ID の無いスナップショット）の ID の無い写しは、今のまま進む。
+ */
+export function boundToRepair(
+  snapshot: Pick<PermissionSnapshot, "repair">,
+  op: Pick<PendingApproval, "repair">,
+): boolean {
+  const latest = snapshot.repair;
+  const bound = op.repair;
+  if (latest === undefined || bound === undefined) return latest === bound;
+  return latest.seq === bound.seq && latest.hash === bound.hash;
+}
+
 /** 仮記録の内容が、写しと同じか（client・効果・expectedGeneration）。 */
 export function sameProvisional(record: LogRecord, op: PendingApproval | LegacyApproval): boolean {
   if (record.kind !== "approve_session") return false;
@@ -233,6 +264,8 @@ export function resolvedOutcome(
  * - not_recorded: 仮の記録の追記の結果が分からなかったが、sentHead の厳密な後続が別の記録だった（書かれておらず、
  *   もう書かれない）。
  * - newer: 新しい版の写しがある（触らない）。
+ * - repaired: 写しが、この端末が確かめた最新の復旧の ID に束縛されていない。続きを送らず・書かずに、写しを消した。
+ * - repaired_kept: 同じく続きは止めたが、写しを消せたと確かめられなかった。
  */
 export type ReapprovalState =
   | "reapproved"
@@ -244,7 +277,9 @@ export type ReapprovalState =
   | "unknown"
   | "not_written"
   | "not_recorded"
-  | "newer";
+  | "newer"
+  | "repaired"
+  | "repaired_kept";
 
 /** 続ける操作（再開・取り消しを続ける）で、確かめ直せる様子。 */
 export const RESUMABLE: ReadonlySet<ReapprovalState> = new Set([
@@ -271,6 +306,8 @@ export async function reapprovalOutcome(
   if (failure instanceof ApprovalNewer) return "newer";
   if (failure instanceof ApprovalUnconfirmed) return "unknown";
   if (failure instanceof ApprovalNotRecorded) return "not_recorded";
+  if (failure instanceof ApprovalRepaired)
+    return failure.removed === false ? "repaired_kept" : "repaired";
   try {
     return await withApprovalLock(settings, op.client, () => checkOutcome(settings, op));
   } catch {
@@ -295,6 +332,9 @@ async function checkOutcome(
   } catch {
     return keep(op.stage === "cancel" ? cancelState(op.cancelReason) : "unconfirmed");
   }
+  // 最新の復旧に束縛されていない写しは、照合に使わず、書き戻さずに片付ける（再開も進めない）。
+  if (!boundToRepair(snapshot, op))
+    return removeCopy(settings, op.operationId) ? "repaired" : "repaired_kept";
   if (op.stage === "provisional") return provisionalOutcome(settings, op, snapshot, keep);
   if (snapshot.pending.has(op.operationId)) {
     if (op.stage === "cancel") return keep(cancelState(op.cancelReason));
