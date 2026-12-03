@@ -92,6 +92,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "20a4fc4aec0c5f3c7de472c0dc2a7157410873e379b0751943096a1f4073f216",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "L150: 通常の追加（QR・キットの画面）で入った端末の最初の行（log.ts の読取りの保存と membership.ts の世代の公開で、保存済みの行が無いとき）に、アンカーが公開済みの復旧の H+1 ならその H+1 を最新の復旧の ID として持たせる。L149 の読むだけの口 TrustAnchor::repair_at_head（WASM の repairAtHead）で、アンカーの位置の checkpoint を検証し、ID は WASM の返り値からだけ採る（read.ts の anchorRepair を recovery.ts から移し、firstReadLog を足した）。位置 0 のアンカーは取りに行かない。checkpoint を検証できなければ最初の行を作らない（保存しない）。サーバがアンカーの位置を記録と答えたときは、確かめずに復旧版でないとする（leader の判断。記録のヘッダをアンカーに結ぶ口が無い。4.7 の受け手は今のまま拒む）。core・WASM・境目の型は変えない（core は試験だけ）。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、4.7 の受け手の扱いは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }
