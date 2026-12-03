@@ -84,7 +84,7 @@ interface Repaired {
   before: { copy: PendingApproval; sentHead: SyncHead };
   /** X〜H の書き手が書いた仮記録（範囲の中。H+1 は採らない）。 */
   attacker: { client: string; operationId: string; seq: number };
-  kits: { resumed: Uint8Array; repair2: Uint8Array };
+  kits: { resumed: Uint8Array; repair2: Uint8Array; lied: Uint8Array };
 }
 
 let plain: Plain | undefined;
@@ -364,6 +364,7 @@ async function prepareRepaired(): Promise<Repaired> {
   const kits = {
     resumed: await createKit(server, owner, "resumed.rime"),
     repair2: await createKit(server, owner, "repair2.rime"),
+    lied: await createKit(server, owner, "lied.rime"),
   };
   await syncMembership(owner);
 
@@ -746,9 +747,97 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "WG1: a 4.7 browser that crosses a newer repair before its completion keeps the newer ID, not the capsule's",
+  "t414 GM1: a 4.7 browser still refuses a record at its H+1 anchor (the first row's leniency is not 4.7's), and neither stages nor completes",
   async () => {
-    const { server, second, published, n, kits } = requiredRepaired();
+    const { server, published, kits, holder } = requiredRepaired();
+    const wasm = await kitWasm();
+    const kitDb = freshDb();
+    const web = freshDb();
+    // サーバが、受け手のアンカーの位置（H+1 の checkpoint）を記録と偽る。
+    const anchorPage = `/v1/sync/records/after/${published.seq - 1}`;
+    let lying = true;
+    const { fetcher } = rewriting(server, (path, body) => {
+      if (!lying || path !== anchorPage) return body;
+      const page = body as SyncRecords;
+      const [entry, ...rest] = page.records;
+      if (entry?.kind !== "checkpoint") throw new Error("expected the anchor checkpoint");
+      return { ...page, records: [{ kind: "record", record: { header: entry.header } }, ...rest] };
+    });
+    const kit = await RecoveryKit.open(
+      wasm,
+      kitDb,
+      server.publicOrigin,
+      kits.lied,
+      server.forward,
+      undefined,
+      2,
+    );
+    const first = await RecoveryBrowser.open(
+      wasm,
+      web,
+      server.publicOrigin,
+      true,
+      fetcher,
+      undefined,
+      2,
+    );
+    const recipient = first.recipient();
+    const { deviceKey } = recipient;
+    const stored = () =>
+      new LogStore({
+        db: web,
+        origin: server.publicOrigin,
+        accountId: holder.accountId,
+        deviceKey,
+      });
+    try {
+      await kit.offer(recipient);
+      await first.activate();
+      // 欄の無い capsule（アンカーの後から読むキット、旧い版のキット画面）: 受け手がアンカーの位置を読む。
+      const { repair, ...stripped } = await kit.handoff();
+      expect(repair).toEqual(published);
+      // 受け取りは、記録の答えを「復旧版でない」とせずに止まる（L149 の厳しい検証のまま）。
+      await expect(first.stage(stripped)).rejects.toBeDefined();
+      expect(await stored().readRecovery()).toBeUndefined();
+      lying = false;
+      await first.stage(stripped);
+      await kit.retire(stripped.head);
+      // 完了も、記録の答えでは ID 無しで確定しない。
+      lying = true;
+      await expect(first.complete()).rejects.toBeDefined();
+      expect(await stored().read()).toBeUndefined();
+      expect(await stored().readRecovery()).toBeDefined();
+      await first.release();
+    } finally {
+      kit.free();
+      first.free();
+    }
+    // 正直な応答で確かめ直すと、H+1 を ID にして完了する。
+    lying = false;
+    const again = await RecoveryBrowser.open(
+      wasm,
+      web,
+      server.publicOrigin,
+      false,
+      fetcher,
+      undefined,
+      2,
+    );
+    try {
+      expect(await again.completeIfRevoked()).toBe(true);
+      await again.release();
+    } finally {
+      again.free();
+    }
+    expect((await reopen(server, web)).repair).toEqual(published);
+  },
+  240_000,
+);
+
+test.skipIf(!available)(
+  "WG1 and t414 GM2: a 4.7 browser and a QR-added browser that cross a newer repair before their first row keep the newer ID, not their anchor's or capsule's",
+  async () => {
+    const { server, second, published, n, kits, holder } = requiredRepaired();
     const wasm = await kitWasm();
     const kitDb = freshDb();
     const web = freshDb();
@@ -812,6 +901,11 @@ test.skipIf(!available)(
       first.free();
     }
 
+    // GM2: 通常の追加で入り、まだ最初の行を持たない端末（アンカーは一回目の H+1）。
+    const added = await joinFrom(server, holder);
+    expect(headOfAnchor(wasm, added.identity.anchor)).toEqual(published);
+    expect(await storedRow(added)).toBeUndefined();
+
     // 完了の前に二回目の復旧: 一回目の N が X を書き（T2 は N だけ）、作成時のアンカーが一回目の X より前のキットが復旧する。
     const author = { api: v2(server, n.key), key: n.key, accountId: second.accountId };
     await appendMarked(author, await headAfter(second), Uint8Array.of(0x7b));
@@ -842,6 +936,12 @@ test.skipIf(!available)(
     expect(opened.repair).toEqual(run.published);
     expect((await savedRow(opened.account)).repair).toEqual(run.published);
     expect(await storeOf(opened.account).readRecovery()).toBeUndefined();
+
+    // GM2: 最初の読取りが二回目の H+1 を越える。最初の行に置いたアンカーの一回目の ID で上書きしない。
+    const read = await added.log.catchUp();
+    if (read.result !== "current") throw new Error(`the added browser cannot read: ${read.result}`);
+    expect(read.snapshot.repair).toEqual(run.published);
+    expect((await savedRow(added)).repair).toEqual(run.published);
   },
   480_000,
 );
