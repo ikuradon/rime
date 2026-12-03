@@ -60,7 +60,7 @@ export const REPAIRED = `${REPAIRED_HEAD}続きを止めました。${REPAIRED_R
 /** 続きは止めたが、写しを消せたと確かめられなかった（repaired_kept）。 */
 export const REPAIRED_KEPT = `${REPAIRED_HEAD}続きを止めました。${REPAIRED_KEPT_NOTE}${REPAIRED_TAIL}`;
 
-/** 止めた段階（その段階の送信・追記はしていない）。 */
+/** 続きを止めた段階（この再開では、その段階から先を送らない。前の試行で送った分の結果は言わない）。 */
 const REPAIRED_STAGE: Record<ApprovalStage, string> = {
   provisional: "承認の記録の送り直し",
   http: "開始の要求",
@@ -73,7 +73,7 @@ export function repairedText(cause: ApprovalRepaired): string {
   const stopped =
     cause.stage === undefined
       ? "続きを止めました。"
-      : `${REPAIRED_STAGE[cause.stage]}から先を送らずに止めました。`;
+      : `${REPAIRED_STAGE[cause.stage]}の続きは止めました。`;
   const removal =
     cause.removed === true ? REPAIRED_REMOVED : cause.removed === false ? REPAIRED_KEPT_NOTE : "";
   return `${REPAIRED_HEAD}${stopped}${removal}${REPAIRED_TAIL}`;

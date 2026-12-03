@@ -57,6 +57,7 @@ interface World {
   previousRow: LocalLog;
   /** 復旧の後に残るキットのファイル。 */
   remaining: Uint8Array;
+  resumed: Uint8Array;
   /** X〜H の書き手が書いた仮記録（範囲の中。H+1 は採らない）。 */
   attacker: { client: string; operationId: string; seq: number };
   x: SyncHead;
@@ -192,6 +193,8 @@ beforeAll(async () => {
   const used = await createKit(server, owner, "used.rime");
   // 復旧の後に残るキット（作成時のアンカーは X より前。R-c で H+1 を越えて、4.7 で新しいブラウザを登録する）。
   const remaining = await createKit(server, owner, "remaining.rime");
+  // 4.7 の公開の後に行の保存だけが失敗する試験のための、もう一つの残るキット。
+  const resumed = await createKit(server, owner, "resumed.rime");
   await syncMembership(owner);
 
   // F9 の前（P まで）: second が承認を準備し、開始の要求を失った写しを保存する。
@@ -233,6 +236,7 @@ beforeAll(async () => {
     before: { copy, key, raw },
     previousRow,
     remaining,
+    resumed,
     attacker,
     x,
     h,
@@ -562,4 +566,114 @@ test.skipIf(!available)(
     expect(now.snapshot.repair).toEqual(published);
   },
   120_000,
+);
+
+test.skipIf(!available)(
+  "a 4.7 browser whose first save after its publication fails keeps the crossed repair after reopening",
+  async () => {
+    const { server, published, resumed, dbs } = required();
+    const wasm = await kitWasm();
+    const kitDb = tab(freshFactory());
+    const web = tab(freshFactory());
+    dbs.push(kitDb, web);
+    // 受け手の世代の公開（POST /v1/sync/epochs）が確定した後の、最初の行の保存だけを失敗させる。
+    let publishedEpoch = false;
+    const fetcher: typeof fetch = async (input, init) => {
+      const response = await server.forward(input, init);
+      if (
+        new URL(requestUrl(input)).pathname === "/v1/sync/epochs" &&
+        init?.method === "POST" &&
+        response.ok
+      )
+        publishedEpoch = true;
+      return response;
+    };
+    // oxlint-disable-next-line typescript/unbound-method -- reapplied to the same store below
+    const save = LogStore.prototype.save;
+    let failed = 0;
+    const failing = vi.spyOn(LogStore.prototype, "save").mockImplementation(function (
+      this: LogStore,
+      before,
+      next,
+    ) {
+      if (publishedEpoch && failed === 0) {
+        failed += 1;
+        return Promise.resolve(false);
+      }
+      return save.call(this, before, next);
+    });
+    const kit = await RecoveryKit.open(
+      wasm,
+      kitDb,
+      server.publicOrigin,
+      resumed,
+      server.forward,
+      undefined,
+      2,
+    );
+    let first: RecoveryBrowser | undefined = await RecoveryBrowser.open(
+      wasm,
+      web,
+      server.publicOrigin,
+      true,
+      fetcher,
+      undefined,
+      2,
+    );
+    try {
+      await kit.offer(first.recipient());
+      await first.activate();
+      const capsule = await kit.handoff();
+      expect(capsule.repair).toEqual(published);
+      await first.stage(capsule);
+      await kit.retire(capsule.head);
+      await expect(first.complete()).rejects.toBeDefined();
+      expect(failed).toBe(1);
+      await first.release();
+      first.free();
+      first = undefined;
+      // 開き直して、確定済みの checkpoint の読み直しから完了する。
+      failing.mockRestore();
+      const reopened = await RecoveryBrowser.open(
+        wasm,
+        web,
+        server.publicOrigin,
+        false,
+        server.forward,
+        undefined,
+        2,
+      );
+      try {
+        expect(await reopened.completeIfRevoked()).toBe(true);
+        await reopened.release();
+      } finally {
+        reopened.free();
+      }
+    } finally {
+      failing.mockRestore();
+      kit.free();
+      first?.free();
+    }
+    const key = await openCurrentDevice(wasm, web);
+    try {
+      const identity = await loadPairingIdentity(web, server.publicOrigin, key.publicKey);
+      if (!identity) throw new Error("no identity");
+      const log = openPermissionLog({
+        wasm,
+        api: new ApiClient(server.publicOrigin, 2, key, server.forward),
+        db: web,
+        key,
+        accountId: identity.accountId,
+        anchor: identity.anchor,
+        signerKey: identity.signer.groupKey,
+      });
+      const after = await log.catchUp();
+      if (after.result !== "current")
+        throw new Error("the reopened 4.7 browser cannot read its log");
+      expect(after.snapshot.repair).toEqual(published);
+    } finally {
+      key.free();
+    }
+  },
+  240_000,
 );

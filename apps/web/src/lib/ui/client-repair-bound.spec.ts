@@ -219,10 +219,10 @@ function progress(log: FakeLog, starts: number[], from = 0) {
 
 /** 止めた段階の文（`repairedText`）。 */
 const REPAIRED_STAGE_TEXT = {
-  provisional: "承認の記録の送り直しから先を送らずに止めました",
-  http: "開始の要求から先を送らずに止めました",
-  confirm: "確定の記録から先を送らずに止めました",
-  cancel: "取り消しの記録から先を送らずに止めました",
+  provisional: "承認の記録の送り直しの続きは止めました",
+  http: "開始の要求の続きは止めました",
+  confirm: "確定の記録の続きは止めました",
+  cancel: "取り消しの記録の続きは止めました",
 } as const;
 
 const unbound: [string, (latest: SyncHead | undefined) => Partial<PendingApproval>][] = [
