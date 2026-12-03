@@ -38,6 +38,7 @@
     REPAIR_KIT_TARGET,
     REPAIR_OVERDUE,
     REPAIR_OVERDUE_MS,
+    REPAIR_OWN_ROUND,
     REPAIR_OWNER_NOTICE,
     REPAIR_REVOKE_STORED,
     REPAIR_REVOKE_UNKNOWN,
@@ -154,6 +155,12 @@
    * このキットが P の recoverer（サーバが照会に答えた）、認証済みの一覧で有効、回の T の外。保留の回は交代できない
    * （サーバは保留中の交代を受け付けない）。結果が不明の交代があれば、その再送だけを出す。
    */
+  /**
+   * 照会した回が、このキット自身の保留でない回（サーバが `kit` でこのキットと答えた）。送る前の照会（交代・中止）や
+   * 期限の照会がこの回を返したときは「別のキット」の回として示さず、中止も出さない（L73）。中止は、対象の確認の
+   * 画面で自分の回として示してから行う。
+   */
+  const ownShown = $derived(mine && !held);
   const takeoverOffered = $derived(
     phase === "other" &&
       pendingCancel === undefined &&
@@ -661,6 +668,8 @@
   {:else if phase === "other" && round}
     {#if pendingTakeover && ownRoundSeen}
       <p class="warning" role="status">{REPAIR_TAKEOVER_OWN_ROUND}</p>
+    {:else if ownShown}
+      <p class="warning" role="status">{REPAIR_OWN_ROUND}</p>
     {:else if held}
       <p class="warning" role="status">{repairInProgress(targetCount)}</p>
     {:else}
@@ -671,8 +680,20 @@
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
     {/if}
     <p class="actions">
-      {#if pendingTakeover === undefined}
+      {#if pendingTakeover === undefined && !ownShown}
         <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
+      {/if}
+      {#if ownShown && pendingTakeover === undefined}
+        <button
+          type="button"
+          disabled={busy}
+          onclick={() => {
+            tookOver = undefined;
+            void run(confirmTakeover);
+          }}
+        >
+          このキットの回の対象の確認に進む
+        </button>
       {/if}
       {#if takeoverOffered}
         <button type="button" class="secondary" disabled={busy} onclick={takeover}>

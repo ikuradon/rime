@@ -13,6 +13,7 @@ import {
   REPAIR_CANCEL_REFUSED,
   REPAIR_CONFIRM_TARGETS,
   REPAIR_ENDED,
+  REPAIR_OWN_ROUND,
   REPAIR_TAKEN_OVER,
   REPAIR_TAKEN_OVER_UNCONFIRMED,
   REPAIR_TAKEOVER_OWN_ROUND,
@@ -171,8 +172,9 @@ test.each([
   const { kit, typed } = fakeKit({ shown });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
-  await screen.findByRole("button", { name: "この復旧を中止する" });
+  // 照会した回を示すまで待つ（開始の画面を離れる。このキットの回は中止を出さずに自分の回として示す: t395 G1）。
   await vi.waitFor(() => {
+    expect(screen.queryByRole("button", { name: "復旧を始める" })).toBeNull();
     expect(kit.list).toHaveBeenCalled();
   });
   expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
@@ -587,4 +589,63 @@ test("(t391 recheck 2) a resend refused after this kit's other round was seen st
   expect(screen.getByText(REPAIR_TAKEN_OVER_UNCONFIRMED)).toBeTruthy();
   expect(screen.queryByText(REPAIR_TAKEN_OVER)).toBeNull();
   expectNoOldRound(kit);
+});
+
+// t395 ゲートの G1（直し 4）: 照会が、このキット自身の保留でない別の回（mine && !held）を返した。入口は 3 つ
+// （交代の送る前の照会、「この復旧を中止する」の送る前の照会、期限の照会）。どれも「別のキット」の回として示さず、
+// 中止を出さず送らない。自分の回の対象の確認の画面へ進む道だけを出す。
+const ownOther: RepairFound = {
+  ...found,
+  round: { ...next, repair_id: "0e".repeat(32), generation: 2 },
+  mine: true,
+};
+
+/** 自分の回として示し、「別のキット」の文・中止・交代を出さず、中止も交代も送っていない。 */
+function expectOwnRound(kit: ReturnType<typeof fakeKit>["kit"]) {
+  expect(screen.getByText(REPAIR_OWN_ROUND)).toBeTruthy();
+  expect(screen.queryByText(repairOccupied(2))).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+  expect(kit.cancel).not.toHaveBeenCalled();
+  expect(kit.takeover).not.toHaveBeenCalled();
+}
+
+test("(t395 G1) the takeover's inquiry finding this kit's other round shows it as this kit's round, with no cancel", async () => {
+  const { kit, typed } = fakeKit({
+    discover: () => Promise.resolve(ownOther),
+    current: () => Promise.resolve({ ...own, round: ownOther.round }),
+  });
+  await showOccupied(typed);
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  expect(await screen.findByText(REPAIR_OWN_ROUND)).toBeTruthy();
+  expectOwnRound(kit);
+  // 自分の回の対象の確認の画面へ進む（そこでの中止は自分の回として示した上での操作）。
+  await fireEvent.click(screen.getByRole("button", { name: "このキットの回の対象の確認に進む" }));
+  expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_TAKEN_OVER)).toBeNull();
+  expect(kit.cancel).not.toHaveBeenCalled();
+});
+
+test("(t395 G1) the cancel's inquiry finding this kit's other round shows it as this kit's round and sends no cancel", async () => {
+  const { kit, typed } = fakeKit({ discover: () => Promise.resolve(ownOther) });
+  await showOccupied(typed);
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(REPAIR_OWN_ROUND)).toBeTruthy();
+  expectOwnRound(kit);
+});
+
+test("(t395 G1) the deadline inquiry finding this kit's other round shows it as this kit's round", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval"] });
+  const clock = { now: NOW };
+  const { kit, typed } = fakeKit({ discover: () => Promise.resolve(ownOther) });
+  kit.now = () => clock.now;
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  expect(screen.getByText(repairOccupied(2))).toBeTruthy();
+  clock.now = occupied.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(kit.discover).toHaveBeenCalledOnce();
+  expectOwnRound(kit);
 });
