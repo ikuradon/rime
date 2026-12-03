@@ -194,8 +194,8 @@ export async function startServer(protocol = "shared") {
               lower(hex(response_id)) AS response, user_signature IS NOT NULL AS signed
        FROM jobs WHERE client_key = unhex(?) AND outbound_device IS NULL ORDER BY rowid DESC LIMIT 1`,
     );
-    const start = async (mode) => {
-      child = spawn(binary, [], {
+    const start = async (mode, executable = binary) => {
+      child = spawn(executable, [], {
         env: { ...env, RIME_ADDR: upstream, RIME_JOB_PROTOCOL: mode },
         stdio: ["ignore", "pipe", "ignore"],
       });
@@ -206,9 +206,9 @@ export async function startServer(protocol = "shared") {
         local.close();
         await close();
       },
-      async restart(mode) {
+      async restart(mode, executable = binary) {
         await stop(child);
-        await start(mode);
+        await start(mode, executable);
       },
       async repairRelease(account) {
         await stop(child);
@@ -219,6 +219,9 @@ export async function startServer(protocol = "shared") {
         }
       },
       serveBuilds,
+      serveKit(root) {
+        return pointBuild(root, kitRoot, "shared");
+      },
       state: () => [
         ...db
           .prepare(`SELECT

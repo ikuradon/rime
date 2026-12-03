@@ -282,7 +282,7 @@ impl rime_server::ports::PushSender for NoPush {
   }
 }
 
-fn incoming_job(
+pub(super) fn incoming_job(
   account: Id,
   signer: Id,
   client: &Keys,
