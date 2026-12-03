@@ -8,6 +8,7 @@ import { expect, it } from "vite-plus/test";
 import {
   isLogRepairReply,
   RepairControl,
+  RepairRoundAbsent,
   RepairTakeoverDeclined,
   targetCommitment,
 } from "./repair-control.ts";
@@ -129,6 +130,22 @@ it("does not retry a takeover under another generation and reports a readable no
     control.takeover("44".repeat(32), range, replace, "0f".repeat(32), "0e".repeat(32)),
   ).rejects.toThrow("invalid_response");
   expect(sent).toHaveLength(3);
+});
+
+it("tells an absent round (available) apart from replies that do not fit the inquiry", async () => {
+  const replies: unknown[] = [
+    { result: "available", generation: 2 },
+    { result: "revoked", member_version: 3 },
+  ];
+  const api = {
+    request: () => Promise.resolve(replies.shift()),
+  } as unknown as ApiClient;
+  const range = (read("LogRepairReply.begun") as { round: { range: never } }).round.range;
+  const control = new RepairControl(api);
+  await expect(control.discover("44".repeat(32), range)).rejects.toBeInstanceOf(RepairRoundAbsent);
+  const other: unknown = await control.discover("44".repeat(32), range).catch((e: unknown) => e);
+  expect(other).toMatchObject({ code: "conflict" });
+  expect(other).not.toBeInstanceOf(RepairRoundAbsent);
 });
 
 it("keeps the same revoke body for a resend", () => {

@@ -5,6 +5,8 @@
 import { readFileSync } from "node:fs";
 import { currentSyncRules } from "@rime/api-types";
 import { expect, test, vi } from "vite-plus/test";
+import { ApiFailure } from "../api/index.ts";
+import { RepairRoundAbsent } from "../sync/repair-control.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { RepairKit } from "./repair-kit.ts";
 
@@ -77,7 +79,7 @@ test("a saved takeover reply past its deadline is not read as a hold: the curren
   expect(request).toHaveBeenCalledOnce();
   expect(request.mock.calls[0]?.[2]).toHaveProperty("replace");
   // 今の回は、新しい server_time とその後の照会（世代 0。新しい回は始めない）で確かめる。
-  await expect(kit.current()).rejects.toMatchObject({ code: "conflict" });
+  await expect(kit.current()).rejects.toBeInstanceOf(RepairRoundAbsent);
   expect(server).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledTimes(2);
   expect(request.mock.calls[1]?.[2]).toMatchObject({ action: "begin", generation: 0 });
@@ -100,4 +102,13 @@ test("a resend of an unknown takeover is not stopped by the rules check before s
     op_id: request0.operation,
     repair_id: request0.repairId,
   });
+});
+
+test("an HTTP 409 to the inquiry after a takeover is not taken as an absent round (t391 recheck)", async () => {
+  const { kit, request } = kitWith([reply], reply.round.expires_at - 600);
+  await kit.takeover(takeoverOf());
+  request.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  const cause: unknown = await kit.current().catch((error: unknown) => error);
+  expect(cause).toMatchObject({ code: "conflict", status: 409 });
+  expect(cause).not.toBeInstanceOf(RepairRoundAbsent);
 });

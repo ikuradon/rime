@@ -101,6 +101,17 @@ export class RepairTakeoverDeclined extends Error {
   }
 }
 
+/**
+ * 世代 0 の照会に、サーバが読める `available` で答えた（占有中の回が無い。自分の要求への応答）。既存の呼び出し側が
+ * 見る `conflict` のまま、HTTP 409（規則の更新・head の不一致など）や照会に合わない応答と区別できるようにする。
+ */
+export class RepairRoundAbsent extends ApiFailure {
+  constructor() {
+    super("conflict");
+    this.name = "RepairRoundAbsent";
+  }
+}
+
 /** 一つの要求を同じ op_id で送り直せる形で持つ（応答を失ったときに同じ確定へ収束させる）。 */
 export class RepairControl {
   constructor(private readonly api: ApiClient) {}
@@ -205,6 +216,7 @@ export class RepairControl {
       generation: 0,
       range,
     });
+    if (reply.result === "available") throw new RepairRoundAbsent();
     if (reply.result !== "begun") throw new ApiFailure("conflict");
     return reply;
   }

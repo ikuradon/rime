@@ -23,6 +23,7 @@
     type RepairStep,
   } from "../../../web/src/lib/account/repair-flow.ts";
   import { ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
+  import { RepairRoundAbsent } from "../../../web/src/lib/sync/repair-control.ts";
   import {
     REPAIR_BROWSER_NOT_RETIRED,
     REPAIR_CANCEL_REFUSED,
@@ -44,6 +45,7 @@
     REPAIR_STOPPED,
     REPAIR_TAKEN_OVER,
     REPAIR_TAKEN_OVER_UNCONFIRMED,
+    REPAIR_TAKEOVER_OWN_ROUND,
     REPAIR_TAKEOVER_REFUSED,
     REPAIR_TAKEOVER_UNKNOWN,
     REPAIR_UNUSABLE,
@@ -126,6 +128,12 @@
    * 照会で確かめる（`confirmTakeover`）。
    */
   let tookOver = $state<string>();
+  /**
+   * 結果が分からない交代の確かめで、このキット自身の別の回（交代の ID と違う）が占有していると照会で確かめた。
+   * 元の交代が確定してから閉じたのか、確定しなかったのかは分からないので、控え（同じ本文と op_id）は残し、その回を
+   * このキットの回として示す。確かめだけの段階では中止を出さない。
+   */
+  let ownRoundSeen = $state(false);
   /** 結果が分からない交代の、期限の後の読み取りだけの照会をした（控えごとに一度だけ自動で行う）。 */
   let takeoverRechecked = false;
   /** 中止の応答の後、このキットで新しい回を始められると照合できた。 */
@@ -321,6 +329,7 @@
     outside = found.outside;
     mine = found.mine;
     takeoverRefused = false;
+    ownRoundSeen = false;
     if (held) observed ??= performance.now();
     else observed = undefined;
     refused = false;
@@ -492,7 +501,10 @@
       await kit.takeover(request);
     } catch (cause) {
       if (takeoverOutcomeUnknown(cause)) {
-        if (pendingTakeover !== request) takeoverRechecked = false;
+        if (pendingTakeover !== request) {
+          takeoverRechecked = false;
+          ownRoundSeen = false;
+        }
         pendingTakeover = request;
         return;
       }
@@ -508,7 +520,9 @@
   /**
    * 交代の確定を受け取った後、今の回を新しい照会で確かめて示す。応答（保存済みのこともある）からは今の占有や保留を
    * 言わない。前の回の表示と操作はここで閉じ、照会か一覧の読取りに失敗したら、この段階のまま確かめ直しだけを出す
-   * （中止も同意も出さない）。回が無ければ（自分の要求への応答）終了に進む。
+   * （中止も同意も出さない）。終了に進むのは、照会にサーバが読める `available` で答えた（回が無い）ときだけ。
+   * HTTP 409（規則の更新・head の不一致など）、照会に合わない応答、通信の失敗は、回が続いているかを言えないので、
+   * 確かめ直せるこの段階に留める（理由は推測で示さない。L73）。
    */
   async function confirmTakeover() {
     phase = "takenOver";
@@ -517,10 +531,11 @@
     try {
       begun = await kit.current();
     } catch (cause) {
-      if (cause instanceof ApiFailure && cause.code === "conflict") {
+      if (cause instanceof RepairRoundAbsent) {
         phase = "ended";
         return;
       }
+      if (cause instanceof ApiFailure) return;
       throw cause;
     }
     showBegun(begun, begun.kind === "own" ? await kit.list() : undefined);
@@ -550,6 +565,11 @@
           pendingTakeover = undefined;
           tookOver = pending.repairId;
           await confirmTakeover();
+          return;
+        }
+        if (found.mine && !sameRepairRound(found.round, pending.replace)) {
+          // このキットの別の回（別のタブで始めたなど）。元の交代の結果とは別に扱い、控えを残す。
+          ownRoundSeen = true;
           return;
         }
         if (sameRepairRound(found.round, pending.replace)) pendingTakeover = undefined;
@@ -631,7 +651,9 @@
     {/if}
     <p><button type="button" disabled={busy} onclick={() => begin()}>復旧を始める</button></p>
   {:else if phase === "other" && round}
-    {#if held}
+    {#if pendingTakeover && ownRoundSeen}
+      <p class="warning" role="status">{REPAIR_TAKEOVER_OWN_ROUND}</p>
+    {:else if held}
       <p class="warning" role="status">{repairInProgress(targetCount)}</p>
     {:else}
       <p class="warning" role="status">{repairOccupied(targetCount)}</p>
