@@ -5,6 +5,7 @@
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { SasView } from "../pairing/sas-driver.ts";
+import { SasFirstFailure } from "../pairing/sas-start.ts";
 import { RegistrationBusy } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import {
@@ -140,6 +141,22 @@ function attemptWith(overrides: Partial<AttemptEnv> = {}) {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+test.each([
+  ["missing", "中継でこの照合コードの試行を確認できませんでした。"],
+  ["busy", "中継が混み合っていて、この照合を始められませんでした。"],
+  ["connection", "中継との通信を完了できませんでした。"],
+] as const)("the %s failure only shows a note for a confirmed return", async (reason, text) => {
+  const kept = attemptWith();
+  const returned = attemptWith();
+  kept.fail(new SasFirstFailure(reason));
+  returned.fail(new SasFirstFailure(reason, true));
+  await Promise.all([kept.attempt.ran, returned.attempt.ran]);
+  expect(kept.attempt.failure).toContain(text);
+  expect(returned.attempt.failure).toBe(kept.attempt.failure);
+  expect(kept.attempt.note).toBe("");
+  expect(returned.attempt.note).toBe(SAS_TEXT.slotReturned);
 });
 
 test("stages only move forward; a waiting view after comparing keeps comparing", () => {
@@ -555,8 +572,12 @@ test("runD1Sas: a completed check after the attempt stopped is not a success; fi
 test("fix 1 F1: closing while the lease is still being released turns an observed completion into the list check", async () => {
   const controller = new AbortController();
   const released = Promise.withResolvers<void>();
+  const releasing = Promise.withResolvers<void>();
   const job: BrowserOffer = {
-    finish: () => released.promise,
+    finish: () => {
+      releasing.resolve();
+      return released.promise;
+    },
     completed: () => Promise.resolve(true),
   };
   const outcome = runD1Sas(
@@ -569,8 +590,7 @@ test("fix 1 F1: closing while the lease is still being released turns an observe
     () => {},
   );
   // 確かめは真で、解放（`finish()`）を待っている間に閉じた。
-  await Promise.resolve();
-  await Promise.resolve();
+  await releasing.promise;
   controller.abort();
   released.resolve();
   await expect(outcome).rejects.toMatchObject({ name: "AbortError" });

@@ -84,7 +84,7 @@ export async function openAdd(page: Page): Promise<Locator> {
 /** 照合コードを入れて「絵文字で照合する」（作り物は P0 で止まる）。 */
 export async function begin(page: Page, sid = SID): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（カメラなし）").fill(sid.toUpperCase());
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill(sid.toUpperCase());
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect.poll(() => sasPoint(page)).toBe("P0");
   return sheet;

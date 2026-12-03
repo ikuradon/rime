@@ -71,7 +71,7 @@ async function openAdd(page: Page): Promise<void> {
 /** 照合コードを入れて「絵文字で照合する」（照合の部品が付き、作り物は P0 で止まる）。 */
 async function begin(page: Page): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（カメラなし）").fill(SID.toUpperCase());
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill(SID.toUpperCase());
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect.poll(() => sasPoint(page)).toBe("P0");
   return sheet;
@@ -409,7 +409,7 @@ test.describe("SAS の基準（画面の側）", () => {
       await expect(sheet).toBeVisible();
       await expect(page).toHaveURL(/\/devices\?sheet=add$/u);
       // 最初の段階から開き直す（前の試行のことは言わない）。
-      await expect(sheet.getByLabel("照合コード（カメラなし）")).toHaveValue("");
+      await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
       await settled(page);
       await begin(page);
       await devicesHook(page, "sasAdvance");
@@ -445,7 +445,7 @@ test.describe("SAS の基準（画面の側）", () => {
     await start(page);
     await openAdd(page);
     const sheet = addSheet(page);
-    await sheet.getByLabel("照合コード（カメラなし）").fill(SID);
+    await sheet.getByLabel("照合コード（8 桁の数字）").fill(SID);
     await sheet
       .getByRole("button", { name: "絵文字で照合する" })
       .evaluate((button: HTMLElement) => {

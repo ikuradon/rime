@@ -79,9 +79,11 @@
       <button type="button" class="secondary" onclick={stop}>中止する</button>
     {/if}
     {#if attempt.failure}
-      <p class="error" role="alert" data-sas-result>{attempt.failure}</p>
+      <div class="error" role="alert" data-sas-result>
+        <span>{attempt.failure}</span>
+        {#if attempt.note}<p class="muted">{attempt.note}</p>{/if}
+      </div>
     {/if}
-    {#if attempt.note}<p class="muted">{attempt.note}</p>{/if}
     <!-- 入力の段階に戻るのは `run` が返った後だけ（2.7。後片付けの間は理由の文だけ）。 -->
     {#if !attempt.running}
       <button type="button" class="secondary" onclick={onReset}>照合画面を閉じる</button>

@@ -15,8 +15,20 @@ import {
   type RegistrationLease,
 } from "../storage/index.ts";
 import { COMPARISON_MS, Deadline } from "./deadline.ts";
+import { ClockFailure } from "./clock-failure.ts";
 import { PairingRelay } from "./relay.ts";
-import { SasDriver, type SasView } from "./sas-driver.ts";
+import { POLL_MS, SasDriver, waitForSasPoll, type SasView } from "./sas-driver.ts";
+
+const REQUEST_MS = 8000;
+
+export class SasFirstFailure extends Error {
+  constructor(
+    readonly reason: "missing" | "busy" | "connection",
+    readonly slotReturned = false,
+  ) {
+    super("SAS first retrieval ended");
+  }
+}
 
 export interface SasStartContext {
   wasm: AccountWasm;
@@ -129,11 +141,21 @@ export async function joinSourceSas(
   if (!isSid(sid)) throw new ApiFailure("invalid_request");
   // The clock for the 10 minutes starts before any of the work of starting.
   const deadline = new Deadline(COMPARISON_MS);
-  await recordSasStart(ctx.lease.writer, sid);
+  const returnSlot = await recordSasStart(ctx.lease.writer, sid);
   const api = comparisonApi(ctx.api, deadline);
-  await api.server();
-  const relay = new PairingRelay(api, sid);
-  const view = await readFirst(relay);
+  const firstApi = ctx.api.withSignal(ctx.lease.signal).withRequestTimeout(REQUEST_MS);
+  const view = await readFirst(firstApi, sid, deadline, ctx.lease.signal, ctx.sleep).catch(
+    async (error: unknown) => {
+      ctx.lease.signal.throwIfAborted();
+      const failure = connectionFailure(error) ? new SasFirstFailure("connection") : error;
+      if (!(failure instanceof SasFirstFailure)) throw failure;
+      // Leaving readFirst fixes its result. Only this path can return the slot, while the
+      // caller still owns the lease. No response from the old read can enter acceptSource.
+      const returned = await returnSlot?.().catch(() => false);
+      ctx.lease.signal.throwIfAborted();
+      throw new SasFirstFailure(failure.reason, returned === true);
+    },
+  );
   deadline.shorten(view.receivedRemaining);
   await checkRegistration(ctx.lease.writer);
   // The first answer may come back after this device's 10 minutes: no commitment is made then.
@@ -148,7 +170,7 @@ export async function joinSourceSas(
 }
 
 function comparisonApi(api: ApiClient, deadline: Deadline): ApiClient {
-  return api.withRequestTimeout(8000).withGuard(() => {
+  return api.withRequestTimeout(REQUEST_MS).withGuard(() => {
     if (deadline.expired()) return Promise.reject(new ApiFailure("enrollment_closed"));
     return Promise.resolve();
   });
@@ -175,14 +197,62 @@ export function checkSasOrigin(origin: string): void {
     throw new ApiFailure("invalid_request");
 }
 
-async function readFirst(relay: PairingRelay) {
-  // One retry for a lost connection. A 404 (unknown, expired, or not ours) is final.
-  try {
-    return await relay.read();
-  } catch (error) {
-    if (!(error instanceof ApiFailure) || !["network", "unavailable"].includes(error.code)) {
-      throw error;
+function connectionFailure(error: unknown): boolean {
+  return (
+    (error instanceof ApiFailure && error.status === undefined && error.code === "network") ||
+    (error instanceof DOMException && error.name === "TimeoutError")
+  );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- One loop owns the first acquisition and its last HTTP failure.
+async function readFirst(
+  api: ApiClient,
+  sid: string,
+  deadline: Deadline,
+  signal: AbortSignal,
+  sleep = waitForSasPoll,
+) {
+  let previous429 = false;
+  const guarded = api.withGuard(() => {
+    if (deadline.remainingMs() < REQUEST_MS) {
+      return Promise.reject(
+        previous429 ? new SasFirstFailure("busy") : new ApiFailure("enrollment_closed"),
+      );
     }
-    return relay.read();
+    // This send replaces the previous answer as the basis for any final classification.
+    previous429 = false;
+    return Promise.resolve();
+  });
+  await guarded.server();
+  const relay = new PairingRelay(guarded, sid);
+  let delay = POLL_MS;
+  let connectionRetry = true;
+  /* oxlint-disable eslint/no-await-in-loop -- Each result controls the next signed request. */
+  for (;;) {
+    try {
+      return await relay.read(() => {
+        signal.throwIfAborted();
+        if (deadline.expired()) throw new ApiFailure("enrollment_closed");
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof ApiFailure)) throw error;
+      if (!(error instanceof ClockFailure) && error.status === 404 && error.code === "not_found")
+        throw new SasFirstFailure("missing");
+      if (
+        !(error instanceof ClockFailure) &&
+        error.status === 429 &&
+        error.code === "rate_limited"
+      ) {
+        delay = Math.min(Math.max(error.retry_after_ms ?? delay, POLL_MS), 60_000);
+        if (deadline.remainingMs() < delay + REQUEST_MS) throw new SasFirstFailure("busy");
+        previous429 = true;
+        await sleep(delay, signal);
+        continue;
+      }
+      if (!connectionRetry || !["network", "unavailable"].includes(error.code)) throw error;
+      connectionRetry = false;
+    }
   }
+  /* oxlint-enable eslint/no-await-in-loop */
 }
