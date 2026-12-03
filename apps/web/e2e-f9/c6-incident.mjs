@@ -10,21 +10,40 @@ const address = new URL(process.env["RIME_C6_WEB_ORIGIN"] ?? "");
 if (address.protocol !== "https:" || address.href !== address.origin + "/")
   throw new Error("RIME_C6_WEB_ORIGIN must be the HTTPS origin of the disposable C6 deployment");
 const terminal = createInterface({ input: stdin, output: stdout });
+class NotReady extends Error {}
+
 try {
   const browser = await chromium.launch({ channel: "chromium", headless: false });
   try {
     const page = await browser.newPage();
     await page.goto(address.origin);
-    const answer = await terminal.question(
-      "C6 専用の新しいアカウントで端末とキットを準備してください。準備後、C6 と入力すると試験用の X と H を書きます。\n",
-    );
-    if (answer === "C6") await createIncident(page);
-    await terminal.question("Enter で試験用 PC ブラウザを閉じます。\n");
+    await prepare(page);
   } finally {
     await browser.close();
   }
 } finally {
   terminal.close();
+}
+
+async function prepare(page) {
+  for (;;) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Keep the same browser and account while the owner finishes enrollment.
+    const answer = await terminal.question(
+      "C6 専用の新しいアカウントで端末とキットを準備してください。C6 で試験用の X と H を書き、Enter だけで閉じます。\n",
+    );
+    if (answer !== "C6") return;
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Only a failed read-only preflight can retry.
+      await createIncident(page);
+    } catch (error) {
+      if (!(error instanceof NotReady)) throw error;
+      stdout.write(`${error.message}\n`);
+      continue;
+    }
+    // oxlint-disable-next-line eslint/no-await-in-loop -- The first successful write ends the prompt.
+    await terminal.question("Enter で試験用 PC ブラウザを閉じます。\n");
+    return;
+  }
 }
 
 async function createIncident(page) {
@@ -48,14 +67,19 @@ async function createIncident(page) {
         active.filter(({ kind }) => kind === "recovery_kit").length !== 2 ||
         !active.some(({ device_key: key }) => key === author.key)
       )
-        throw new Error("C6 needs the new PC browser, paired iPhone, and two eligible kits");
+        throw new NotReady(
+          "PC と iPhone と二つのキットの登録を済ませ、同じ窓で C6 と入力し直してください。",
+        );
       const { records } = await author.call("GET", "/v1/sync/records/after/0");
       const epoch = records.findLast(({ kind }) => kind === "checkpoint");
-      if (epoch === undefined) throw new Error("Wait for the membership checkpoint on the PC");
+      if (epoch === undefined)
+        throw new NotReady("PC の端末一覧でログの公開を待ってから、C6 と入力し直してください。");
       const { wraps } = await author.call("GET", `/v1/sync/checkpoints/${epoch.header.seq}/wraps`);
       const recipients = new Set(wraps.map(({ recipient_key: key }) => String(key)));
       if (!active.every(({ device_key: key }) => recipients.has(key)))
-        throw new Error("Wait for the latest membership checkpoint on the PC Devices page");
+        throw new NotReady(
+          "PC の端末一覧でメンバーの公開を待ってから、C6 と入力し直してください。",
+        );
       const x = await author.appendMarked(Uint8Array.of(0x7b));
       const h = await author.appendMarked(Uint8Array.of(0x7b));
       stdout.write(`C6: X=${x.seq}, H=${h.seq}\n`);

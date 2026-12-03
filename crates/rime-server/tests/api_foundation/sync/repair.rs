@@ -1,6 +1,7 @@
+use nostr::prelude::Keys;
 use rime_api::{
-  LogRepairControl, LogRepairRange, LogRepairReply, LogRepairRound, LogRepairTargets, PairingKind,
-  PairingMessage,
+  JobClaim, JobStep, JobStepReply, LeaseRef, LogRepairControl, LogRepairRange, LogRepairReply,
+  LogRepairRound, LogRepairTargets, PairingKind, PairingMessage,
 };
 use rime_core::sync::{
   MemberRoles, RecoveryEvidence, RepairBoundary, RepairEntry, RepairGrantDraft, RepairRound,
@@ -1326,6 +1327,148 @@ async fn alternate_repair_kit_cannot_read_or_cancel_after_publication_intent() {
     control(&f.app, &f.alternate, &cancel, NOW).await.0,
     StatusCode::SERVICE_UNAVAILABLE,
   );
+}
+
+#[tokio::test]
+async fn repair_closes_old_authorization_and_requires_the_new_head_and_membership() {
+  let f = Incident::new().await;
+  let client = Keys::generate();
+  let (old_path, old_lease) = bound_honest_job(&f, &client, "before repair").await;
+  let old_version = version(&f.files, &f.account, 2);
+  let old_head = f.range.head.clone();
+  let old_authorize = JobStep::Authorize {
+    lease: old_lease,
+    sync_head: old_head.clone(),
+    member_version: old_version,
+    valid_before: None,
+  };
+  assert!(matches!(
+    ok::<JobStepReply>(
+      &at(
+        &f.app,
+        &f.honest,
+        "POST",
+        &old_path,
+        json(&old_authorize),
+        NOW,
+      )
+      .await,
+    ),
+    JobStepReply::Authorized { .. }
+  ));
+
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round");
+  };
+  assert_eq!(
+    at(
+      &f.app,
+      &f.honest,
+      "POST",
+      &old_path,
+      json(&old_authorize),
+      NOW
+    )
+    .await
+    .0,
+    StatusCode::SERVICE_UNAVAILABLE
+  );
+  let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round.clone(), &[]), NOW).await);
+  let recipient = DeviceKey::generate(&mut OsRng);
+  let evidence = reshare_repair(&f, &recipient, NOW).await;
+  let candidate = f.candidate(&round, &evidence, &recipient, false);
+  stage_v2(&f.app, &recipient, &candidate, NOW).await;
+  let published: SyncHead =
+    ok(&publish_v2(&f.app, &recipient, &candidate.publish(random()), NOW).await);
+  assert_eq!(published.seq, old_head.seq + 1);
+  assert_eq!(
+    at(
+      &f.app,
+      &f.honest,
+      "POST",
+      &old_path,
+      json(&old_authorize),
+      NOW
+    )
+    .await
+    .0,
+    StatusCode::GONE
+  );
+  let authorization_count = || row_count(&sql(&f.files), "SELECT count(*) FROM job_authorizations");
+  assert_eq!(authorization_count(), 0);
+
+  let (fresh_path, lease) = bound_honest_job(&f, &client, "after repair").await;
+  let current_version = version(&f.files, &f.account, 2);
+  assert!(current_version > old_version);
+  for (head, member_version) in [
+    (old_head, current_version),
+    (published.clone(), old_version),
+  ] {
+    let request = JobStep::Authorize {
+      lease: lease.clone(),
+      sync_head: head,
+      member_version,
+      valid_before: None,
+    };
+    let response = at(&f.app, &f.honest, "POST", &fresh_path, json(&request), NOW).await;
+    assert_eq!(response.0, StatusCode::CONFLICT);
+    assert_eq!(authorization_count(), 0);
+  }
+  let fresh = JobStep::Authorize {
+    lease,
+    sync_head: published,
+    member_version: current_version,
+    valid_before: None,
+  };
+  let response = at(&f.app, &f.honest, "POST", &fresh_path, json(&fresh), NOW).await;
+  assert!(matches!(
+    ok::<JobStepReply>(&response),
+    JobStepReply::Authorized { .. }
+  ));
+  assert_eq!(authorization_count(), 1);
+}
+
+async fn bound_honest_job(f: &Incident, client: &Keys, label: &str) -> (String, LeaseRef) {
+  let job = jobs::incoming_job(
+    f.account.to_bytes(),
+    f.honest_pairs.1.share.public_key().to_bytes(),
+    client,
+    label,
+    NOW,
+    NOW + 120,
+  );
+  let id = Hex32::from_bytes(
+    &f.store
+      .enqueue_job(job, f.files.clock.clone())
+      .await
+      .unwrap(),
+  );
+  let base = format!("/v1/jobs/{}", id.as_str());
+  let claim: JobClaim = ok(
+    &at(
+      &f.app,
+      &f.honest,
+      "POST",
+      &format!("{base}/claim"),
+      b"{}".to_vec(),
+      NOW,
+    )
+    .await,
+  );
+  let lease = LeaseRef {
+    lease_id: claim.lease.lease_id,
+    fence: claim.lease.fence,
+  };
+  let steps = format!("{base}/steps");
+  let bind = JobStep::BindRequest {
+    lease: lease.clone(),
+    request_key: op(),
+    request_digest: op(),
+  };
+  let _: JobStepReply = ok(&at(&f.app, &f.honest, "POST", &steps, json(&bind), NOW).await);
+  (steps, lease)
 }
 
 #[tokio::test]

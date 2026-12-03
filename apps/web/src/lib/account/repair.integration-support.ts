@@ -22,6 +22,7 @@ import { append } from "../ui/client-settings.ts";
 import { browser, required } from "../ui/flow-support.ts";
 import { settingsOf } from "../ui/session-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
+import type { SyncWasm } from "../sync/wasm.ts";
 import { checkpointState } from "../sync/checkpoint.ts";
 import { memberRoles } from "../sync/rotate.ts";
 import { carriedApprovalIndex, emptyState, type State } from "../sync/state.ts";
@@ -240,7 +241,7 @@ export async function rotateMarked(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
   body: State = emptyState(),
-): Promise<SyncHead> {
+): Promise<{ head: SyncHead; anchor: Uint8Array }> {
   const wasm = await kitWasm();
   const { api, key, accountId } = owner;
   const { epoch, memberVersion } = await lastCheckpoint(api);
@@ -280,8 +281,22 @@ export async function rotateMarked(
         base: publish.base,
         wraps: sealed.wraps.slice(start, start + MAX_EPOCH_WRAPS_PER_REQUEST),
       });
-    return await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+    const head = await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+    return { head, anchor: sealedAnchorBytes(sealed) };
   } finally {
     sealed.free();
+  }
+}
+
+function sealedAnchorBytes(sealed: ReturnType<SyncWasm["sealCheckpoint"]>): Uint8Array {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- This fixture uses the generated WASM SealedCheckpoint, whose anchor() is omitted from the writer interface.
+  const checkpoint = sealed as typeof sealed & {
+    anchor(): ReturnType<SyncWasm["TrustAnchor"]["fromBytes"]>;
+  };
+  const anchor = checkpoint.anchor();
+  try {
+    return anchor.toBytes();
+  } finally {
+    anchor.free();
   }
 }

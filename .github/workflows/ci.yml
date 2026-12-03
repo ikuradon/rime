@@ -122,3 +122,4 @@ jobs:
           path: |
             target/f9-rb/diagnostics/stages.jsonl
             target/f9-rb/diagnostics/step-trace.jsonl
+            target/f9-rb/diagnostics/registration.jsonl

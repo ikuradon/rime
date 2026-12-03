@@ -59,6 +59,14 @@ async function oldPermissionStopped(server, client, paired, publicKey) {
   if (latest.job !== previous) expect(latest.signed).toBe(0);
 }
 
+async function signWithNewApproval(world, device, deviceKey, userKey, label) {
+  await device.ready(deviceKey);
+  const client = await world.connect(device);
+  const { request, job } = await requestSignature(world.server, client, label);
+  await device.deliver(job);
+  await verifySignature(world.server, client, request, userKey, deviceKey);
+}
+
 test.use({ protocol: "shared" });
 
 test("a kit repairs a stopped log through a new browser within the fixed round", async ({
@@ -151,7 +159,9 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       await expect(page.getByRole("heading", { name: "権限ログの復旧" })).toHaveCount(0);
     });
 
-    const firstKit = await world.kitPage();
+    // The popup shares this profile's IndexedDB and service worker with its original page.
+    const recovered = await world.newDevice();
+    const firstKit = recovered.page;
     await stage("the first kit diagnoses X before any round", async () => {
       await openKit(firstKit, first);
       await shoot(firstKit, "kit-diagnosed", pictures);
@@ -294,6 +304,11 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       await popup.close();
     });
 
+    await stage("R-c2: N signs with a new approval and the original user key", async () => {
+      const key = db.devices().find(({ name }) => name === "Recovered browser").key;
+      await signWithNewApproval(world, recovered, key, userKey, "new approval on N");
+    });
+
     await stage("the round ends with the expected members", () => {
       const rows = db.devices();
       const state = (key) => rows.find((row) => row.key === key)?.state;
@@ -326,7 +341,9 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         // X で止まった表示のまま（読み込み直さない）のページで確認し直し、表示が消えること（読み直して H+1 を
         // 保存した）を待つ。周期の確認が先に消していれば、押さずに同じ結果を確かめる。
         const retry = button(paired.page, "もう一度確認する");
-        if ((await retry.count()) > 0) await retry.first().click();
+        await retry.evaluateAll(([present]) => {
+          if (present instanceof HTMLButtonElement) present.click();
+        });
         await expect(stopped).toHaveCount(0, { timeout: 60_000 });
         await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
         await paired.page.goto(`${webOrigin}/devices`);
@@ -334,6 +351,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         const pairedKey = db.devices().find(({ name }) => name === "Paired browser").key;
         await paired.ready(pairedKey);
         await oldPermissionStopped(server, existingClient, paired, userKey);
+        await signWithNewApproval(world, paired, pairedKey, userKey, "new approval outside T");
         await shoot(paired.page, "paired-resumed", pictures);
       },
     );
@@ -343,6 +361,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
     await stage(
       "R-c2: the remaining kit crosses H+1 and recovers a new browser through 4.7",
       async () => {
+        const before = new Set(db.devices().map(({ key }) => key));
         await recover(restored, second);
         await shoot(restored.page, "remaining-kit-recovered", pictures);
         const rows = db.devices();
@@ -353,6 +372,14 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
             ({ name, state: current }) => name === "Recovered browser" && current === "active",
           ),
         ).toHaveLength(2);
+        const recipient = rows.find(({ key, kit }) => kit === null && !before.has(key));
+        await signWithNewApproval(
+          world,
+          restored,
+          recipient.key,
+          userKey,
+          "new approval after 4.7",
+        );
         await restored.page.goto(kitOrigin);
         await replaceKit(restored.page, replacementFile);
         const replacement = db

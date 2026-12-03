@@ -28,6 +28,8 @@ import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { describeError } from "../ui/messages.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { REPAIR_REREGISTER } from "../ui/repair-text.ts";
+import { approveClient, listClients, loadPending, resumeApprovals } from "../ui/clients.ts";
+import { settingsOf } from "../ui/session-support.ts";
 import { available, launchDeviceServer, requestUrl } from "./integration-support.ts";
 import { devices } from "./index.ts";
 import { RecoveryBrowser } from "./recovery.ts";
@@ -155,7 +157,7 @@ beforeAll(async () => {
   await appendMarked(owner, previous.head, Uint8Array.of(0x7b));
   const x = await headAfter(owner);
   // 範囲の中の通常の checkpoint（試験 9）。
-  const ordinary = await rotateMarked(owner, x);
+  const { head: ordinary } = await rotateMarked(owner, x);
   // 範囲の中の、読める block（タグも正しい）。X を正当と読んだ端末は H+1 まで進む（item 62）。
   await appendReadable(owner, ordinary, {
     kind: "restrict",
@@ -797,7 +799,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "R-c2 4 and 9: a second F9 hands N the past H+1 anchor, and readers cross both repairs",
+  "R-c2 4 and 9: N rejects an anchor after P, then publishes with the past H+1 anchor",
   async () => {
     const { server, wasm, kits, n, second, previous, published } = required();
     // 一回目の N が二回目の X を書く（T2 は N だけ）。
@@ -805,6 +807,9 @@ test.skipIf(!available)(
     const author = { api: nApi, key: n.key, accountId: second.accountId };
     const p2 = await headAfter(second);
     await appendMarked(author, p2, Uint8Array.of(0x7b));
+    const { head: h2, anchor: laterAnchor } = await rotateMarked(author, await headAfter(second));
+    expect(headOfAnchor(wasm, laterAnchor)).toEqual(h2);
+    expect(h2.seq).toBeGreaterThan(p2.seq);
     expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
 
     const kitDb = freshDb();
@@ -821,7 +826,8 @@ test.skipIf(!available)(
     expect(repairOpened.kit.diagnosis.previous.head).toEqual(p2);
     expect(headOfAnchor(wasm, repairOpened.kit.diagnosis.anchor)).toEqual(published);
     repairOpened.kit.free();
-    const second2 = await runRepair(server, kits.later, kitDb);
+    const second2 = await runRepair(server, kits.later, kitDb, laterAnchor);
+    expect(second2.published.seq).toBe(h2.seq + 1);
     required().dbs.push(second2.n.db);
     second2.n.key.free();
 
@@ -835,6 +841,75 @@ test.skipIf(!available)(
   },
   240_000,
 );
+
+function isSessionStart(input: string | URL | Request, init?: RequestInit): boolean {
+  return new URL(requestUrl(input)).pathname === "/v1/sessions" && init?.method === "POST";
+}
+
+// F4 (R-b follow-up 5): run this regression once copies are bound to the latest repair ID.
+// oxlint-disable-next-line vitest/no-disabled-tests -- the existing settings flow attempts to send this copy
+test.skip("F9 L78 rejects a settings copy without the latest repair ID after H+1", async () => {
+  const { server, second, wasm, published } = required();
+  const settings = settingsOf(second);
+  const resumed = await second.log.catchUp();
+  if (resumed.result !== "current") throw new Error("expected the honest reader to resume");
+  expect(resumed.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+
+  const key = wasm.DeviceKey.generate();
+  const client = key.publicKey;
+  key.free();
+  await connectClient(second, client);
+  const row = (await listClients(settings)).find((entry) => entry.client === client);
+  if (!row?.session) throw new Error("expected an existing session");
+  let interrupted = false;
+  const offline = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+    if (!isSessionStart(input, init)) return server.forward(input, init);
+    interrupted = true;
+    return Promise.reject(new Error("fixture: session start lost before delivery"));
+  });
+  await expect(
+    approveClient(
+      { ...settings, api: offline },
+      client,
+      "reauthorize",
+      { signKinds: [1, 7], crypto: [] },
+      { basis: row.startBasis, generation: row.session.generation },
+    ),
+  ).rejects.toBeDefined();
+  expect(interrupted).toBe(true);
+  const copy = loadPending(settings).find((entry) => entry.client === client);
+  if (copy === undefined) throw new Error("expected a stored session start");
+  // Preserve a version-2 copy with the fields available before the repair-ID binding.
+  localStorage.setItem(
+    `rime.settings-approval/2/${copy.accountId}/${copy.operationId}`,
+    JSON.stringify({
+      v: 2,
+      accountId: copy.accountId,
+      client: copy.client,
+      deviceKey: copy.deviceKey,
+      expectedGeneration: copy.expectedGeneration,
+      kind: copy.kind,
+      operationId: copy.operationId,
+      permissions: copy.permissions,
+      provisionalFrom: copy.provisionalFrom,
+      provisionalSeq: copy.provisionalSeq,
+      signerKey: copy.signerKey,
+      stage: "http",
+      startBy: copy.startBy,
+    }),
+  );
+  let sent = 0;
+  const online = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+    if (!isSessionStart(input, init)) return server.forward(input, init);
+    sent += 1;
+    return Promise.reject(new Error("fixture: prevent delivery of the old settings copy"));
+  });
+  await resumeApprovals({ ...settings, api: online }).catch(() => null);
+  expect(sent).toBe(0);
+  const after = (await listClients(settings)).find((entry) => entry.client === client);
+  expect(after?.session).toEqual(row.session);
+  expect(after?.permissionsV2).toEqual(row.permissionsV2);
+}, 80_000);
 
 test.skipIf(!available)(
   "R-c2 8: an unmarked X is not an observation and the reader stays stopped",

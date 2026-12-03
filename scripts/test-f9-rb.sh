@@ -20,7 +20,7 @@ unset VITE_RIME_UI_HARNESS VITE_RIME_LEAVE_CONFIRM VITE_RIME_NOTIFICATION_PROBE
 
 umask 077
 mkdir -p target/i6-c3 "$RIME_F9_DIAGNOSTICS"
-rm -f "$RIME_F9_DIAGNOSTICS/step-trace.jsonl"
+rm -f "$RIME_F9_DIAGNOSTICS/step-trace.jsonl" "$RIME_F9_DIAGNOSTICS/registration.jsonl"
 printf '%s\n' '{"stage":"build current server, Web and Kit"}' >"$RIME_F9_DIAGNOSTICS/stages.jsonl"
 rm -rf target/f9-rb/screens
 echo 'Preparing the F9 products'
