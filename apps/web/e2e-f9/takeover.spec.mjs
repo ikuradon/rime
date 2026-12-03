@@ -10,6 +10,7 @@ import { kitOrigin } from "../e2e-i6/server.mjs";
 import {
   CANCEL_REFUSED,
   CONFIRM_TARGETS,
+  IN_PROGRESS,
   alert,
   button,
   countCancels,
@@ -107,46 +108,55 @@ test("another eligible kit replaces the occupied round in one request and the re
       },
     );
 
-    const refusals = [];
-    starter.on("response", (response) => {
-      if (isControl(response.request())) refusals.push(response.status());
-    });
+    /** 押した操作が送った制御の要求（POST /v1/sync/log-repair）の応答を待つ。 */
+    const controlReply = async (page, press) => {
+      const [reply] = await Promise.all([
+        page.waitForResponse((response) => isControl(response.request())),
+        press(),
+      ]);
+      return reply.status();
+    };
+
     await stage(
       "the replaced kit's open screen cannot cancel or confirm the new round",
       async () => {
-        await button(starter, "中止する").click();
+        // 中止の前の照会を、サーバは旧い占有者の鍵として拒否する（引継ぎ先の記録）。中止は送らない。
+        const starterCancels = countCancels(starter);
+        expect(await controlReply(starter, () => button(starter, "中止する").click())).toBe(403);
         await alert(starter, CANCEL_REFUSED);
+        expect(starterCancels()).toBe(0);
         await starter
           .getByLabel("判定の見落としや不具合で、自分の端末も一覧に含まれることがあります。")
           .check();
         await starter
           .getByLabel("確定した失効は戻せません。失効させた端末は、後で登録し直せます。")
           .check();
-        await button(starter, "一覧の端末とキットを失効させる").click();
-        await expect(starter.getByRole("alert").first()).toBeVisible();
+        // 前の回の失効の確定も、その前の照会でサーバが拒否する。
+        expect(
+          await controlReply(starter, () =>
+            button(starter, "一覧の端末とキットを失効させる").click(),
+          ),
+        ).toBe(403);
+        await expect(button(starter, "一覧の端末とキットを失効させる")).toBeEnabled();
         await expect(starter.getByText("一覧の失効を確認しました。")).toHaveCount(0);
-        // サーバは旧い占有者の照会と確定を拒否した（旧い占有者の鍵は引継ぎ先の記録にある）。
-        expect(refusals.length).toBeGreaterThanOrEqual(2);
-        expect(refusals.every((code) => code === 403)).toBe(true);
         expect(fixture.openGeneration()).toBe(2);
         expect(db.devices().find(({ key }) => key === author)?.state).toBe("active");
       },
     );
 
     await stage("the replaced kit reopened cannot take the round back either", async () => {
-      const before = refusals.length;
+      // 開き直した旧い占有者は、もう適格なキットでないので回の占有中に公開鎖を読めない（L138）。一覧の件数だけを
+      // 示し、照会・中止・交代の導線を出さない。
       const reopened = await kitPage(world, first);
-      reopened.on("response", (response) => {
-        if (isControl(response.request())) refusals.push(response.status());
-      });
-      await status(reopened, "権限ログが最初に読めなくなった位置");
-      await button(reopened, "復旧を始める").click();
-      await expect(reopened.getByRole("alert").first()).toBeVisible();
-      await expect(reopened.getByText(OCCUPIED)).toHaveCount(0);
+      await status(reopened, IN_PROGRESS);
+      await expect(button(reopened, "もう一度確認する")).toBeVisible();
+      await expect(button(reopened, "復旧を始める")).toHaveCount(0);
+      await expect(button(reopened, "この復旧を中止する")).toHaveCount(0);
+      await expect(button(reopened, "中止できる回を確かめる")).toHaveCount(0);
       await expect(button(reopened, TAKEOVER)).toHaveCount(0);
-      await expect(reopened.getByText(CONFIRM_TARGETS)).toHaveCount(0);
-      expect(refusals.length).toBeGreaterThan(before);
-      expect(refusals.slice(before).every((code) => code === 403)).toBe(true);
+      await button(reopened, "もう一度確認する").click();
+      await status(reopened, IN_PROGRESS);
+      await expect(button(reopened, TAKEOVER)).toHaveCount(0);
       expect(fixture.openGeneration()).toBe(2);
     });
 
