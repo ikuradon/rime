@@ -26,6 +26,8 @@ const TAKEN_OVER = "前の回を中止して、このキットで復旧を始め
 const TAKEOVER_UNKNOWN =
   "中止と開始の結果をまだ確認できていません。もう一度押すと、同じ要求を送り直して結果を確かめます。";
 const CONTROL = "**/v1/sync/log-repair";
+const DEVICES = "**/v1/devices";
+const TAKEN_OVER_UNCONFIRMED = "このキットの回の状態をまだ確認できていません。";
 
 const isControl = (request) =>
   request.method() === "POST" && request.url().endsWith("/v1/sync/log-repair");
@@ -90,12 +92,34 @@ test("another eligible kit replaces the occupied round in one request and the re
     });
 
     await stage(
-      "the same takeover sent again confirms the saved reply and shows the new round",
+      "the same takeover sent again confirms the saved reply; a failed list read shows neither the old round nor a cancel (t391 P2-2)",
       async () => {
         await other.unroute(CONTROL, breakTakeover);
+        // 確定の後の最初の一覧の読取りだけを失敗させる。
+        let listFailed = false;
+        const failList = async (route) => {
+          if (route.request().method() !== "GET" || listFailed) {
+            await route.continue();
+            return;
+          }
+          listFailed = true;
+          await route.abort("connectionreset");
+        };
+        await other.route(DEVICES, failList);
         await button(other, TAKEOVER).click();
         await status(other, TAKEN_OVER);
+        await status(other, TAKEN_OVER_UNCONFIRMED);
+        const retry = button(other, "このキットの回を確かめる");
+        await expect(retry).toBeEnabled();
+        expect(listFailed).toBe(true);
+        await expect(other.getByText(OCCUPIED)).toHaveCount(0);
+        await expect(button(other, "この復旧を中止する")).toHaveCount(0);
+        await expect(button(other, TAKEOVER)).toHaveCount(0);
+        await expect(other.getByText(CONFIRM_TARGETS)).toHaveCount(0);
+        await other.unroute(DEVICES, failList);
+        await retry.click();
         await status(other, CONFIRM_TARGETS);
+        await status(other, TAKEN_OVER);
         expect(takeovers).toHaveLength(2);
         expect(takeovers[1]).toBe(takeovers[0]);
         const body = JSON.parse(takeovers[0]);

@@ -318,17 +318,27 @@ export class RepairKit {
   /**
    * 原子的な交代（docs/i6-log-repair.md「別の根拠による中止・交代」）。照会で確かめた別のキットの回の中止と、この
    * キットの新しい回の開始を一つの要求で送る。旧い占有者は、サーバが引継ぎ先の記録に残すので取り返せない。
-   * 応答の新しい回は `begin` と同じ照合（範囲、このキットが T の外か、保存した失効の要求）で受け取る。
+   * 戻ると分かるのは、サーバが交代を確定したこと（同じ要求の再送では保存済みの応答のこともある）だけ。応答の回が
+   * 今も占有中か、保留かは言えないので、今の回は `current` の新しい照会で確かめる。送る前に規則の確認はしない
+   * （規則が違えばサーバが拒否する）。結果が分からない同じ交代の再送を、送る前の確認の失敗で止めないため。
    */
-  async takeover(request: RepairTakeover): Promise<RepairBegin> {
-    const serverTime = await checkServerRules(this.client);
-    const begun = await new RepairControl(this.client).takeover(
+  async takeover(request: RepairTakeover): Promise<void> {
+    await new RepairControl(this.client).takeover(
       this.accountId,
       this.repairRange(),
       request.replace,
       request.repairId,
       request.operation,
     );
+  }
+
+  /**
+   * 今の回を確かめて受け取る（交代の確定の後）。#167 と同じ根拠（照会の前に同じサーバから受け取った時刻と、その後の
+   * 照会）で保留を判断し、自分の通常の回なら `begin` と同じ照合で受け取る。回が無ければ conflict（新しい回は始めない）。
+   */
+  async current(): Promise<RepairBegin> {
+    const serverTime = await checkServerRules(this.client);
+    const begun = await new RepairControl(this.client).discover(this.accountId, this.repairRange());
     return this.accept(begun, serverTime);
   }
 

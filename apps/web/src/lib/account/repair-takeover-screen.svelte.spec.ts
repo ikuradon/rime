@@ -1,9 +1,10 @@
-// oxlint-disable vitest/require-mock-type-parameters, eslint/max-lines-per-function, vitest/no-conditional-in-test -- The fake kit keeps the screen's call types; a switchable reply is fixture setup.
+// oxlint-disable vitest/require-mock-type-parameters, eslint/max-lines-per-function, eslint/max-lines, vitest/no-conditional-in-test -- Each takeover row and each t391 regression is one case. The fake kit keeps the screen's call types; a switchable reply is fixture setup.
 // F9 R-b 追補 4（t389、t374 の F3）: 別の適格なキットの原子的な交代（docs/i6-log-repair.md「別の根拠による中止・交代」）。
 // 占有中の回の画面は、P の recoverer・有効・T の外のキットにだけ、旧い回の中止と新しい回の開始を一つの要求で出す。
 // 送る直前の照会で、示した回（ID と世代）がなお通常の占有中と確かめ、照会が返した本文を `replace` にして送る。照会の
 // 失敗・別の回・保留の回では送らない。結果が不明なら同じ本文と op_id で送り直す（L73）。旧い占有者の画面は取り返せない。
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { DeviceList, LogRepairRound } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
@@ -11,7 +12,9 @@ import { RepairTakeoverDeclined } from "../sync/repair-control.ts";
 import {
   REPAIR_CANCEL_REFUSED,
   REPAIR_CONFIRM_TARGETS,
+  REPAIR_ENDED,
   REPAIR_TAKEN_OVER,
+  REPAIR_TAKEN_OVER_UNCONFIRMED,
   REPAIR_TAKEOVER_REFUSED,
   REPAIR_TAKEOVER_UNKNOWN,
   repairInProgress,
@@ -82,14 +85,21 @@ function list(state: "active" | "revoked" = "active"): DeviceList {
   };
 }
 
+/** 交代の新しい回（このキットの回。ID は送った交代の ID）。 */
+function ownFor(request: RepairTakeover | undefined): RepairBegin {
+  return { ...own, round: { ...next, repair_id: request?.repairId ?? next.repair_id } };
+}
+
 function fakeKit(
   options: {
     shown?: RepairFound;
     discover?: () => Promise<RepairFound>;
     takeover?: (request: RepairTakeover) => Promise<RepairBegin>;
+    current?: () => Promise<RepairBegin>;
     list?: () => Promise<DeviceList>;
   } = {},
 ) {
+  const sent: RepairTakeover[] = [];
   const kit = {
     key: KEY,
     diagnosis: { failed: occupied.range.failed, previous: { head: occupied.range.previous } },
@@ -101,14 +111,20 @@ function fakeKit(
     ),
     targets: vi.fn(() => []),
     revoke: vi.fn(() => Promise.resolve()),
-    cancel: vi.fn(() => Promise.resolve()),
+    cancel: vi.fn((_round: LogRepairRound, _operation?: string) => Promise.resolve()),
     canRestart: vi.fn(() => Promise.resolve(true)),
     // 送る直前の照会。既定は、示した回と同じ回を通常の占有中として返す（本文は別の値: 期限が照会の時点のもの）。
     discover: vi.fn(
       options.discover ??
         (() => Promise.resolve({ ...found, round: { ...occupied, expires_at: NOW + 1100 } })),
     ),
-    takeover: vi.fn(options.takeover ?? ((_request: RepairTakeover) => Promise.resolve(own))),
+    // 交代の応答（確定）。修正前の画面が受け取る形（新しい回）でも返すので、同じ試験を前後で流せる。
+    takeover: vi.fn((request: RepairTakeover) => {
+      sent.push(request);
+      return options.takeover?.(request) ?? Promise.resolve(ownFor(request));
+    }),
+    // 交代の確定の後の新しい照会（今の回）。既定は、交代の新しい回がこのキットの通常の回として返る。
+    current: vi.fn(options.current ?? (() => Promise.resolve(ownFor(sent.at(-1))))),
     cancelOwnRevocation: vi.fn(() => Promise.resolve()),
   };
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the screen uses only these members
@@ -118,6 +134,7 @@ function fakeKit(
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.useRealTimers();
 });
 
 async function showOccupied(typed: RepairKit, count = 2) {
@@ -130,8 +147,8 @@ test("an eligible kit replaces another kit's ordinary round with one request bou
   const { kit, typed } = fakeKit();
   await showOccupied(typed);
   await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
-  expect(await screen.findByText(REPAIR_TAKEN_OVER)).toBeTruthy();
-  expect(screen.getByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(screen.getByText(REPAIR_TAKEN_OVER)).toBeTruthy();
   expect(kit.discover).toHaveBeenCalledOnce();
   // 照会が返した本文（期限が照会の時点のもの）を replace にして一度だけ送る。中止を別に送らない。
   expect(kit.takeover).toHaveBeenCalledOnce();
@@ -141,6 +158,8 @@ test("an eligible kit replaces another kit's ordinary round with one request bou
   expect(request?.operation).toMatch(/^[0-9a-f]{64}$/u);
   expect(kit.cancel).not.toHaveBeenCalled();
   expect(kit.begin).toHaveBeenCalledOnce();
+  // 今の回は、確定の後の新しい照会で確かめる。
+  expect(kit.current).toHaveBeenCalledOnce();
 });
 
 test.each([
@@ -208,8 +227,8 @@ test.each([
 test("a takeover whose result is unknown is sent again with the same body and op_id", async () => {
   let lost = true;
   const { kit, typed } = fakeKit({
-    takeover: () => {
-      if (!lost) return Promise.resolve(own);
+    takeover: (request) => {
+      if (!lost) return Promise.resolve(ownFor(request));
       lost = false;
       return Promise.reject(new ApiFailure("invalid_response", 200));
     },
@@ -265,4 +284,159 @@ test("the replaced occupant cannot take the round back: its cancel inquiry is re
   expect(kit.cancel).not.toHaveBeenCalled();
   expect(kit.takeover).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+});
+
+// t391 の P2（直し 1）: 期限の前に保留になった回への交代（サーバは 503）。結果不明の画面から、送らずに今の回を
+// 照会でき、置き換える回（同じ ID と世代）がなお保留で占有していれば、交代はその回を閉じていないので、保留の表示と
+// 保留中の中止に進む。中止は照会した回の本文で送る。
+const heldNow: RepairFound = {
+  ...found,
+  round: { ...occupied, expires_at: NOW - 60 },
+  held: true,
+};
+
+test("(t391 P2-1) an unknown takeover of a round held before its deadline can be checked without resending and leads to the held cancel", async () => {
+  let inquiries = 0;
+  const { kit, typed } = fakeKit({
+    // 1 回目は送る直前の照会（期限の前の保留は通常の占有と区別できない）。2 回目は送らない確かめ。
+    discover: () => {
+      inquiries += 1;
+      return Promise.resolve(
+        inquiries === 1 ? { ...found, round: { ...occupied, expires_at: NOW + 1100 } } : heldNow,
+      );
+    },
+    takeover: () => Promise.reject(new ApiFailure("unavailable", 503)),
+  });
+  await showOccupied(typed);
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  expect(await screen.findByText(REPAIR_TAKEOVER_UNKNOWN)).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "送らずに今の回を確かめる" }));
+  expect(await screen.findByText(repairInProgress(2))).toBeTruthy();
+  expect(screen.queryByText(REPAIR_TAKEOVER_UNKNOWN)).toBeNull();
+  expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+  // 交代は一度だけ（確かめで送り直さない）。
+  expect(kit.takeover).toHaveBeenCalledOnce();
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await vi.waitFor(() => {
+    expect(kit.cancel).toHaveBeenCalledOnce();
+  });
+  expect(kit.cancel.mock.calls[0]?.[0]).toEqual(heldNow.round);
+});
+
+/** 偽の時計（setInterval）の下で、約束と画面の更新を流す。 */
+async function settle() {
+  for (let turn = 0; turn < 8; turn += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each turn lets the next promise settle
+    await tick();
+  }
+}
+
+test("(t391 P2-1) at the replaced round's deadline an unknown takeover is checked once without resending", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval"] });
+  const clock = { now: NOW };
+  let inquiries = 0;
+  const { kit, typed } = fakeKit({
+    discover: () => {
+      inquiries += 1;
+      return Promise.resolve(inquiries === 1 ? found : heldNow);
+    },
+    takeover: () => Promise.reject(new ApiFailure("unavailable", 503)),
+  });
+  kit.now = () => clock.now;
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  await fireEvent.click(screen.getByRole("button", { name: TAKEOVER }));
+  await settle();
+  expect(screen.getByText(REPAIR_TAKEOVER_UNKNOWN)).toBeTruthy();
+  clock.now = occupied.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(screen.getByText(repairInProgress(2))).toBeTruthy();
+  expect(screen.getByRole("button", { name: "この復旧を中止する" })).toBeTruthy();
+  expect(kit.takeover).toHaveBeenCalledOnce();
+  expect(inquiries).toBe(2);
+});
+
+test("(t391 P2-1) a check that finds the takeover's new round confirms it without resending", async () => {
+  let inquiries = 0;
+  const { kit, typed } = fakeKit({
+    discover: () => {
+      inquiries += 1;
+      if (inquiries === 1) return Promise.resolve(found);
+      const request = kit.takeover.mock.calls[0]?.[0];
+      return Promise.resolve({
+        ...found,
+        round: { ...next, repair_id: request?.repairId ?? "" },
+        mine: true,
+      });
+    },
+    takeover: () => Promise.reject(new ApiFailure("network")),
+  });
+  await showOccupied(typed);
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  await screen.findByText(REPAIR_TAKEOVER_UNKNOWN);
+  await fireEvent.click(screen.getByRole("button", { name: "送らずに今の回を確かめる" }));
+  expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(screen.getByText(REPAIR_TAKEN_OVER)).toBeTruthy();
+  expect(kit.takeover).toHaveBeenCalledOnce();
+});
+
+// t391 の P2（直し 1）: 交代の確定の後に一覧の読取りだけが失敗しても、前の回の表示と中止を残さず、自分の回を
+// 「別のキット」の回として示さない。確定の文と、確かめ直しだけを出す。
+test("(t391 P2-2) a list failure after a confirmed takeover keeps neither the old round nor its cancel", async () => {
+  let reads = 0;
+  const { kit, typed } = fakeKit({
+    list: () => {
+      reads += 1;
+      // 画面を開いたときの一覧は読め、交代の確定の後の最初の読取りだけが失敗する。
+      return reads === 2 ? Promise.reject(new ApiFailure("network")) : Promise.resolve(list());
+    },
+  });
+  await showOccupied(typed);
+  await vi.waitFor(() => {
+    expect(reads).toBe(1);
+  });
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  expect(await screen.findByText(REPAIR_TAKEN_OVER_UNCONFIRMED)).toBeTruthy();
+  const retry = screen.getByRole<HTMLButtonElement>("button", { name: "このキットの回を確かめる" });
+  await vi.waitFor(() => {
+    expect(retry.disabled).toBe(false);
+  });
+  // 一覧の失敗の後: 確定の文と確かめ直しだけ。前の回の文・中止・交代、同意の画面は出さない。
+  expect(reads).toBe(2);
+  expect(screen.getByText(REPAIR_TAKEN_OVER)).toBeTruthy();
+  expect(screen.getByText(REPAIR_TAKEN_OVER_UNCONFIRMED)).toBeTruthy();
+  expect(screen.queryByText(repairOccupied(2))).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+  expect(screen.queryByText(REPAIR_CONFIRM_TARGETS)).toBeNull();
+  await fireEvent.click(retry);
+  expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(kit.cancel).not.toHaveBeenCalled();
+  expect(kit.takeover).toHaveBeenCalledOnce();
+});
+
+// t391 の P2（直し 1）: 交代の確定の応答（保存済みのこともある）からは、今の占有も保留も言わない。今の回は確定の後の
+// 新しい照会（#167 と同じ根拠）で確かめ、回が無ければ終了に進む。
+test("(t391 P2-3) after a confirmed takeover the current round comes from a fresh inquiry, not from the reply", async () => {
+  const { kit, typed } = fakeKit({
+    // 修正前の画面が使う応答の形（保存済みの応答を期限の後に保留と読んだもの）。
+    takeover: (request) =>
+      Promise.resolve({
+        kind: "other",
+        round: { ...next, repair_id: request.repairId, expires_at: NOW - 1 },
+        targetCount: 2,
+        outside: true,
+        held: true,
+        mine: true,
+      }),
+    current: () => Promise.reject(new ApiFailure("conflict")),
+  });
+  await showOccupied(typed);
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
+  expect(screen.queryByText(repairInProgress(2))).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(kit.current).toHaveBeenCalledOnce();
 });

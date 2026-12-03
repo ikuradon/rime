@@ -43,6 +43,7 @@
     REPAIR_REVOKED,
     REPAIR_STOPPED,
     REPAIR_TAKEN_OVER,
+    REPAIR_TAKEN_OVER_UNCONFIRMED,
     REPAIR_TAKEOVER_REFUSED,
     REPAIR_TAKEOVER_UNKNOWN,
     REPAIR_UNUSABLE,
@@ -61,6 +62,7 @@
     | "diagnosed"
     | "own"
     | "other"
+    | "takenOver"
     | "revoked"
     | "continuing"
     | "published"
@@ -119,8 +121,13 @@
   let pendingTakeover = $state.raw<RepairTakeover>();
   /** 交代を送らなかった（送る直前の照会の失敗）か、サーバが交代を拒否した。理由は推測で示さない。 */
   let takeoverRefused = $state(false);
-  /** 交代の応答で、このキットの新しい回を受け取った（前の回はサーバが同じ確定の中で中止した）。 */
-  let tookOver = $state(false);
+  /**
+   * サーバが確定した交代の新しい回の ID（前の回はサーバが同じ確定の中で中止した）。今の回の状態は、確定の後の新しい
+   * 照会で確かめる（`confirmTakeover`）。
+   */
+  let tookOver = $state<string>();
+  /** 結果が分からない交代の、期限の後の読み取りだけの照会をした（控えごとに一度だけ自動で行う）。 */
+  let takeoverRechecked = false;
   /** 中止の応答の後、このキットで新しい回を始められると照合できた。 */
   let restartable = $state(false);
   let now = $state(0);
@@ -184,6 +191,18 @@
         rechecking = true;
         void recheckOther();
       }
+      // 結果が分からない交代の置き換える回が期限に達した。送り直さずに一度だけ今の回を照会し、その回がなお保留で
+      // 占有しているなら（交代は確定していない）保留の表示と保留中の中止に進める（期限の前の保留は区別できない）。
+      if (
+        phase === "other" &&
+        pendingTakeover !== undefined &&
+        !takeoverRechecked &&
+        remaining === 0 &&
+        !busy
+      ) {
+        takeoverRechecked = true;
+        recheckTakeover();
+      }
     }, 1000);
     void refreshList();
   });
@@ -233,7 +252,7 @@
         // 新しく示す回への中止・交代は、新しい本文と op_id で送る（前の回の再送にしない）。
         pendingCancel = undefined;
         pendingTakeover = undefined;
-        tookOver = false;
+        tookOver = undefined;
         showBegun(begun, begun.kind === "own" ? await kit.list() : undefined);
       } finally {
         status = "";
@@ -469,16 +488,11 @@
    * 読める応答で交代しなかった場合は拒否の文。応答を確かめられない失敗は結果不明として、同じ要求の再送を待つ。
    */
   async function sendTakeover(request: RepairTakeover) {
-    let begun: RepairBegin;
     try {
-      begun = await kit.takeover(request);
+      await kit.takeover(request);
     } catch (cause) {
-      // このキットや規則が使えないことを確かめた（応答は読めている）。
-      if (cause instanceof RepairUnavailable) {
-        pendingTakeover = undefined;
-        throw cause;
-      }
       if (takeoverOutcomeUnknown(cause)) {
+        if (pendingTakeover !== request) takeoverRechecked = false;
         pendingTakeover = request;
         return;
       }
@@ -487,8 +501,64 @@
       return;
     }
     pendingTakeover = undefined;
-    tookOver = begun.kind === "own";
+    tookOver = request.repairId;
+    await confirmTakeover();
+  }
+
+  /**
+   * 交代の確定を受け取った後、今の回を新しい照会で確かめて示す。応答（保存済みのこともある）からは今の占有や保留を
+   * 言わない。前の回の表示と操作はここで閉じ、照会か一覧の読取りに失敗したら、この段階のまま確かめ直しだけを出す
+   * （中止も同意も出さない）。回が無ければ（自分の要求への応答）終了に進む。
+   */
+  async function confirmTakeover() {
+    phase = "takenOver";
+    round = undefined;
+    let begun: RepairBegin;
+    try {
+      begun = await kit.current();
+    } catch (cause) {
+      if (cause instanceof ApiFailure && cause.code === "conflict") {
+        phase = "ended";
+        return;
+      }
+      throw cause;
+    }
     showBegun(begun, begun.kind === "own" ? await kit.list() : undefined);
+  }
+
+  /**
+   * 結果が分からない交代の後に、送らずに今の回を照会する（読み取りだけ）。照会した回が交代の新しい回（このキットの回）
+   * なら交代は確定していた。置き換える回（同じ ID と世代）がなお占有しているなら、交代はその回を閉じていない
+   * （確定すれば同じ取引で閉じる）ので控えを捨て、その回を示す（保留なら保留の表示と保留中の中止）。別の回なら
+   * その回を示す。照会に失敗したら何も変えない（結果不明のまま）。
+   */
+  function recheckTakeover() {
+    const pending = pendingTakeover;
+    if (pending === undefined) return;
+    void run(async () => {
+      status = "今の回を確かめています。";
+      cancelling = true;
+      try {
+        let found: RepairFound;
+        try {
+          found = await kit.discover();
+        } catch {
+          return;
+        }
+        if (pendingTakeover !== pending) return;
+        if (found.mine && found.round.repair_id === pending.repairId) {
+          pendingTakeover = undefined;
+          tookOver = pending.repairId;
+          await confirmTakeover();
+          return;
+        }
+        if (sameRepairRound(found.round, pending.replace)) pendingTakeover = undefined;
+        showOther(found);
+      } finally {
+        cancelling = false;
+        status = "";
+      }
+    });
   }
 
   /** 中止の応答を受け取った（L129 の行）。新しい回の資格を照合できた場合だけ、再開の案内を出す。 */
@@ -579,9 +649,22 @@
           この回を中止して、このキットで復旧を始める
         </button>
       {/if}
+      {#if pendingTakeover !== undefined}
+        <button type="button" class="secondary" disabled={busy} onclick={recheckTakeover}>
+          送らずに今の回を確かめる
+        </button>
+      {/if}
+    </p>
+  {:else if phase === "takenOver"}
+    <p role="status">{REPAIR_TAKEN_OVER}</p>
+    <p class="warning" role="status">{REPAIR_TAKEN_OVER_UNCONFIRMED}</p>
+    <p>
+      <button type="button" disabled={busy} onclick={() => void run(confirmTakeover)}>
+        このキットの回を確かめる
+      </button>
     </p>
   {:else if phase === "own" && round}
-    {#if tookOver}
+    {#if tookOver === round.repair_id}
       <p role="status">{REPAIR_TAKEN_OVER}</p>
     {/if}
     <p>残り {minutes(remaining)}（延長はできません）</p>
