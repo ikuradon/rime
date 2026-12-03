@@ -161,6 +161,24 @@ export function holdFixture(server) {
       main.exec(`CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
         BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;`);
     },
+    allowPublication() {
+      main.exec("DROP TRIGGER interrupt_publication");
+    },
+    interruptReconciliation() {
+      local.exec(`CREATE TRIGGER interrupt_reconciliation BEFORE DELETE ON log_repair_publish_intents
+        BEGIN SELECT RAISE(ABORT, 'injected reconciliation failure'); END;`);
+    },
+    allowReconciliation() {
+      local.exec("DROP TRIGGER interrupt_reconciliation");
+    },
+    publications() {
+      return main
+        .prepare("SELECT hex(repair_id) AS id, seq FROM log_repair_publications ORDER BY seq")
+        .all();
+    },
+    head() {
+      return Number(main.prepare("SELECT max(seq) AS seq FROM sync_entries").get().seq);
+    },
     /** 公開 intent が残っている（段階 U）。 */
     pending() {
       return local.prepare("SELECT count(*) AS n FROM log_repair_publish_intents").get().n > 0;
