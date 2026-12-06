@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- シートの中の承認の部品。見張り・送信・表示の部品と文言の import がある
+  // oxlint-disable import/max-dependencies, eslint/max-lines -- シートの中の承認の部品。見張り・送信・表示の部品と文言の import と、読み直しと表示の状態を一つに持つ
   // 接続のシートの中の承認（docs/ui-sheets.md 4.5。版 2 だけ）。シートが見せている bunker URI の secret の印と、
   // SW がこの端末の承認待ちの行に付けた印（`connectTag`）が同じ行だけを、ここに出す。印が無い・違う行は出さない
   // （上の帯と確認ページのまま）。判断はこの端末の承認待ちの箱に保存するだけで（`submitSharedChoice`。確認ページと
@@ -56,6 +56,14 @@
   let now = $state(0);
   /** このシートで終わりまで出した要求。もう一度は出さない。 */
   const settled = new SvelteSet<string>();
+  /**
+   * サーバの状態と合わなかった行（job・fence・期限）。同じ行は二度と出さない（新しい fence・期限の行なら出しうる）。
+   */
+  const stale = new SvelteSet<string>();
+  /** 出していた要求が、サーバの状態と合わなくなった（ここでは出せなくなった）。次の要求を出すか、終われば消す。 */
+  let moved = $state(false);
+  /** この画面が判断を保存した回数。保存の前に始めた読み取りの結果を、保存の後に当てない（t424 F2）。 */
+  let saves = 0;
 
   const shown = $derived(bound !== undefined && verified ? row : undefined);
   const remaining = $derived(shown === undefined ? 0 : Math.max(0, shown.deadline - now));
@@ -89,11 +97,12 @@
     };
   });
 
+  const staleKey = ({ job, fence, deadline }: SharedApprovalRow) => `${job}:${fence}:${deadline}`;
+
   function bind(next: SharedApprovalRow): void {
     bound = { job: next.job, fence: next.fence };
     row = next;
     verified = false;
-    ended = undefined;
     mine = false;
     lost = false;
     failure = false;
@@ -104,6 +113,25 @@
     bound = undefined;
     row = undefined;
     verified = false;
+  }
+
+  /** サーバの状態がこの行と合った: 出す（前の要求の終わりの文と、合わなくなった印は消す）。 */
+  function confirm(current: SharedApprovalRow): void {
+    row = current;
+    verified = true;
+    ended = undefined;
+    moved = false;
+    now = account.api.now();
+  }
+
+  /**
+   * サーバの状態が、この行の fence・期限と合わない（別の端末の確認し直しで fence が進んだなど）: 出すのをやめ、帯の
+   * 除外も外す。同じ行はもう出さない（t424 F1）。
+   */
+  function drop(current: SharedApprovalRow): void {
+    stale.add(staleKey(current));
+    moved = verified;
+    unbind();
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- one lifecycle owns the reads, the hints and the clock
@@ -127,45 +155,61 @@
         ended = { kind: outcome.state };
       } else return false;
       settled.add(target.job);
+      moved = false;
       unbind();
       return true;
     }
 
     // oxlint-disable-next-line eslint/complexity -- the bound row, its outcome and the next row share one read
     async function read(): Promise<void> {
-      const rows = await mailbox.list(ids.account, ids.device, stop.signal);
-      stop.signal.throwIfAborted();
       const target = bound;
+      const started = saves;
+      let rows: SharedApprovalRow[] | undefined;
       if (target !== undefined) {
+        // サーバの状態を先に読み、箱はその後に読む（箱の行がサーバの状態より古くならない）。
+        const outcome = await approvalOutcome(account, target.job);
+        stop.signal.throwIfAborted();
+        if (bound !== target) return;
+        if (await end(target, outcome)) return;
+        rows = await mailbox.list(ids.account, ids.device, stop.signal);
+        stop.signal.throwIfAborted();
+        // 読んでいる間に、この画面が判断を保存した: この読み取りは保存より前のもの。次の読み取りに任せる。
+        if (bound !== target || saves !== started) return;
         const saved = rows.find(
           (candidate) =>
             candidate.job === target.job &&
             candidate.fence === target.fence &&
             isBound(candidate, ids.account, tag),
         );
-        const outcome = await approvalOutcome(account, target.job);
-        stop.signal.throwIfAborted();
-        if (bound !== target) return;
-        if (await end(target, outcome)) return;
-        if (saved === undefined) {
-          // 行が無くなった・別の fence の行に替わった（確認し直し）。ここでは確かめられないので、帯と確認ページに戻す。
-          unbind();
-        } else {
-          row = saved;
-          if (matchesApproval(saved, outcome)) verified = true;
-          now = account.api.now();
+        if (saved !== undefined && matchesApproval(saved, outcome)) {
+          confirm(saved);
           return;
         }
+        // 行が無くなった・別の fence の行に替わった・サーバの fence や期限と合わない。ここでは確かめられないので、
+        // 帯と確認ページに戻す。
+        if (saved === undefined) {
+          moved = verified;
+          unbind();
+        } else drop(saved);
       }
-      const next = nextBound(rows, ids.account, tag, account.api.now(), settled);
+      rows ??= await mailbox.list(ids.account, ids.device, stop.signal);
+      stop.signal.throwIfAborted();
+      const next = nextBound(
+        rows.filter((candidate) => !stale.has(staleKey(candidate))),
+        ids.account,
+        tag,
+        account.api.now(),
+        settled,
+      );
       if (next === undefined) return;
       bind(next);
+      const binding = bound;
       const outcome = await approvalOutcome(account, next.job);
       stop.signal.throwIfAborted();
-      if (bound?.job !== next.job) return;
+      if (bound !== binding) return;
       if (await end({ job: next.job, fence: next.fence }, outcome)) return;
-      verified = matchesApproval(next, outcome);
-      now = account.api.now();
+      if (matchesApproval(next, outcome)) confirm(next);
+      else drop(next);
     }
 
     async function refresh(): Promise<void> {
@@ -200,7 +244,8 @@
     const stopChanges = listenForSharedChanges(account, wake);
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("pageshow", wake);
-    wake();
+    // The read uses this component's state (`bound`); it must not become a dependency of this lifecycle.
+    untrack(wake);
     return () => {
       stop.abort();
       clearTimeout(timer);
@@ -220,6 +265,7 @@
     submitting = true;
     try {
       const saved = await submitSharedChoice(account, form, selection, () => {
+        saves += 1;
         mine = true;
         if (bound?.job === form.job && bound.fence === form.fence)
           row = { ...form, phase: "submitted" };
@@ -280,7 +326,7 @@
     {:else if ended.kind === "completed" && ended.result.kind === "denied"}
       <p class="notice" role="status">この接続の要求は拒否されました。</p>
       {#if ended.result.unspent}
-        <p class="muted">この URI は、まだ使える状態のままです。</p>
+        <p class="muted">結果を確かめた時点では、この URI はまだ使える状態でした。</p>
       {/if}
     {:else if ended.kind === "completed"}
       <p class="success" role="status">処理済み</p>
@@ -359,6 +405,12 @@
     {/if}
   </section>
 {:else if waiting}
+  {#if moved}
+    <!-- サーバの状態がこの画面の要求と合わなくなったことだけを言う（どうなったかは、ここでは確かめていない）。 -->
+    <p class="notice" role="status" data-testid="inline-moved">
+      この要求は受付の状態が変わったため、ここでは出せなくなりました。承認待ちがあれば、上のリンクから確かめてください。
+    </p>
+  {/if}
   <p data-testid="inline-waiting">
     アプリに貼り付けたら、このシートを開いたままお待ちください。この URI
     からの接続の要求がこの端末に届くと、ここで承認できます。

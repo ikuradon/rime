@@ -17,6 +17,7 @@ import type { ConnectResult } from "../connect-approval.ts";
 import type { ConnectFlow } from "../connect-flow.svelte.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
 import { approvals } from "../sheet/auto-navigation.svelte.ts";
+import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -283,7 +284,10 @@ test.each([
   [{ kind: "connected" }, [CONNECTED]],
   [
     { kind: "denied", unspent: true },
-    ["この接続の要求は拒否されました。", "この URI は、まだ使える状態のままです。"],
+    [
+      "この接続の要求は拒否されました。",
+      "結果を確かめた時点では、この URI はまだ使える状態でした。",
+    ],
   ],
   [{ kind: "denied", unspent: false }, ["この接続の要求は拒否されました。"]],
   [{ kind: "unknown" }, ["処理済み", "結果は「接続アプリ」で確かめてください。"]],
@@ -391,4 +395,116 @@ test("a failed save says so and leaves the form", async () => {
   );
   expect((await mailbox.read(ids))?.phase).toBe("ready");
   expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+const MOVED =
+  "この要求は受付の状態が変わったため、ここでは出せなくなりました。承認待ちがあれば、上のリンクから確かめてください。";
+
+test.each([
+  ["a later fence (another device deferred again)", { ...wait, approval: { fence: 2, deadline } }],
+  ["another deadline", { ...wait, approval: { fence: 1, deadline: deadline + 60 } }],
+])(
+  "t424 F1: a shown form whose outcome moves to %s is withdrawn while the old row is still projected",
+  async (_case, moved) => {
+    const { mailbox, open } = await setup();
+    await mailbox.projectTagged(accountId, device, wait, pending, tag);
+    open();
+    await screen.findByRole("button", { name: "拒否" });
+    expect(approvals.inline).toEqual({ job, fence: 1 });
+    // The server moved on; this device has not projected the change yet (the fence-1 row stays).
+    mocks.outcome.mockResolvedValue(moved);
+    const before = mocks.outcome.mock.calls.length;
+    wake();
+    await waitFor(() => {
+      expect(form()).toBeNull();
+    });
+    expect(mocks.outcome.mock.calls.length).toBeGreaterThan(before);
+    expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+    expect(approvals.inline).toBeUndefined();
+    expect(screen.getByText(MOVED)).toBeTruthy();
+    expect((await mailbox.read(ids))?.phase).toBe("ready");
+    // The same stale row is not offered again on the next reads.
+    wake();
+    await pause();
+    wake();
+    await pause();
+    expect(form()).toBeNull();
+    expect(approvals.inline).toBeUndefined();
+  },
+);
+
+test("t424 F2: a read started before a save does not bring the buttons back after it", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  // Hold the next refresh's server read; the save's own outcome check answers at once.
+  const held = Promise.withResolvers<JobOutcome>();
+  mocks.outcome.mockImplementationOnce(() => held.promise);
+  wake();
+  await waitFor(() => {
+    expect(mocks.outcome).toHaveBeenCalledTimes(2);
+  });
+  await pause();
+  await userEvent.setup().click(deny);
+  expect(await screen.findByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect(await mailbox.read(ids)).toMatchObject({
+    phase: "submitted",
+    selection: { action: "deny" },
+  });
+  held.resolve(wait);
+  await pause();
+  await pause();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ/u })).toBeNull();
+  expect(screen.getByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect(mocks.wake).toHaveBeenCalledOnce();
+});
+
+test("t424 F3: the deny result says the URI was usable when checked, not that it still is", async () => {
+  const { mailbox, open, result } = await setup();
+  result.mockResolvedValue({ kind: "denied", unspent: true });
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("region", { name: FORM });
+  const done: JobOutcome = { job_id: job, state: "completed", session_applied: false };
+  mocks.outcome.mockResolvedValue(done);
+  wake();
+  expect(
+    await screen.findByText("結果を確かめた時点では、この URI はまだ使える状態でした。"),
+  ).toBeTruthy();
+  expect(screen.queryByText("この URI は、まだ使える状態のままです。")).toBeNull();
+});
+
+test("t424 F2: a mailbox snapshot read before a save is discarded when it arrives after the save", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  // The next refresh reads the mailbox now (still ready) but hands the rows over only when released.
+  const gate = Promise.withResolvers<void>();
+  const spy = vi
+    .spyOn(SharedMailbox.prototype, "list")
+    .mockImplementationOnce(async (...[account, owner]: Parameters<SharedMailbox["list"]>) => {
+      // The spy is used up: this read goes to the real mailbox.
+      const rows: SharedApprovalRow[] = await mailbox.list(account, owner);
+      await gate.promise;
+      return rows;
+    });
+  wake();
+  await waitFor(() => {
+    expect(spy).toHaveBeenCalled();
+  });
+  await pause();
+  await userEvent.setup().click(deny);
+  expect(await screen.findByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  gate.resolve();
+  await pause();
+  await pause();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+  expect(screen.getByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect(await mailbox.read(ids)).toMatchObject({
+    phase: "submitted",
+    selection: { action: "deny" },
+  });
 });

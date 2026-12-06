@@ -276,7 +276,9 @@ test("拒否: 拒否されたことと、URI がまだ使えることを言い�
   expect(await readRow(page)).toMatchObject({ phase: "submitted", selection: { action: "deny" } });
   await finish(page, { kind: "denied", unspent: true });
   await expect(sheet.getByText("この接続の要求は拒否されました。")).toBeVisible();
-  await expect(sheet.getByText("この URI は、まだ使える状態のままです。")).toBeVisible();
+  await expect(
+    sheet.getByText("結果を確かめた時点では、この URI はまだ使える状態でした。"),
+  ).toBeVisible();
   await expect(sheet.getByText(WAITING)).toBeVisible();
   // 同じ URI からの次の要求（別のジョブ）も、ここに出る。
   await hookCall(page, "setOutcome", JOB, null);
