@@ -178,10 +178,12 @@ export class PairingRelay {
     );
   }
 
-  async read(): Promise<RelayView> {
-    const view = relayView(
-      await this.watched((api) => api.request<unknown>("GET", `/v1/pairings/${this.sid}/messages`)),
+  async read(beforeDecode?: () => void): Promise<RelayView> {
+    const answer = await this.watched((api) =>
+      api.request<unknown>("GET", `/v1/pairings/${this.sid}/messages`),
     );
+    beforeDecode?.();
+    const view = relayView(answer);
     return { ...view, receivedRemaining: this.api.millisecondsUntil(view.expiresAt) };
   }
 

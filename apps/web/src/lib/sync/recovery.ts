@@ -7,7 +7,7 @@ import {
   writableCheckpointVersion,
 } from "./checkpoint.ts";
 import {
-  fetchCheckpoint,
+  anchorRepair,
   firstLocalLog,
   readLatest,
   sameHead,
@@ -17,7 +17,7 @@ import {
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import type { RecoveryWasm, TrustAnchor } from "./wasm.ts";
+import type { RecoveryWasm } from "./wasm.ts";
 import { encodeLogRecord, invariant, u64, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
@@ -176,23 +176,6 @@ export async function repairOfAnchor(
   } finally {
     trusted.free();
   }
-}
-
-/** アンカーの位置の checkpoint が公開済みの復旧版（H+1）か。位置 0（最初の端末のアンカー）は checkpoint が無い。 */
-async function anchorRepair(
-  { wasm, api }: Pick<PermissionLogOptions, "wasm" | "api">,
-  anchor: TrustAnchor,
-): Promise<SyncHead | undefined> {
-  const { head } = anchor;
-  if (head.seq === 0) return undefined;
-  const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${head.seq - 1}`);
-  invariant(Array.isArray(page.records));
-  const entry = page.records[0];
-  invariant(entry?.kind === "checkpoint" && entry.header.seq === head.seq);
-  wasm.checkCheckpointInfo(entry.checkpoint);
-  const checkpoint = await fetchCheckpoint(api, entry.header, entry.checkpoint);
-  const repaired = anchor.repairAtHead(checkpoint);
-  return repaired === undefined ? undefined : { seq: repaired.seq, hash: repaired.hash };
 }
 
 /**

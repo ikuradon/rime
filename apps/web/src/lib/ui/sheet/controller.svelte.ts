@@ -76,6 +76,14 @@ export interface SheetGuard {
    * `title`・`body`・`stay`・`leave` は使わない。
    */
   hold?: boolean;
+  /**
+   * 進行中の操作の間は閉じない（docs/ui-sheets.md 4.1 の「進行中の閉じない決まり」）。シートは閉じる手段を出さない:
+   * 「×」を描かず、Esc・戻る・背景・下に引く・アプリの中の遷移のどれでも閉じず、理由の一行（`reason`）だけを出す。
+   * 出口は、ページの明示の「中止する」（`requestClose("stop")`）だけ。確かめの窓（`title`・`body`・`stay`・`leave`）の
+   * 後に `stop` を呼ぶが、**シートは閉じない**。操作が終わった・失敗した・中止できた・中止の上限を越えた（ページが
+   * ガードを替える・外す）ときに、ふつうの閉じ方に戻る。
+   */
+  lock?: boolean;
 }
 
 /** シートの中の明示の操作の確かめ（1 章: 端末の失効の `window.confirm` の置き換え）。 */
@@ -307,6 +315,12 @@ export class SheetController {
       void this.#commitClose();
       return;
     }
+    if (guard.lock === true) {
+      // 進行中の操作: 出口は明示の「中止する」だけ。ほかは理由の一行（確かめの窓も出さない）。
+      if (source === "stop") this.#showConfirm(source, guard);
+      else this.#showReason(guard);
+      return;
+    }
     if (source === "backdrop" || source === "drag" || guard.hold === true) {
       this.#showReason(guard);
       return;
@@ -360,6 +374,13 @@ export class SheetController {
     const guard = this.#guard();
     if (guard === null || guard.stage !== confirming.guard.stage) {
       this.#dismissConfirm(STAGE_CHANGED);
+      return;
+    }
+    if (guard.lock === true) {
+      // 中止するだけ。シートは閉じない（ガードは、ページが操作の状態から替える・外す）。
+      this.#retry = undefined;
+      this.confirming = null;
+      guard.stop?.();
       return;
     }
     const retry = this.#retry;
@@ -682,7 +703,7 @@ export class SheetController {
       return;
     }
     if (guard === null) return;
-    if (guard.hold === true) {
+    if (guard.hold === true || guard.lock === true) {
       this.#showReason(guard);
       return;
     }
@@ -711,8 +732,8 @@ export class SheetController {
     if (this.busy !== "idle" || this.confirming !== null) return;
     const guard = this.#guard();
     if (guard === null || to === null) return;
-    if (guard.hold === true) {
-      // 短い送信の間は確かめの窓を出さない。遷移は取り消したまま、理由の一行だけを出す（4.2）。
+    if (guard.hold === true || guard.lock === true) {
+      // 短い送信の間・進行中の操作の間は確かめの窓を出さない。遷移は取り消したまま、理由の一行だけを出す（4.2）。
       this.#showReason(guard);
       return;
     }

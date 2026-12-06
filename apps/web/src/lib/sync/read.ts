@@ -66,6 +66,58 @@ export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
   }
 }
 
+/**
+ * アンカーの位置の checkpoint が公開済みの復旧版（H+1）か（L149・L150）。サーバから取った checkpoint を core の
+ * `repairAtHead` で検証し、ID は WASM の返り値からだけ採る（ヘッダの hash がアンカーの head に結ばれ、公開の検証を
+ * 通ったときだけ復旧版と返る）。普通の checkpoint なら undefined。位置 0（最初の端末のアンカー）は checkpoint が
+ * 無いので取りに行かない。検証できない（通信の失敗・不正な応答）ときは例外（復旧版とも、そうでないとも言わない）。
+ * `records: "ordinary"`（L150 の最初の行だけ）: サーバがアンカーの位置を記録と言えば、検証せずに復旧版でない
+ * （undefined）とする。記録のヘッダをアンカーの head に結ぶ口が WASM に無いので、この答えは確かめられない。復旧版は
+ * checkpoint なので、正直なサーバでは記録の位置のアンカーは復旧版でない。偽るサーバは新しい端末の ID を消せる
+ * （L150 の前と同じ。docs/i6-log-repair.md の「権限と一回性」）。4.7 の受け手（L149）は今のまま記録を拒む。
+ */
+export async function anchorRepair(
+  { wasm, api }: Pick<Reader, "wasm" | "api">,
+  anchor: TrustAnchor,
+  records: "refuse" | "ordinary" = "refuse",
+): Promise<SyncHead | undefined> {
+  const { head } = anchor;
+  if (head.seq === 0) return undefined;
+  const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${head.seq - 1}`);
+  invariant(Array.isArray(page.records));
+  const entry = page.records[0];
+  if (records === "ordinary" && entry?.kind === "record" && entry.record.header.seq === head.seq)
+    return undefined;
+  invariant(entry?.kind === "checkpoint" && entry.header.seq === head.seq);
+  wasm.checkCheckpointInfo(entry.checkpoint);
+  const checkpoint = await fetchCheckpoint(api, entry.header, entry.checkpoint);
+  const repaired = anchor.repairAtHead(checkpoint);
+  return repaired === undefined ? undefined : { seq: repaired.seq, hash: repaired.hash };
+}
+
+/**
+ * 保存済みの行が無い端末の最初の行（L150）。`firstLocalLog` に加えて、アンカーが公開済みの復旧の H+1 なら、その H+1 を
+ * 最新の復旧の ID にする（`anchorRepair`）。通常の追加（QR・キットの画面）で H+1 のアンカーの端末から入った端末は、
+ * アンカーの後から読むので自分では H+1 を越えない。この ID が無いと、その端末の行と写しは「復旧を越えていない」ものに
+ * なる（docs/i6-log-repair.md の「権限と一回性」）。読み始める前に置くので、この後の読取りが越えた、より新しい復旧の
+ * ID はそのまま上書きする。checkpoint を検証できなければ例外で、行を作らない（保存せず、次の読取りで確かめ直す。
+ * L73）。サーバがアンカーの位置を記録と言うときは、確かめずに ID 無し（`anchorRepair` の `records`）。
+ */
+export async function firstReadLog(
+  reader: Pick<Reader, "wasm" | "api">,
+  bytes: Uint8Array,
+): Promise<LocalLog> {
+  const row = firstLocalLog(reader.wasm, bytes);
+  const anchor = reader.wasm.TrustAnchor.fromBytes(bytes);
+  try {
+    const repair = await anchorRepair(reader, anchor, "ordinary");
+    if (repair !== undefined) row.repair = repair;
+  } finally {
+    anchor.free();
+  }
+  return row;
+}
+
 /** 越えた公開済みの復旧の H+1（R-c）。キットの 4.7 の offer と F9 の K→N の封入に、この位置のアンカーを使う。 */
 export interface CrossedRepair {
   head: SyncHead;

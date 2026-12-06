@@ -37,6 +37,9 @@
     onDifferent,
     onCancel,
     verifiedLabel = "中止する",
+    stopping,
+    stopOverdue,
+    onClose,
   }: {
     role: "d1" | "d2";
     view: SasView;
@@ -46,6 +49,11 @@
     onCancel: () => void;
     /** 照合済みのボタンの名前（D1 は L99 の「閉じる…」。D2 は今の「中止する」のまま。docs/ui-sheets.md 4.3 の契約 1）。 */
     verifiedLabel?: string;
+    /** D1: 照合済みで「中止する」を受け付けた（止めたことが確かめられるまで。ボタンを出さない）。 */
+    stopping?: string | undefined;
+    /** D1: 中止の上限を越えた。理由の文と出口（閉じる）を出す。 */
+    stopOverdue?: string | undefined;
+    onClose?: () => void;
   } = $props();
 
   const minutes = $derived(Math.floor(remainingSeconds / 60));
@@ -92,6 +100,14 @@
       </div>
     {/if}
     <p class="muted">残り {minutes} 分 {seconds} 秒</p>
+  {:else if view.phase === "verified" && stopOverdue !== undefined}
+    <!-- 中止が上限の間に済まなかった: 言えるのは、確かめられなかったことだけ。出口として「閉じる」を出す。 -->
+    <p class="error" role="alert">{stopOverdue}</p>
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onClose}>閉じる</button>
+    </div>
+  {:else if view.phase === "verified" && stopping !== undefined}
+    <p role="status">{stopping}</p>
   {:else if view.phase === "verified"}
     <p role="status">この端末で絵文字の照合を確認しました。端末の追加を続けています…</p>
     <div class="actions">

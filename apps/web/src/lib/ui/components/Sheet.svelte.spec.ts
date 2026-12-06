@@ -88,3 +88,23 @@ test("a guard replaces × with its label and shows the reason line and the confi
   expect(confirm.getAttribute("aria-describedby")).toBe(screen.getByText(guard.body).id);
   expect(document.activeElement).toBe(screen.getByRole("button", { name: guard.stay }));
 });
+
+test("a locked guard (an operation in progress) draws no close button; Esc, backdrop and drag still go to the controller, which refuses them", async () => {
+  const locked: SheetGuard = {
+    ...guard,
+    stage: "sas:1:verified",
+    closeLabel: "",
+    reason: "追加を進めている間は、閉じられません。",
+    lock: true,
+  };
+  const sheets = controller({ guarded: true, guard: locked });
+  render(Sheet, { controller: sheets, title: "端末の追加", children: body });
+  await tick();
+  for (const name of ["閉じる", "閉じる…", "中止"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(document.querySelector(".sheet-close")).toBeNull();
+  const dialog = screen.getByRole<HTMLDialogElement>("dialog");
+  pressEscape(dialog);
+  await fireEvent.click(dialog, { clientX: -10, clientY: -10 });
+  expect(sheets.requestClose.mock.calls).toEqual([["escape"], ["backdrop"]]);
+});

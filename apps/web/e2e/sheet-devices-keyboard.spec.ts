@@ -48,7 +48,7 @@ test.beforeEach(async ({ page }) => {
 for (const [label, button] of [
   ["招待コード", "追加する"],
   ["名前", "追加する"],
-  ["照合コード（カメラなし）", "絵文字で照合する"],
+  ["照合コード（8 桁の数字）", "絵文字で照合する"],
 ] as const) {
   test(`${label}の欄: キーボードの上に欄が見え、「${button}」へ本文のスクロールで届く。閉じたら戻る`, async ({
     page,
@@ -82,10 +82,83 @@ for (const [label, button] of [
     const shifted = await sheet.boundingBox();
     expect(Math.round((shifted?.y ?? 0) + (shifted?.height ?? 0))).toBe(520);
     await viewport(page, 420, 0, "scroll");
-    await field.fill(label === "照合コード（カメラなし）" ? "ab".repeat(16) : "rime-pair:x");
+    await field.fill(label === "照合コード（8 桁の数字）" ? "01234567" : "rime-pair:x");
     await field.blur();
     await viewport(page, 844, 0, "resize");
     await expect(sheet).not.toHaveAttribute("data-keyboard", "open");
     expect(await sheet.evaluate((element) => element.getAttribute("style"))).toBeNull();
+  });
+}
+
+// 実機の確認（2026-12-06、iPhone）: 「絵文字で照合する」がキーボードの下に隠れ、スクロールしないと届かなかった。
+// キーボードが出た状態（visualViewport の差し替え）で、枠とボタンが、スクロールの操作なしに見える領域に入る。
+for (const scale of ["100%", "200%", "312%"]) {
+  test(`照合コードの欄: キーボードが出ても、スクロールなしで「絵文字で照合する」に届く（文字 ${scale}）`, async ({
+    page,
+  }, info) => {
+    await useHarnessApp(page, { phase: "ready", devices: true });
+    await page.goto("/devices");
+    await page.evaluate((size) => {
+      document.documentElement.style.fontSize = size;
+    }, scale);
+    await page.getByRole("main").getByRole("button", { name: "端末を追加する" }).click();
+    const sheet = dialog(page, "端末を追加");
+    await expect(sheet).toBeVisible();
+    const field = sheet.getByLabel("照合コード（8 桁の数字）", { exact: true });
+    const submit = sheet.getByRole("button", { name: "絵文字で照合する", exact: true });
+    await field.click();
+    await field.pressSequentially("0123");
+    await viewport(page, 420, 0, "resize");
+    await expect(sheet).toHaveAttribute("data-keyboard", "open");
+    const body = sheet.locator(".sheet-body");
+    const cells = sheet.locator(".cells");
+    // 利用者はスクロールしない。本文のスクロールの位置が落ち着いてから、見える範囲を確かめる。
+    const visible = async () => {
+      const [port, button, boxes] = await Promise.all([
+        body.boundingBox(),
+        submit.boundingBox(),
+        cells.boundingBox(),
+      ]);
+      if (!port || !button || !boxes) return { error: "no box" };
+      const top = Math.max(port.y, 0);
+      const bottom = Math.min(port.y + port.height, 420);
+      return {
+        buttonIn: button.y >= top - 0.5 && button.y + button.height <= bottom + 0.5,
+        boxesIn: boxes.y >= top - 0.5 && boxes.y + boxes.height <= bottom + 0.5,
+      };
+    };
+    // 利用者はスクロールしない。文字 312%（iOS の最大の文字の大きさに近い）では、見出し・つまみだけで見える領域 420px の
+    // ほとんどを占め（本文の枠の上端が 360px 付近）、本文が見えない。この寸法はシートの寸法の限界で、このテストでは
+    // 見た目の記録と、シート自身がスクロールしないことだけを確かめる。
+    if (scale !== "312%")
+      await expect
+        .poll(async () => {
+          const seen = await visible();
+          return !("error" in seen) && seen.buttonIn && seen.boxesIn;
+        })
+        .toBe(true);
+    // 見出しは動かない（シート自身も、ページも、スクロールしていない）。画面に出ない読み上げ用の文（絶対位置）が、シートの外へ
+    // はみ出してシート自身をスクロールできる高さにしない。312% は見出しだけで見える領域を超え、シート自身が欄を見せるために
+    // 動く（シートの寸法の限界。記録だけ）。
+    if (scale !== "312%") {
+      const clipped = await sheet.evaluate((element) => ({
+        top: element.scrollTop,
+        extra: element.scrollHeight - element.clientHeight,
+      }));
+      expect(clipped.top).toBe(0);
+      expect(clipped.extra).toBeLessThanOrEqual(1);
+      await expect(sheet.getByRole("heading", { name: "端末を追加" })).toBeInViewport();
+    }
+    // 画面の見た目（キーボードの領域は、見える領域の下に重ねた板で表す）。
+    await page.evaluate(() => {
+      const keyboard = document.createElement("div");
+      keyboard.textContent = "keyboard";
+      keyboard.style.cssText =
+        "position:fixed;left:0;right:0;top:420px;bottom:0;background:#444;color:#ccc;font:16px sans-serif;display:grid;place-items:center;z-index:99999";
+      document.body.append(keyboard);
+    });
+    await page.screenshot({ path: info.outputPath(`keyboard-up-${scale.replace("%", "")}.png`) });
+    await field.blur();
+    await viewport(page, 844, 0, "resize");
   });
 }

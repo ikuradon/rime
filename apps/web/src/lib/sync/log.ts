@@ -12,7 +12,7 @@ import { collisionAt, payload, suppressPush, validAppend, validateFold } from ".
 import type { CurrentDeviceRef } from "../storage/current-device.ts";
 import type { DbSource } from "../storage/db.ts";
 import type { JobWriter } from "../storage/job-writer.ts";
-import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
+import { firstReadLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { confirmSharedGrant, reconcileAtHead } from "./reconcile.ts";
 import { rotate } from "./rotate.ts";
 import {
@@ -318,7 +318,8 @@ class DevicePermissionLog implements PermissionLog {
     /* oxlint-disable eslint/no-await-in-loop */
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const previous = await store.read();
-      const row = previous ?? firstLocalLog(options.wasm, this.anchor);
+      // 最初の行は、アンカーが公開済みの復旧の H+1 ならその ID を持つ（L150。通常の追加で入った端末）。
+      const row = previous ?? (await firstReadLog(options, this.anchor));
       const previousHead = previous?.head;
       this.lastSaved = previousHead;
       await readLatest(options, row, minimumSeq);

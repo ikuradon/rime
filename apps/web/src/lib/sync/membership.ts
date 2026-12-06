@@ -7,7 +7,7 @@ import {
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/index.ts";
 import { writableCheckpointVersion } from "./checkpoint.ts";
-import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
+import { firstLocalLog, firstReadLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
@@ -46,6 +46,19 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
   }
 }
 
+/**
+ * 保存済みの行が無いときの最初の行。4.7 の受け手は下で capsule から ID を採る。ほか（通常の追加で入った端末）は、アンカーが
+ * 公開済みの復旧の H+1 ならその ID を持つ（L150。`firstReadLog`）。
+ */
+function firstRow(
+  options: PermissionLogOptions,
+  capsule: Awaited<ReturnType<LogStore["readRecovery"]>>,
+) {
+  return capsule === undefined
+    ? firstReadLog(options, options.anchor)
+    : Promise.resolve(firstLocalLog(options.wasm, options.anchor));
+}
+
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
 export async function publishMembership(
   options: PermissionLogOptions & { roster?: DeviceList },
@@ -53,9 +66,9 @@ export async function publishMembership(
   const store = new LogStore(scope(options));
   await store.assertActive();
   const previous = await store.read();
-  const row = previous ?? firstLocalLog(options.wasm, options.anchor);
-  const before = row.head;
   const capsule = await store.readRecovery();
+  const row = previous ?? (await firstRow(options, capsule));
+  const before = row.head;
   await readLatest(options, row, 0);
   // 4.7 の受け手: キットが越えた復旧の H+1（認証済みの offer で受け取ったアンカーと照合した capsule の値）を、この端末の
   // 最新の復旧の ID にする。古い state を戻すかに関わらない（公開が確定した後に行の保存だけが失敗し、確定済みの

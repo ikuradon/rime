@@ -33,8 +33,12 @@ export class SasStartRejected extends Error {
   }
 }
 
+/** Spend a slot and claim a sid. D1 gets one way to return this exact record. */
 // oxlint-disable-next-line eslint/max-lines-per-function -- The SID, budget and mailbox checks share a transaction.
-export async function recordSasStart(writer: Writer, sid: string): Promise<void> {
+export async function recordSasStart(
+  writer: Writer,
+  sid: string,
+): Promise<(() => Promise<boolean>) | undefined> {
   const state = writerState(writer);
   if (state?.sas !== "selected" || state.current.key === null || !isSid(sid))
     throw new ApiFailure("invalid_request");
@@ -44,28 +48,31 @@ export async function recordSasStart(writer: Writer, sid: string): Promise<void>
   const sidPrefix = prefix + "sid:";
   const sidKey = sidPrefix + sid;
   const role = state.kind === "offer" ? "d1" : "d2";
-  await write(writer, "sas-start", undefined, (tx, _done, fail) => {
-    if (state.sas !== "selected") throw new ApiFailure("invalid_request");
-    const meta = tx.objectStore(STORES.meta);
-    onSuccess(meta.count(sidKey), (count) => {
-      if (count !== 0) {
-        fail(new SasStartRejected("used"));
-        return;
-      }
-      onSuccess<unknown>(meta.get(budget), (saved) => {
-        const now = Date.now();
-        let starts: number[];
-        try {
-          starts = readBudget(saved, now);
-          if (starts.length >= STARTS) throw new SasStartRejected("budget");
-        } catch (error) {
-          fail(error);
+  const returnSlot = await write<(() => Promise<boolean>) | undefined>(
+    writer,
+    "sas-start",
+    undefined,
+    (tx, done, fail) => {
+      if (state.sas !== "selected") throw new ApiFailure("invalid_request");
+      const meta = tx.objectStore(STORES.meta);
+      onSuccess(meta.count(sidKey), (count) => {
+        if (count !== 0) {
+          fail(new SasStartRejected("used"));
           return;
         }
-        const spend = () => {
-          meta.put([...starts, now], budget);
-          meta.add(
-            {
+        onSuccess<unknown>(meta.get(budget), (saved) => {
+          const now = Date.now();
+          let starts: number[];
+          try {
+            starts = readBudget(saved, now);
+            if (starts.length >= STARTS) throw new SasStartRejected("budget");
+          } catch (error) {
+            fail(error);
+            return;
+          }
+          const spend = () => {
+            meta.put([...starts, now], budget);
+            const row = {
               v: 5,
               mode: "sas",
               role,
@@ -74,27 +81,68 @@ export async function recordSasStart(writer: Writer, sid: string): Promise<void>
               key,
               startedAt: now,
               sid,
-            },
-            sidKey,
-          );
-        };
-        if (role === "d1" || starts.length < LIVE_PER_D2) {
-          spend();
-          return;
-        }
-        const range = IDBKeyRange.bound(sidPrefix, sidPrefix + "\uFFFF");
-        onSuccess<unknown[]>(meta.getAll(range), (rows) => {
-          const wait = mailboxWait(rows, key, now);
-          if (wait > 0) {
-            fail(new SasStartRejected("mailboxes", wait));
+            };
+            meta.add(row, sidKey);
+            if (role === "d1") done(returnSasStart(writer, budget, sidKey, row));
+          };
+          if (role === "d1" || starts.length < LIVE_PER_D2) {
+            spend();
             return;
           }
-          spend();
+          const range = IDBKeyRange.bound(sidPrefix, sidPrefix + "\uFFFF");
+          onSuccess<unknown[]>(meta.getAll(range), (rows) => {
+            const wait = mailboxWait(rows, key, now);
+            if (wait > 0) {
+              fail(new SasStartRejected("mailboxes", wait));
+              return;
+            }
+            spend();
+          });
+        });
+      });
+    },
+  );
+  state.sas = "comparison";
+  return returnSlot;
+}
+
+/** The origin is part of both keys. The ordinary writer checks cover ownership and lease expiry. */
+function returnSasStart(
+  writer: Writer,
+  budget: string,
+  sidKey: string,
+  recorded: Readonly<Record<string, string | number>> & { startedAt: number },
+): () => Promise<boolean> {
+  let tried = false;
+  return async () => {
+    if (tried || writerState(writer)?.sas !== "comparison") return false;
+    tried = true;
+    const returned = await write(writer, "sas-start", false, (tx, done, fail) => {
+      const meta = tx.objectStore(STORES.meta);
+      onSuccess<unknown>(meta.get(sidKey), (row) => {
+        if (
+          !isRecord(row) ||
+          Object.keys(row).length !== Object.keys(recorded).length ||
+          Object.entries(recorded).some(([field, value]) => row[field] !== value)
+        )
+          return;
+        onSuccess<unknown>(meta.get(budget), (saved) => {
+          try {
+            const starts = budgetTimestamps(saved);
+            const index = starts.indexOf(recorded.startedAt);
+            if (index === -1) return;
+            meta.delete(sidKey);
+            starts.splice(index, 1);
+            meta.put(starts, budget);
+            done(true);
+          } catch (error) {
+            fail(error);
+          }
         });
       });
     });
-  });
-  state.sas = "comparison";
+    return returned;
+  };
 }
 
 function mailboxWait(rows: unknown[], key: string, now: number): number {
@@ -141,16 +189,21 @@ function isTimestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function readBudget(saved: unknown, now: number): number[] {
+function budgetTimestamps(saved: unknown): number[] {
   if (saved === undefined) return [];
   if (!Array.isArray(saved) || saved.length > STARTS) throw new ApiFailure("storage_failed");
   const starts: number[] = [];
   for (const stamp of saved as unknown[]) {
     if (!isTimestamp(stamp)) throw new ApiFailure("storage_failed");
-    if (stamp > now) throw new SasStartRejected("clock");
-    if (now - stamp < DAY) starts.push(stamp);
+    starts.push(stamp);
   }
   return starts;
+}
+
+function readBudget(saved: unknown, now: number): number[] {
+  const starts = budgetTimestamps(saved);
+  if (starts.some((stamp) => stamp > now)) throw new SasStartRejected("clock");
+  return starts.filter((stamp) => now - stamp < DAY);
 }
 
 /** A SAS owner may enter the enrollment phase once, bounded by its own finish. */

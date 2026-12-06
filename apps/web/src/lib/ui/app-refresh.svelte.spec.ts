@@ -121,6 +121,14 @@ test("a refresh whose attempt has retired is not assigned (UI-S5b fix 1 F2)", as
   expect(live.list).toEqual(roster);
 });
 
+test("a refresh that retires during roster processing cannot assign the list (L133)", async () => {
+  const live = vi.fn<() => boolean>().mockReturnValueOnce(true).mockReturnValue(false);
+  const { result, list, kept } = await refreshing(roster, accountId, live);
+  expect(result).toBeUndefined();
+  expect(list).toBe(kept);
+  expect(live).toHaveBeenCalledTimes(2);
+});
+
 test("a membership refresh displays confirmed rules mismatch even when the old log is readable", async () => {
   const app = new AppState();
   const api = new ApiClient(origin, 2);

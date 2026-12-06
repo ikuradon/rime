@@ -1,12 +1,14 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- the panel reads only part of the attempt's account */
+// oxlint-disable import/max-dependencies -- Exercise the actual attempt, acquisition failure and comparison components.
 // D1 の照合の欄（docs/ui-s5-plan.md 8.2 の 5・15、7 章）。表示だけ: 止めるのは制御の確かめの窓（`requestClose("stop")`）。
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { shownEmoji } from "../../pairing/emoji.ts";
 import type { SasView } from "../../pairing/sas-driver.ts";
+import { SasFirstFailure } from "../../pairing/sas-start.ts";
 import type { Account } from "../account-flow.ts";
-import { D1SasAttempt } from "../d1-sas-attempt.svelte.ts";
+import { D1SasAttempt, SAS_TEXT } from "../d1-sas-attempt.svelte.ts";
 import { SasEnded, type SasUi } from "../sas-flow.ts";
 import D1SasPanel from "./D1SasPanel.svelte";
 import SasComparison from "./SasComparison.svelte";
@@ -62,7 +64,7 @@ function make() {
   };
 }
 
-test("each stage's button goes through the sheet's confirm window; verified says 閉じる…", async () => {
+test("each stage's button goes through the sheet's confirm window; verified says 中止する and never 閉じる…", async () => {
   const t = make();
   expect(screen.getByRole("status").textContent).toBe("照合の準備中です。");
   await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
@@ -80,8 +82,10 @@ test("each stage's button goes through the sheet's confirm window; verified says
   v.show("comparing");
   v.show("waiting-mac");
   v.show("verified");
-  expect(screen.queryAllByRole("button", { name: "中止する" })).toHaveLength(0);
-  await fireEvent.click(screen.getByRole("button", { name: "閉じる…" }));
+  // Owner decision 2026-12-06: while the addition continues there is no close label, only 中止する.
+  expect(screen.queryByRole("button", { name: "閉じる…" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "閉じる" })).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
   expect(v.controller.requestClose.mock.calls).toEqual([["stop"]]);
 });
 
@@ -136,4 +140,62 @@ test("R3: after a failure terminal the reason shows, but 照合画面を閉じ�
   await waitFor(() => {
     expect(document.activeElement).toBe(screen.getByRole("alert"));
   });
+});
+
+test("F4: the focused failure alert includes the confirmed slot return", async () => {
+  const t = make();
+  t.result.reject(new SasFirstFailure("missing", true));
+  await t.attempt.ran;
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("中継でこの照合コードの試行を確認できませんでした。");
+  expect(alert.textContent).toContain(SAS_TEXT.slotReturned);
+  await waitFor(() => {
+    expect(document.activeElement).toBe(alert);
+  });
+});
+
+// Owner decision 2026-12-06: no close while the addition continues; after 中止する the panel waits, and offers a way out only
+// when the stop could not be confirmed within the bound.
+function verifiedPanel() {
+  const t = make();
+  t.show("waiting");
+  t.controls();
+  t.show("comparing");
+  t.show("waiting-mac");
+  t.show("verified");
+  return t;
+}
+
+test("stopping: the stop button goes away and the panel says only that the stop is under way", () => {
+  const t = verifiedPanel();
+  flushSync(() => {
+    t.attempt.stop();
+  });
+  expect(screen.getByRole("status").textContent).toBe(SAS_TEXT.stoppingAfterVerified);
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
+test("escape hatch: after the bound the panel says the stop was not confirmed and offers 閉じる", async () => {
+  const t = verifiedPanel();
+  flushSync(() => {
+    t.attempt.stop();
+    t.attempt.stopOverdue = true;
+  });
+  expect(screen.getByRole("alert").textContent).toBe(SAS_TEXT.stopUnconfirmed);
+  await fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+  expect(t.controller.requestClose.mock.calls).toEqual([["close"]]);
+});
+
+test("after the stop is confirmed the panel gives the way back (照合画面を閉じる) with the stopped text", async () => {
+  const t = verifiedPanel();
+  flushSync(() => {
+    t.attempt.stop();
+  });
+  t.result.reject(t.attempt.signal.reason);
+  await t.attempt.ran;
+  flushSync();
+  expect(screen.getAllByRole("alert").map((line) => line.textContent?.trim())).toContain(
+    SAS_TEXT.stoppedAfterVerified,
+  );
+  expect(screen.getByRole("button", { name: "照合画面を閉じる" })).toBeTruthy();
 });
