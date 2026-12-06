@@ -115,9 +115,21 @@
     verified = false;
   }
 
-  /** サーバの状態がこの行と合った: 出す（前の要求の終わりの文と、合わなくなった印は消す）。 */
+  /** 箱の行の段階の順。同じ要求（job・fence）の行は、この順にしか進まない（submitted・accepted から ready には戻らない）。 */
+  const phaseRank = { ready: 0, submitted: 1, accepted: 2 } as const;
+
+  /**
+   * サーバの状態がこの行と合った: 出す（前の要求の終わりの文と、合わなくなった印は消す）。同じ要求について、もう
+   * 先の段階（この画面の保存、保存に負けたときの読み直し、別の画面・端末の判断）を見ていたら、それより前の段階の
+   * 読み取り（遅れて届いた ready など）では戻さない（t427）。
+   */
   function confirm(current: SharedApprovalRow): void {
-    row = current;
+    const older =
+      row !== undefined &&
+      row.job === current.job &&
+      row.fence === current.fence &&
+      phaseRank[current.phase] < phaseRank[row.phase];
+    if (!older) row = current;
     verified = true;
     ended = undefined;
     moved = false;

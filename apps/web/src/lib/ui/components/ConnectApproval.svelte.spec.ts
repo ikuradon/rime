@@ -508,3 +508,86 @@ test("t424 F2: a mailbox snapshot read before a save is discarded when it arrive
     selection: { action: "deny" },
   });
 });
+
+const LOST = "先に判断が保存されていたため、この操作は保存されませんでした。";
+
+type Winner = (context: Awaited<ReturnType<typeof setup>>) => Promise<unknown>;
+const confirmWins: Winner = async ({ account }) => {
+  const confirm = render(SharedConfirmation, { account, job });
+  await userEvent
+    .setup()
+    .click(await within(confirm.container).findByRole("button", { name: "拒否" }));
+};
+const deviceWins: Winner = ({ mailbox }) =>
+  mailbox.project(accountId, device, wait, pending, otherDevice, new AbortController().signal);
+
+test.each([
+  [
+    "a deny saved on /confirm in this device",
+    confirmWins,
+    { phase: "submitted", selection: { action: "deny" } },
+    1,
+  ],
+  ["a choice accepted on another device", deviceWins, { phase: "accepted", other: true }, 0],
+] as const)(
+  "t427: after the inline save loses to %s, a held ready snapshot cannot bring the buttons back",
+  async (_case, win, expected, wakes) => {
+    const context = await setup();
+    const { mailbox, open } = context;
+    await mailbox.projectTagged(accountId, device, wait, pending, tag);
+    open();
+    const inline = await screen.findByRole("region", { name: FORM });
+    const connect = within(inline).getByRole("button", { name: /^つなぐ（最小）/u });
+    // A refresh captures the ready row and is held.
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    vi.spyOn(SharedMailbox.prototype, "list").mockImplementationOnce(
+      async (...[account, owner]: Parameters<SharedMailbox["list"]>) => {
+        const rows: SharedApprovalRow[] = await mailbox.list(account, owner);
+        expect(rows[0]?.phase).toBe("ready");
+        captured.resolve();
+        await release.promise;
+        return rows;
+      },
+    );
+    wake();
+    await captured.promise;
+    // Another surface wins first.
+    await win(context);
+    await waitFor(async () => {
+      expect(await mailbox.read(ids)).toMatchObject(expected);
+    });
+    // The older inline button loses and says only that.
+    await userEvent.setup().click(connect);
+    expect(await within(inline).findByText(LOST)).toBeTruthy();
+    expect(within(inline).queryByRole("button", { name: "拒否" })).toBeNull();
+    // The held refresh now delivers its older ready snapshot.
+    release.resolve();
+    await pause();
+    await pause();
+    expect(within(inline).queryByRole("button", { name: "拒否" })).toBeNull();
+    expect(within(inline).queryByRole("button", { name: /^つなぐ/u })).toBeNull();
+    expect(within(inline).getByText(LOST)).toBeTruthy();
+    expect(await mailbox.read(ids)).toMatchObject(expected);
+    expect(mocks.wake).toHaveBeenCalledTimes(wakes);
+    // Later reads keep the later phase too.
+    wake();
+    await pause();
+    expect(within(inline).queryByRole("button", { name: "拒否" })).toBeNull();
+  },
+);
+
+test("t427: the first failed outcome read never verifies an otherwise matching row", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  mocks.outcome.mockRejectedValueOnce(new Error("read failed"));
+  open();
+  await waitFor(() => {
+    expect(mocks.outcome).toHaveBeenCalledOnce();
+  });
+  await pause();
+  expect(form()).toBeNull();
+  expect(approvals.inline).toBeUndefined();
+  wake();
+  expect(await screen.findByRole("region", { name: FORM })).toBeTruthy();
+});
