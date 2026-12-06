@@ -417,6 +417,42 @@ test("B1: a save that does not settle says saving could not be confirmed and fre
   }
 });
 
+test("B1 (t431): the save notice of request A does not appear on the next request B", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  const stall = stallTransactions("never");
+  try {
+    await userEvent.setup().click(deny);
+    expect((await screen.findByRole("alert", {}, { timeout: 4000 })).textContent).toBe(
+      SAVE_STALLED_NOTICE,
+    );
+  } finally {
+    stall.restore();
+  }
+  // The server moves A to another fence, and a new request B arrives for this sheet.
+  const jobB = hex(9);
+  const waitB: JobOutcome = { ...wait, job_id: jobB };
+  mocks.outcome.mockImplementation((_account, id) =>
+    Promise.resolve(id === job ? { ...wait, approval: { fence: 2, deadline } } : waitB),
+  );
+  await mailbox.projectTagged(
+    accountId,
+    device,
+    waitB,
+    { ...pending, jobId: jobB, requestId: "request-b" },
+    tag,
+  );
+  wake();
+  await waitFor(() => {
+    expect(approvals.inline).toEqual({ job: jobB, fence: 1 });
+  });
+  expect(await screen.findByRole("button", { name: "拒否" })).toBeTruthy();
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 const MOVED =
   "この要求は受付の状態が変わったため、ここでは出せなくなりました。承認待ちがあれば、上のリンクから確かめてください。";
 

@@ -110,6 +110,8 @@
     mine = false;
     lost = false;
     failure = false;
+    // B1: a save notice belongs to the decision attempted on the previous request, never to this one.
+    saveStalled = false;
     template = "minimal";
   }
 
@@ -117,6 +119,7 @@
     bound = undefined;
     row = undefined;
     verified = false;
+    saveStalled = false;
   }
 
   /** 箱の行の段階の順。同じ要求（job・fence）の行は、この順にしか進まない（submitted・accepted から ready には戻らない）。 */
