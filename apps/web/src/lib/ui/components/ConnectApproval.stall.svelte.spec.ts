@@ -18,7 +18,7 @@ import type { ConnectResult } from "../connect-approval.ts";
 import type { ConnectFlow } from "../connect-flow.svelte.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
 import { approvals } from "../sheet/auto-navigation.svelte.ts";
-import { READ_STALLED_NOTICE, SAVE_STALLED_NOTICE } from "../storage-stall.ts";
+import { COMPLETED_RESULT_MS, READ_STALLED_NOTICE, SAVE_STALLED_NOTICE } from "../storage-stall.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -81,7 +81,7 @@ afterEach(() => {
   approvals.inline = undefined;
 });
 
-async function setup() {
+async function setup(now: () => number = () => 1000) {
   const db = tab(freshFactory());
   await seedCurrentAccount(db, device, accountId);
   const mailbox = approvalFixture(db);
@@ -92,9 +92,9 @@ async function setup() {
     accountId,
     key: { publicKey: device },
     rt: { db },
-    api: { now: () => 1000 },
+    api: { now },
   } as unknown as Account;
-  return { open: () => render(ConnectApproval, { flow, account, secret, tag }) };
+  return { result, open: () => render(ConnectApproval, { flow, account, secret, tag }) };
 }
 
 function stallReads(kind: "never" | "late") {
@@ -207,3 +207,57 @@ test("a re-read after a refused save that never settles frees the buttons withou
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
   expect(mocks.wake).not.toHaveBeenCalled();
 });
+
+const DEADLINE_PASSED = "受付期限を過ぎました。要求の状態を確認しています。";
+
+// Rework 1 (t440 P2): the save notice is drawn only in the actionable form. Past the deadline the form shows the
+// deadline text instead, so a stalled refresh there must still say that the read did not answer.
+test("a refresh that stalls past the deadline still shows the read notice after a stalled save", async () => {
+  let now = 1000;
+  const { open } = await setup(() => now);
+  open();
+  const deny = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  const writes = stallTransactions("never");
+  restore = () => {
+    writes.restore();
+  };
+  await userEvent.setup().click(deny);
+  expect((await screen.findByRole("alert", {}, WITHIN)).textContent).toBe(SAVE_STALLED_NOTICE);
+  writes.restore();
+  const reads = stallReads("never");
+  // The deadline passes while the server still says the approval is open; the form was verified before.
+  now = deadline;
+  wake();
+  expect(await screen.findByText(DEADLINE_PASSED)).toBeTruthy();
+  expect((await screen.findByRole("alert", {}, WITHIN)).textContent).toBe(READ_STALLED_NOTICE);
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+  expect(reads.aborts).toBeGreaterThan(0);
+});
+
+// Rework 1 (t440 follow-up): the permission-log read behind a completed result is bounded too.
+test(
+  "a completed outcome whose permission-log read never settles shows 処理済み within the bound and ends the request",
+  { timeout: 15_000 },
+  async () => {
+    const { open, result } = await setup();
+    open();
+    await screen.findByRole("button", { name: "拒否" });
+    result.mockReturnValue(new Promise(() => {}));
+    mocks.outcome.mockResolvedValue({
+      ...wait,
+      state: "completed",
+      response_event_id: hex(7),
+    });
+    const started = performance.now();
+    wake();
+    expect(
+      await screen.findByText("処理済み", {}, { timeout: COMPLETED_RESULT_MS + 3000 }),
+    ).toBeTruthy();
+    expect(performance.now() - started).toBeGreaterThanOrEqual(COMPLETED_RESULT_MS - 500);
+    // Only the server-confirmed completion is stated; nothing claims a connection.
+    expect(screen.getByText("結果は「接続アプリ」で確かめてください。")).toBeTruthy();
+    expect(screen.queryByText("つながりました。クライアントの画面で確かめてください。")).toBeNull();
+    expect(form()).toBeNull();
+    expect(approvals.inline).toBeUndefined();
+  },
+);

@@ -19,7 +19,12 @@
   // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts). The sheet's own mailbox
   // reads settle on the same timeout, so a stalled read neither verifies anything nor leaves the sheet waiting.
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
-  import { READ_STALLED_NOTICE, SAVE_STALLED_NOTICE } from "../storage-stall.ts";
+  import {
+    COMPLETED_RESULT_MS,
+    READ_STALLED_NOTICE,
+    SAVE_STALLED_NOTICE,
+    within,
+  } from "../storage-stall.ts";
   import {
     approvalOutcome,
     listenForSharedChanges,
@@ -74,6 +79,8 @@
 
   const shown = $derived(bound !== undefined && verified ? row : undefined);
   const remaining = $derived(shown === undefined ? 0 : Math.max(0, shown.deadline - now));
+  /** The save notice is drawn only in the actionable form (a ready request before its deadline). */
+  const saveNoticeShown = $derived(saveStalled && shown?.phase === "ready" && remaining > 0);
   const meta = $derived(shown?.display.clientMetadata ?? NO_META);
   const cards = $derived(templateCards(shown?.display.requestedPermissions ?? null));
   const chosen = $derived(cards.find((card) => card.id === template));
@@ -168,9 +175,13 @@
 
     async function end(target: BoundJob, outcome: JobOutcome): Promise<boolean> {
       if (outcome.state === "completed") {
-        const result = await flow
-          .inlineResult(account, outcome, target, secret)
-          .catch((): ConnectResult => ({ kind: "unknown" }));
+        // B1: the permission-log read behind the result is bounded; on a timeout (or a failure) only the
+        // server-confirmed completion is stated (the "unknown" result), as the confirmation page does.
+        const result = await within<ConnectResult>(
+          flow.inlineResult(account, outcome, target, secret),
+          COMPLETED_RESULT_MS,
+          { kind: "unknown" },
+        );
         stop.signal.throwIfAborted();
         ended = { kind: "completed", result };
       } else if (outcome.state === "expired_with_response" || outcome.state === "closed") {
@@ -400,7 +411,7 @@
         先に判断が保存されていたため、この操作は保存されませんでした。
       </p>
     {/if}
-    {#if readStalled && !saveStalled}
+    {#if readStalled && !saveNoticeShown}
       <!-- B1: the display below is the last verified one; the newer state could not be read. -->
       <p class="error" role="alert">{READ_STALLED_NOTICE}</p>
     {/if}
@@ -432,7 +443,7 @@
       {#if failure}
         <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
       {/if}
-      {#if saveStalled}
+      {#if saveNoticeShown}
         <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
       {/if}
       <div class="actions stack">

@@ -25,6 +25,12 @@ export const READ_STALLED_NOTICE =
  */
 export const EXPIRY_CLASSIFY_MS = 4000;
 
+/**
+ * How long the connect sheet waits for the permission-log read behind the result of a completed job before it
+ * states only the server-confirmed completion (the unknown result). The same bound as the outcome fetch.
+ */
+export const COMPLETED_RESULT_MS = 4000;
+
 /** Settle with `work`, or with `fallback` after `ms` (or if `work` fails). `work` keeps running either way. */
 export function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise<T>((resolve) => {
