@@ -7,7 +7,7 @@
  * (so the transaction is still asked to abort, as before), and the returned promise rejects at once with
  * `StorageStalledError` when the timeout fires, whether or not the engine ever answers. It is used only at the
  * page's interactive call sites (the confirmation's mailbox submit and read, the approval watcher's reads, the
- * page's diagnostics). Writer-owned writes and everything else keep settling only on their transaction's events.
+ * connect sheet's mailbox reads, the page's diagnostics). Writer-owned writes and everything else keep settling only on their transaction's events.
  *
  * This module and its callers stay outside the sync-rules validation closure (the storage files reachable from
  * `lib/sync`): the transaction layer itself is unchanged.

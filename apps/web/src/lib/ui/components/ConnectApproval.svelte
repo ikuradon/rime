@@ -16,9 +16,15 @@
   import { nextBound, isBound, type BoundJob, type ConnectResult } from "../connect-approval.ts";
   import { CONNECTED, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { submitSharedChoice } from "../shared-choice.ts";
-  // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts).
-  import { isStorageStalled } from "../../storage/index.ts";
-  import { SAVE_STALLED_NOTICE } from "../storage-stall.ts";
+  // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts). The sheet's own mailbox
+  // reads settle on the same timeout, so a stalled read neither verifies anything nor leaves the sheet waiting.
+  import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
+  import {
+    COMPLETED_RESULT_MS,
+    READ_STALLED_NOTICE,
+    SAVE_STALLED_NOTICE,
+    within,
+  } from "../storage-stall.ts";
   import {
     approvalOutcome,
     listenForSharedChanges,
@@ -57,6 +63,8 @@
   let submitting = $state(false);
   let failure = $state(false);
   let saveStalled = $state(false);
+  /** B1: the last read of this device's mailbox did not settle. A verified display is kept; nothing new is verified. */
+  let readStalled = $state(false);
   let now = $state(0);
   /** このシートで終わりまで出した要求。もう一度は出さない。 */
   const settled = new SvelteSet<string>();
@@ -71,6 +79,8 @@
 
   const shown = $derived(bound !== undefined && verified ? row : undefined);
   const remaining = $derived(shown === undefined ? 0 : Math.max(0, shown.deadline - now));
+  /** The save notice is drawn only in the actionable form (a ready request before its deadline). */
+  const saveNoticeShown = $derived(saveStalled && shown?.phase === "ready" && remaining > 0);
   const meta = $derived(shown?.display.clientMetadata ?? NO_META);
   const cards = $derived(templateCards(shown?.display.requestedPermissions ?? null));
   const chosen = $derived(cards.find((card) => card.id === template));
@@ -165,9 +175,13 @@
 
     async function end(target: BoundJob, outcome: JobOutcome): Promise<boolean> {
       if (outcome.state === "completed") {
-        const result = await flow
-          .inlineResult(account, outcome, target, secret)
-          .catch((): ConnectResult => ({ kind: "unknown" }));
+        // B1: the permission-log read behind the result is bounded; on a timeout (or a failure) only the
+        // server-confirmed completion is stated (the "unknown" result), as the confirmation page does.
+        const result = await within<ConnectResult>(
+          flow.inlineResult(account, outcome, target, secret),
+          COMPLETED_RESULT_MS,
+          { kind: "unknown" },
+        );
         stop.signal.throwIfAborted();
         ended = { kind: "completed", result };
       } else if (outcome.state === "expired_with_response" || outcome.state === "closed") {
@@ -177,6 +191,18 @@
       moved = false;
       unbind();
       return true;
+    }
+
+    /** B1: the list settles on the interactive timeout (a stall rejects with `StorageStalledError`). */
+    async function listRows(): Promise<SharedApprovalRow[]> {
+      const rows = await settleOnStall(
+        "mailbox-list",
+        (signal) => mailbox.list(ids.account, ids.device, signal),
+        stop.signal,
+      );
+      stop.signal.throwIfAborted();
+      readStalled = false;
+      return rows;
     }
 
     // oxlint-disable-next-line eslint/complexity -- the bound row, its outcome and the next row share one read
@@ -190,8 +216,7 @@
         stop.signal.throwIfAborted();
         if (bound !== target) return;
         if (await end(target, outcome)) return;
-        rows = await mailbox.list(ids.account, ids.device, stop.signal);
-        stop.signal.throwIfAborted();
+        rows = await listRows();
         // 読んでいる間に、この画面が判断を保存した: この読み取りは保存より前のもの。次の読み取りに任せる。
         if (bound !== target || saves !== started) return;
         const saved = rows.find(
@@ -211,8 +236,7 @@
           unbind();
         } else drop(saved);
       }
-      rows ??= await mailbox.list(ids.account, ids.device, stop.signal);
-      stop.signal.throwIfAborted();
+      rows ??= await listRows();
       const next = nextBound(
         rows.filter((candidate) => !stale.has(staleKey(candidate))),
         ids.account,
@@ -242,7 +266,9 @@
       try {
         await read();
         delay = bound === undefined ? 2000 : 5000;
-      } catch {
+      } catch (error) {
+        // Only the notice changes: the last verified display (if any) stays, and the next refresh reads again.
+        if (isStorageStalled(error) && !stop.signal.aborted) readStalled = true;
         delay = Math.min(delay + 5000, 15000);
       } finally {
         running = false;
@@ -292,7 +318,9 @@
       });
       if (!saved) {
         // 保存されなかった。今の行を読み直し、先に判断が保存されていた（同じ要求が ready でない）ときだけ、そう言う。
-        const latest = await new SharedMailbox(account.rt.db).read(form, AbortSignal.timeout(2000));
+        // B1: this read settles on the timeout too; a stall verifies nothing and leaves the form usable.
+        const mailbox = new SharedMailbox(account.rt.db);
+        const latest = await settleOnStall("mailbox-read", (signal) => mailbox.read(form, signal));
         if (bound?.job !== form.job || bound.fence !== form.fence) return;
         if (
           latest !== undefined &&
@@ -309,8 +337,11 @@
       // The notice stays with the attempted decision until a save is confirmed, and only while that request is
       // still the bound one (t432: a late result of request A never speaks on request B).
       if (bound?.job === form.job && bound.fence === form.fence) {
-        if (isStorageStalled(error)) saveStalled = true;
-        else failure = true;
+        if (isStorageStalled(error)) {
+          // A stalled save has an unknown outcome; a stalled re-read after a refused save only verified nothing.
+          if (error.mode === "readwrite") saveStalled = true;
+          else readStalled = true;
+        } else failure = true;
       }
     } finally {
       submitting = false;
@@ -380,6 +411,10 @@
         先に判断が保存されていたため、この操作は保存されませんでした。
       </p>
     {/if}
+    {#if readStalled && !saveNoticeShown}
+      <!-- B1: the display below is the last verified one; the newer state could not be read. -->
+      <p class="error" role="alert">{READ_STALLED_NOTICE}</p>
+    {/if}
     {#if shown.phase === "ready" && remaining === 0}
       <p class="warning" role="status">受付期限を過ぎました。要求の状態を確認しています。</p>
     {:else if shown.phase === "submitted" || shown.phase === "accepted"}
@@ -408,7 +443,7 @@
       {#if failure}
         <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
       {/if}
-      {#if saveStalled}
+      {#if saveNoticeShown}
         <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
       {/if}
       <div class="actions stack">
@@ -433,6 +468,10 @@
     {/if}
   </section>
 {:else if waiting}
+  {#if readStalled}
+    <!-- B1: nothing was verified; the strip above and /confirm stay the way to approve. -->
+    <p class="error" role="alert" data-testid="inline-read-stalled">{READ_STALLED_NOTICE}</p>
+  {/if}
   {#if moved}
     <!-- サーバの状態がこの画面の要求と合わなくなったことだけを言う（どうなったかは、ここでは確かめていない）。 -->
     <p class="notice" role="status" data-testid="inline-moved">
