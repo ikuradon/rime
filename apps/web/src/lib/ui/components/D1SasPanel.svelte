@@ -1,8 +1,9 @@
 <script lang="ts">
   // 追加のシートの中の D1 の照合の欄（docs/ui-s5-plan.md 1 章の 1・7 章）。表示だけ: 試行（`D1SasAttempt`）はページが
   // 持ち、止めるのは制御の確かめの窓（`requestClose("stop")`）を通す。`comparing` の「違う・中止」だけは確かめずに
-  // 止める（4.3 の契約 1 の例外）。
-  import type { D1SasAttempt } from "../d1-sas-attempt.svelte.ts";
+  // 止める（4.3 の契約 1 の例外）。照合済みは進行中の操作なので、閉じる導線を出さず「中止する」だけを出す
+  // （`lock`。docs/ui-sheets.md 4.1）。
+  import { SAS_TEXT, type D1SasAttempt } from "../d1-sas-attempt.svelte.ts";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import SasComparison from "./SasComparison.svelte";
 
@@ -19,7 +20,6 @@
 
   let panel = $state<HTMLElement>();
   const view = $derived(attempt.view);
-  const verified = $derived(attempt.stage === "verified" || attempt.stage === "completing");
 
   function stop(): void {
     controller.requestClose("stop");
@@ -72,7 +72,14 @@
           attempt.different();
         }}
         onCancel={stop}
-        verifiedLabel={verified ? "閉じる…" : "中止する"}
+        verifiedLabel="中止する"
+        stopping={attempt.stopping && !attempt.stopOverdue
+          ? SAS_TEXT.stoppingAfterVerified
+          : undefined}
+        stopOverdue={attempt.stopOverdue ? SAS_TEXT.stopUnconfirmed : undefined}
+        onClose={() => {
+          controller.requestClose("close");
+        }}
       />
     {:else if attempt.running}
       <p role="status">照合の準備中です。</p>

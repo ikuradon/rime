@@ -88,6 +88,60 @@ test.describe("iPhone width", () => {
   });
 });
 
+// 実機の確認（2026-12-06、iPhone）: 途中の枠を押しても編集できなかった。枠を押すと、その位置にカレットが移る。
+test.describe("tap a box to edit there", () => {
+  test.use(iPhone);
+  for (const scale of ["100%", "312%"]) {
+    test(`a tap on a middle box puts the caret there and typing and deleting edit at that position (text ${scale})`, async ({
+      page,
+    }, info) => {
+      await start(page);
+      await page.evaluate((size) => {
+        document.documentElement.style.fontSize = size;
+      }, scale);
+      const sheet = await openAdd(page);
+      const field = sheet.getByRole("textbox", { name: "照合コード（8 桁の数字）" });
+      const form = sheet.getByRole("form", { name: "照合コード" });
+      await field.fill("0123456");
+      await field.blur();
+      const caret = (): Promise<[number | null, number | null]> =>
+        field.evaluate((element: HTMLInputElement) => [
+          element.selectionStart,
+          element.selectionEnd,
+        ]);
+      const boxes = form.locator(".cells span");
+      await boxes.nth(0).scrollIntoViewIfNeeded();
+      // 3 つ目の枠（右半分）を押す: カレットは 3 つ目の後ろ（位置 3）。
+      const third = await boxes.nth(2).boundingBox();
+      if (!third) throw new Error("box 2 must have a layout box");
+      await page.touchscreen.tap(third.x + third.width * 0.8, third.y + third.height / 2);
+      await expect(field).toBeFocused();
+      await expect.poll(caret).toEqual([3, 3]);
+      await expect(boxes.nth(3)).toHaveClass(/\bactive\b/u);
+      await form.screenshot({ path: info.outputPath(`tap-middle-${scale.replace("%", "")}.png`) });
+      await field.pressSequentially("9");
+      await expect(field).toHaveValue("01293456");
+      // 5 つ目の枠（左半分）を押す: カレットは 5 つ目の前（位置 4）。消すと 4 つ目の数字が消える。
+      const fifth = await boxes.nth(4).boundingBox();
+      if (!fifth) throw new Error("box 4 must have a layout box");
+      await page.touchscreen.tap(fifth.x + fifth.width * 0.2, fifth.y + fifth.height / 2);
+      await expect.poll(caret).toEqual([4, 4]);
+      await field.press("Backspace");
+      await expect(field).toHaveValue("0123456");
+      // 最後の枠の外（数字のない枠）を押しても、入力済みの数字の後ろで止まる。
+      const last = await boxes.nth(7).boundingBox();
+      if (!last) throw new Error("box 7 must have a layout box");
+      await page.touchscreen.tap(last.x + last.width / 2, last.y + last.height / 2);
+      await expect.poll(caret).toEqual([7, 7]);
+      // 1 つ目の枠の左半分は先頭。
+      const first = await boxes.nth(0).boundingBox();
+      if (!first) throw new Error("box 0 must have a layout box");
+      await page.touchscreen.tap(first.x + first.width * 0.2, first.y + first.height / 2);
+      await expect.poll(caret).toEqual([0, 0]);
+    });
+  }
+});
+
 for (const width of [390, 320]) {
   const height = width === 320 ? 568 : 844;
   test.describe(`code layout at ${width}px`, () => {

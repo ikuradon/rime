@@ -14,6 +14,8 @@
     [4, 5, 6, 7],
   ];
   let input: HTMLInputElement;
+  let cells = $state<HTMLElement | null>(null);
+  let submitButton: HTMLButtonElement;
   let legacy = $state(false);
   let value = $state("");
   let error = $state("");
@@ -36,6 +38,76 @@
       end: input.selectionEnd ?? value.length,
     };
   }
+
+  /**
+   * A tap on a painted box puts the caret there. The native input sits over the boxes, and iOS only lets the
+   * first and last box be hit reliably, so the position comes from the tap point: the caret goes after every
+   * box whose centre is left of it. A range selection (long press, double tap, drag) is left alone.
+   */
+  function tap(event: MouseEvent): void {
+    if (!legacy && cells !== null && input.selectionStart === input.selectionEnd) {
+      let at = 0;
+      for (const slot of cells.querySelectorAll("span")) {
+        const box = slot.getBoundingClientRect();
+        if (box.left + box.width / 2 < event.clientX) at += 1;
+      }
+      at = Math.min(at, value.length);
+      const typed = value;
+      input.setSelectionRange(at, at);
+      // iOS can place its own caret after the click; apply the tapped position once more on the next frame.
+      requestAnimationFrame(() => {
+        if (document.activeElement !== input || value !== typed) return;
+        if (input.selectionStart === at && input.selectionEnd === at) return;
+        input.setSelectionRange(at, at);
+        select();
+      });
+    }
+    select();
+  }
+
+  function scrollport(element: HTMLElement): HTMLElement | null {
+    for (let node = element.parentElement; node !== null; node = node.parentElement) {
+      if (/auto|scroll/u.test(getComputedStyle(node).overflowY)) return node;
+    }
+    return null;
+  }
+
+  /**
+   * With the keyboard up the sheet body is short. Keep the boxes and the "compare by emoji" button in the
+   * visible part together, so the button can be reached without scrolling (device check 2026-12-06).
+   */
+  function reveal(): void {
+    // The frame can run after the field was removed.
+    if (!focused || cells === null) return;
+    const port = scrollport(cells);
+    if (port === null) return;
+    // Move only the body's own scroll position. `scrollIntoView` also scrolls the sheet itself (it clips its
+    // content) and the page, which would push the heading out of sight at large text sizes.
+    const view = port.getBoundingClientRect();
+    const down = submitButton.getBoundingClientRect().bottom - view.bottom;
+    if (down > 0) port.scrollTop += down;
+    const up = view.top - cells.getBoundingClientRect().top;
+    if (up > 0) port.scrollTop -= up;
+  }
+
+  $effect(() => {
+    // Re-run when the layout above the button changes (an error line) or the field gains focus.
+    void [focused, error, legacy];
+    if (!focused) return;
+    const view = window.visualViewport;
+    let frame = requestAnimationFrame(reveal);
+    const later = (): void => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(reveal);
+    };
+    view?.addEventListener("resize", later);
+    view?.addEventListener("scroll", later);
+    return () => {
+      cancelAnimationFrame(frame);
+      view?.removeEventListener("resize", later);
+      view?.removeEventListener("scroll", later);
+    };
+  });
 
   function change(
     raw: string,
@@ -114,6 +186,11 @@
   <label for="sas-code">
     {legacy ? "照合コード（32 桁の英数字）" : "照合コード（8 桁の数字）"}
   </label>
+  <p id="sas-code-help" class="muted">
+    {legacy
+      ? "追加する端末の画面に出ている 32 桁の英数字を入力してください。"
+      : "追加する端末の画面に出ている 8 桁の数字を入力してください。"}
+  </p>
   <div class:digits={!legacy}>
     <input
       id="sas-code"
@@ -130,7 +207,7 @@
       onbeforeinput={select}
       onselect={select}
       onselectionchange={select}
-      onclick={select}
+      onclick={tap}
       onkeyup={select}
       onfocus={() => {
         focused = true;
@@ -149,7 +226,7 @@
       onpaste={paste}
     />
     {#if !legacy}
-      <div class="cells" aria-hidden="true">
+      <div class="cells" aria-hidden="true" bind:this={cells}>
         {#each groups as group (group[0])}
           <div class="group">
             {#each group as index (index)}
@@ -169,24 +246,30 @@
       </div>
     {/if}
   </div>
-  <p id="sas-code-help" class="muted">
-    {legacy
-      ? "追加する端末の画面に出ている 32 桁の英数字を入力してください。"
-      : "追加する端末の画面に出ている 8 桁の数字を入力してください。"}
-  </p>
   <div aria-live="polite" class:error={error !== ""}>{error}</div>
   <span aria-live="polite" class="sr-only">
     {!legacy && sid !== null ? "8 桁を入力しました" : ""}
   </span>
+  <!-- The submit button follows the boxes directly, so it stays in the visible part above the keyboard. -->
+  <button
+    type="submit"
+    class="secondary"
+    bind:this={submitButton}
+    disabled={disabled || error !== "" || sid === null}
+  >
+    絵文字で照合する
+  </button>
   <button type="button" class="secondary" onclick={toggle}>
     {legacy ? "8 桁の数字のコードを入力する" : "32 桁の英数字のコードを入力する（古い形）"}
-  </button>
-  <button type="submit" class="secondary" disabled={disabled || error !== "" || sid === null}>
-    絵文字で照合する
   </button>
 </form>
 
 <style>
+  /* The visually hidden announcement is absolutely positioned. Anchor it to the form, so it stays inside the
+     sheet body's scroll area and cannot make the sheet itself scrollable. */
+  form {
+    position: relative;
+  }
   .digits {
     --group-gap: min(1rem, 5cqi);
     --code-font: 700 min(1.875rem, 15cqi) / 1.2 ui-monospace, monospace;

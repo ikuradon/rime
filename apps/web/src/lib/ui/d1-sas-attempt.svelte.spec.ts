@@ -12,6 +12,7 @@ import {
   closedFailure,
   D1SasAttempt,
   runD1Sas,
+  SAS_SETTLE_LIMIT_MS,
   SAS_TEXT,
   StopRequested,
   type AttemptEnv,
@@ -185,12 +186,14 @@ test("the guard's stage key carries the attempt id and stage; ending and ended h
   const after = sasGuard(t.attempt);
   expect(after).toMatchObject({
     stage: `sas:${t.attempt.id}:verified`,
-    title: "追加の途中で閉じますか？",
-    closeLabel: "閉じる…",
-    stay: "シートに戻る",
-    leave: "閉じる",
-    away: { title: "この画面を離れますか？", leave: "離れる" },
+    title: "追加を中止しますか？",
+    stay: "追加を続ける",
+    leave: "中止する",
+    lock: true,
   });
+  // Owner decision 2026-12-06: no way to close while in progress, so no "閉じる…" label and no leave-the-page prompt.
+  expect(JSON.stringify(after)).not.toContain("閉じる…");
+  expect(after?.away).toBeUndefined();
   t.offered();
   expect(sasGuard(t.attempt)?.stage).toBe(`sas:${t.attempt.id}:completing`);
   const other = attemptWith();
@@ -648,4 +651,93 @@ test("fix 1 F2: the page lifetime ending retires the attempt too", () => {
   expect(t.attempt.live).toBe(true);
   t.page.abort();
   expect(t.attempt.live).toBe(false);
+});
+
+// Owner decision 2026-12-06 (docs/ui-sheets.md 4.1): while the addition continues the sheet cannot be closed; only 中止する
+// leaves, and it does not close the sheet until the stop is confirmed or the bound passes.
+function verifiedAttempt(overrides: Partial<AttemptEnv> = {}) {
+  const t = attemptWith(overrides);
+  t.controls();
+  t.show("comparing");
+  t.show("waiting-mac");
+  t.verified();
+  return t;
+}
+
+test("in progress: the guard locks the sheet; stopping keeps the lock under a new stage until the stop is confirmed", async () => {
+  const t = verifiedAttempt();
+  expect(sasGuard(t.attempt)).toMatchObject({ lock: true, stage: `sas:${t.attempt.id}:verified` });
+  t.attempt.stop();
+  expect(t.attempt.stopping).toBe(true);
+  const stopping = sasGuard(t.attempt);
+  expect(stopping).toMatchObject({
+    lock: true,
+    stage: `sas:${t.attempt.id}:verified:stopping`,
+    reason: "追加の手順を止めています。終わるまで閉じられません。",
+  });
+  // The abort is local: run returns with the reason object, the stage ends and the lock is released.
+  t.fail(t.signal.reason);
+  await t.attempt.ran;
+  expect(t.attempt.stage).toBe("ended");
+  expect(sasGuard(t.attempt)).toBeNull();
+  expect(t.attempt.failure).toBe(SAS_TEXT.stoppedAfterVerified);
+  expect(t.attempt.stopOverdue).toBe(false);
+});
+
+test("escape hatch: if run does not return within the bound after a stop, the lock is released and only what was verified is said", async () => {
+  vi.useFakeTimers();
+  // The bound is the settle limit of the flow (SAS_SETTLE_LIMIT_MS, 20 s), which is what the page uses.
+  const t = verifiedAttempt({ limitMs: SAS_SETTLE_LIMIT_MS });
+  t.attempt.stop();
+  expect(sasGuard(t.attempt)?.lock).toBe(true);
+  await vi.advanceTimersByTimeAsync(SAS_SETTLE_LIMIT_MS - 1);
+  expect(t.attempt.stopOverdue).toBe(false);
+  expect(sasGuard(t.attempt)?.lock).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(t.attempt.stopOverdue).toBe(true);
+  expect(t.attempt.running).toBe(true);
+  expect(sasGuard(t.attempt)).toBeNull();
+  expect(SAS_TEXT.stopUnconfirmed).not.toMatch(/ネットワーク(?:が|は)(?:切れ|ありません|落ち)/u);
+  // Closing from the escape hatch settles like any close of a verified attempt: nothing is claimed beyond "not confirmed".
+  t.attempt.markClosed();
+  expect(t.attempt.listLine?.text).toBe(SAS_TEXT.checking);
+  t.fail(t.signal.reason);
+  await t.attempt.ran;
+});
+
+test("a stop that returns before the bound never raises the escape hatch", async () => {
+  vi.useFakeTimers();
+  const t = verifiedAttempt({ limitMs: 50 });
+  t.attempt.stop();
+  t.fail(t.signal.reason);
+  await t.attempt.ran;
+  await vi.advanceTimersByTimeAsync(200);
+  expect(t.attempt.stopOverdue).toBe(false);
+});
+
+test("a network failure while the addition continues ends the stage and gives the close back", async () => {
+  const t = verifiedAttempt();
+  expect(sasGuard(t.attempt)?.lock).toBe(true);
+  t.fail(new TypeError("network"));
+  await t.attempt.ran;
+  expect(sasGuard(t.attempt)).toBeNull();
+  expect(t.attempt.failure).not.toBe("");
+  expect(t.attempt.stopping).toBe(false);
+});
+
+test("completion releases the lock and keeps the added text", async () => {
+  const t = verifiedAttempt();
+  t.offered();
+  expect(sasGuard(t.attempt)?.lock).toBe(true);
+  t.succeed();
+  await t.attempt.ran;
+  expect(t.attempt.added).toBe(true);
+  expect(sasGuard(t.attempt)).toBeNull();
+});
+
+test("stages before verified keep the stop-and-close confirm without the lock", () => {
+  const t = attemptWith();
+  t.controls();
+  expect(sasGuard(t.attempt)?.lock).toBeUndefined();
+  expect(sasGuard(t.attempt)?.closeLabel).toBe("中止");
 });

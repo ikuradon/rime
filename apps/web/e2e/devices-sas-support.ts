@@ -17,16 +17,17 @@ export const SID = "ef".repeat(16);
 
 /** 段階ごとの理由の一行（2.3）。 */
 export const REASON_BEFORE = "照合中は、下に引いても外を押しても閉じません。";
-export const REASON_VERIFIED = "追加を進めている間は、下に引いても外を押しても閉じません。";
+export const REASON_VERIFIED =
+  "追加を進めている間は、閉じられません。止めるときは「中止する」を押してください。";
+export const REASON_STOPPING = "追加の手順を止めています。終わるまで閉じられません。";
 /** 確かめの窓の本文（docs/ui-sheets.md 4.3 の表）。 */
 export const BODY_PREPARING =
   "中止すると、この照合は続けられません。この端末からは追加を進めません。入力した照合コードは、もう使えないことがあります。追加し直すときは、新しい照合コードから始めます。";
 export const BODY_COMPARING =
   "中止すると、この照合は続けられません。この端末からは追加を進めません。追加し直すときは、新しい照合コードから始めます。";
 export const BODY_VERIFIED =
-  "照合は済み、この端末で追加を進めています。閉じると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、閉じたあと一覧を読み直して確かめます。";
-export const BODY_AWAY =
-  "照合は済み、この端末で追加を進めています。離れると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、戻ったあと端末の一覧で確かめてください。";
+  "照合は済み、この端末で追加を進めています。中止すると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、止めたあと一覧を読み直して確かめます。";
+export const VERIFIED_BUTTONS: [string, string] = ["追加を続ける", "中止する"];
 /** 閉じた後の一覧の上の文（2.4・2.5・2.7）。 */
 export const TEXT = {
   added: "端末が追加されました。",
@@ -145,4 +146,28 @@ export function restackHook(
     const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => number>;
     return hooks[hook]?.();
   }, name);
+}
+
+/**
+ * 照合済み（進行中）の出口: シートの中の「中止する」→確かめの窓→「中止する」。止めてもシートは閉じない
+ * （docs/ui-sheets.md 4.1 の `lock`）。
+ */
+export async function stopVerified(page: Page): Promise<void> {
+  const sheet = addSheet(page);
+  await sheet
+    .getByRole("region", { name: "絵文字で照合する" })
+    .getByRole("button", { name: "中止する", exact: true })
+    .click();
+  await expectWindow(page, "追加を中止しますか？", BODY_VERIFIED, VERIFIED_BUTTONS);
+  await confirmWindow(page).getByRole("button", { name: "中止する" }).click();
+  await expect(confirmWindow(page)).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+}
+
+/** 止めたことが確かめられた（`run` が返った）後、ふつうの「×」で閉じる。 */
+export async function closeStopped(page: Page): Promise<void> {
+  const sheet = addSheet(page);
+  await expect.poll(() => sasPoint(page)).toBe("ended");
+  await sheet.locator(".sheet-close").click();
+  await expect(sheet).toHaveCount(0);
 }
