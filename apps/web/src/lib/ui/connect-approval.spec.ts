@@ -1,11 +1,11 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- a snapshot with only the fields the result reads */
 // t418: the rules of the connect sheet's inline approval (docs/ui-sheets.md 4.5).
 import type { JobOutcome } from "@rime/api-types";
-import { expect, test } from "vite-plus/test";
+import { assert, expect, test } from "vite-plus/test";
 import { hex } from "../storage/test-support.ts";
-import { approvalKey, emptySharedState, historyKey } from "../sync/shared-state.ts";
-import type { ApprovalPending, HistoryCandidate } from "../sync/shared-types.ts";
+import type { ApprovalChoice, ApprovalPending, HistoryCandidate } from "../sync/shared-types.ts";
 import { displayHash } from "../sync/shared-wire.ts";
+import { applyRecord, currentRequest, emptyState, withoutSecret } from "../sync/state.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/types.ts";
 import type { SharedApprovalRow } from "../worker/shared-mailbox.ts";
 import { connectResult, isBound, nextBound } from "./connect-approval.ts";
@@ -79,12 +79,25 @@ const pending: ApprovalPending = {
   expiryResponseEventId: hex(6),
   validUntilMax: 4000,
 };
+const choice = (action: ApprovalChoice["action"]): ApprovalChoice => ({
+  kind: "approval_choice",
+  jobId: job,
+  approvalFence: 2,
+  client,
+  requestId: "r",
+  requestHash: hex(5),
+  displayHash: displayHash(display),
+  pendingSeq: 2,
+  pendingAuthor: device,
+  action,
+  ...(action === "deny" ? {} : { template: "minimal" as const }),
+});
 const source = {
   jobId: job,
   approvalFence: 2,
-  pendingSeq: 1,
+  pendingSeq: 2,
   pendingAuthor: device,
-  choiceSeq: 2,
+  choiceSeq: 3,
   choiceAuthor: device,
 };
 const allow = {
@@ -96,6 +109,15 @@ const allow = {
   decision: { kind: "allow" },
   effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
   consumeSecret: secret,
+  approvalSource: source,
+} as LogDecision & { kind: "decision" };
+const deny = {
+  kind: "decision",
+  client,
+  requestId: "r",
+  requestHash: hex(5),
+  jobId: job,
+  decision: { kind: "deny", reason: "approval_denied" },
   approvalSource: source,
 } as LogDecision & { kind: "decision" };
 const history: HistoryCandidate = {
@@ -117,82 +139,97 @@ const done: JobOutcome = {
   session_applied: true,
 };
 
-function snapshot({
+/**
+ * A snapshot shaped the way `DevicePermissionLog.catchUp()` builds it (`sync/log.ts`): the signed records folded in log
+ * order (`applyRecord`, version 2), and each request shown with its original decision passed through `withoutSecret`
+ * and only the `consumedSecret` flag kept. t436: the result must hold on this shape, not on a decision that still
+ * carries the secret. The real `catchUp()` is exercised in `crypto-interop/test/shared-worker-e2e.test.ts`.
+ */
+function folded({
   decision = allow,
   result = "ok",
-  secrets = [],
-  withPending = true,
+  issued = [secret],
 }: {
   decision?: LogDecision & { kind: "decision" };
   result?: HistoryCandidate["result"];
-  secrets?: string[];
-  withPending?: boolean;
+  issued?: string[];
 } = {}): PermissionSnapshot {
-  const shared = emptySharedState();
-  if (withPending)
-    shared.pendingApprovals.set(approvalKey(pending), {
-      author: device,
-      originSeq: 1,
-      createdAt: 100,
-      record: pending,
+  const state = emptyState();
+  for (const value of issued) applyRecord(state, { kind: "issue_secret", secret: value }, 1, 100);
+  const action = decision.decision.kind === "deny" ? "deny" : "once";
+  applyRecord(state, pending, 2, 100, device, 2);
+  applyRecord(state, choice(action), 3, 110, device, 2);
+  applyRecord(state, decision, 4, 120, device, 2);
+  applyRecord(state, { ...history, result }, 5, 200, device, 2);
+  const view = (who: string, id: string) => {
+    const found = currentRequest(state, { client: who, requestId: id });
+    assert(found !== undefined);
+    return structuredClone({
+      original: withoutSecret(found.original),
+      currentJobId: found.currentJobId,
+      previousJobIds: found.previousJobIds,
+      ...(found.consumedSecret === undefined ? {} : { consumedSecret: found.consumedSecret }),
+      narrowed: false,
     });
-  const record = { ...history, result };
-  shared.historyCandidates.set(historyKey(record), {
-    author: device,
-    originSeq: 3,
-    createdAt: 200,
-    record,
-  });
+  };
   return {
-    secrets: new Set(secrets),
-    shared,
-    currentRequest: (who: string, id: string) =>
-      who === client && id === "r"
-        ? { original: decision, currentJobId: job, previousJobIds: [], narrowed: false }
-        : undefined,
+    secrets: new Set(state.secrets),
+    shared: structuredClone(state.shared),
+    currentRequest: view,
   } as unknown as PermissionSnapshot;
 }
 
 const bound = { job, fence: 2 };
 
-test("connected only from an allow that spent this secret at this fence and a successful answer", () => {
-  expect(connectResult(snapshot(), done, bound, secret)).toEqual({ kind: "connected" });
-  // Each missing fact leaves the result unattributed.
-  expect(connectResult(snapshot(), { ...done, state: "closed" }, bound, secret).kind).toBe(
+test("t436: the real snapshot keeps no secret, and a connect that spent this sheet's secret is connected", () => {
+  const snapshot = folded();
+  const request = snapshot.currentRequest(client, "r");
+  // What the gate saw: the snapshot's decision has no `consumeSecret`, only `consumedSecret: true`.
+  expect(request?.original).not.toHaveProperty("consumeSecret");
+  expect(JSON.stringify(request)).not.toContain(secret);
+  expect(request?.consumedSecret).toBe(true);
+  expect(snapshot.secrets.has(secret)).toBe(false);
+  expect(connectResult(snapshot, done, bound, secret)).toEqual({ kind: "connected" });
+});
+
+test("connected only from an allow that spent a secret at this fence, this secret spent, and a successful answer", () => {
+  expect(connectResult(folded(), { ...done, state: "closed" }, bound, secret).kind).toBe("unknown");
+  expect(connectResult(folded(), done, { job, fence: 1 }, secret).kind).toBe("unknown");
+  expect(connectResult(folded(), done, { job: hex(12), fence: 2 }, secret).kind).toBe("unknown");
+  // The decision spent another secret: the log still lists this sheet's secret.
+  const other = folded({
+    decision: { ...allow, consumeSecret: "another-secret" },
+    issued: [secret, "another-secret"],
+  });
+  expect(other.secrets.has(secret)).toBe(true);
+  expect(connectResult(other, done, bound, secret).kind).toBe("unknown");
+  // An allow that consumed no secret does not say this URI was used.
+  const unconsumed = { ...allow };
+  delete (unconsumed as { consumeSecret?: unknown }).consumeSecret;
+  expect(
+    connectResult(folded({ decision: unconsumed, issued: [] }), done, bound, secret).kind,
+  ).toBe("unknown");
+  expect(connectResult(folded({ result: "error" }), done, bound, secret).kind).toBe("unknown");
+  expect(connectResult(folded(), { ...done, response_event_id: hex(11) }, bound, secret).kind).toBe(
     "unknown",
   );
-  expect(connectResult(snapshot(), done, { job, fence: 1 }, secret).kind).toBe("unknown");
-  expect(connectResult(snapshot(), done, bound, "another-secret").kind).toBe("unknown");
-  expect(connectResult(snapshot({ secrets: [secret] }), done, bound, secret).kind).toBe("unknown");
-  expect(connectResult(snapshot({ result: "error" }), done, bound, secret).kind).toBe("unknown");
-  expect(connectResult(snapshot({ withPending: false }), done, bound, secret).kind).toBe("unknown");
-  expect(
-    connectResult(snapshot(), { ...done, response_event_id: hex(11) }, bound, secret).kind,
-  ).toBe("unknown");
-  expect(
-    connectResult(
-      snapshot({ decision: { ...allow, approvalSource: { ...source, approvalFence: 1 } } }),
-      done,
-      bound,
-      secret,
-    ).kind,
-  ).toBe("unknown");
-  expect(
-    connectResult(snapshot({ decision: { ...allow, jobId: hex(12) } }), done, bound, secret).kind,
-  ).toBe("unknown");
+  // A shown decision for another job is not this approval's.
+  const real = folded();
+  const view = real.currentRequest(client, "r");
+  assert(view !== undefined);
+  const moved = {
+    ...real,
+    currentRequest: () => ({ ...view, original: { ...view.original, jobId: hex(12) } }),
+  } as PermissionSnapshot;
+  expect(connectResult(moved, done, bound, secret).kind).toBe("unknown");
 });
 
 test("denied comes from the deny of this approval; the secret is unspent only when the log lists it", () => {
-  const deny = {
-    ...allow,
-    decision: { kind: "deny", reason: "approval_denied" },
-  } as unknown as LogDecision & { kind: "decision" };
-  delete (deny as { effect?: unknown }).effect;
-  delete (deny as { consumeSecret?: unknown }).consumeSecret;
-  expect(
-    connectResult(snapshot({ decision: deny, secrets: [secret] }), done, bound, secret),
-  ).toEqual({ kind: "denied", unspent: true });
-  expect(connectResult(snapshot({ decision: deny }), done, bound, secret)).toEqual({
+  expect(connectResult(folded({ decision: deny }), done, bound, secret)).toEqual({
+    kind: "denied",
+    unspent: true,
+  });
+  expect(connectResult(folded({ decision: deny, issued: [] }), done, bound, secret)).toEqual({
     kind: "denied",
     unspent: false,
   });
