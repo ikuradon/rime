@@ -1,0 +1,394 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion -- only the account and flow fields used by the component */
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies -- one rendered form, its mailbox and its races */
+// t418: the connect sheet's inline approval (docs/ui-sheets.md 4.5). The rows come from the real mailbox
+// projection; only the server outcome, the worker wake and the log result are replaced.
+import type { JobOutcome } from "@rime/api-types";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { freshFactory, hex, tab } from "../../storage/test-support.ts";
+import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
+import type { Connection } from "../../storage/connection.ts";
+import { connectSecretTag } from "../../signer/connect-tag.ts";
+import type { ApprovalPending } from "../../sync/shared-types.ts";
+import { displayHash } from "../../sync/shared-wire.ts";
+import type { Account } from "../account-flow.ts";
+import type { ConnectResult } from "../connect-approval.ts";
+import type { ConnectFlow } from "../connect-flow.svelte.ts";
+import type * as SharedNavigation from "../shared-navigation.ts";
+import { approvals } from "../sheet/auto-navigation.svelte.ts";
+
+const accountId = hex(1);
+const device = hex(2);
+const job = hex(3);
+const otherDevice = hex(8);
+const deadline = 2000;
+const secret = "sheet-secret";
+const tag = connectSecretTag(secret);
+const display = { appName: "app", method: "connect" };
+const wait: JobOutcome = {
+  job_id: job,
+  state: "awaiting_approval",
+  approval: { fence: 1, deadline },
+  session_applied: false,
+};
+const pending: ApprovalPending = {
+  kind: "approval_pending",
+  jobId: job,
+  approvalFence: 1,
+  display,
+  displayHash: displayHash(display),
+  client: hex(4),
+  requestId: "request",
+  requestHash: hex(5),
+  expiryResponseEventId: hex(6),
+  validUntilMax: 3000,
+};
+const mocks = vi.hoisted(() => ({
+  outcome: vi.fn<(account: unknown, job: string) => Promise<JobOutcome>>(),
+  wake: vi.fn<() => Promise<void>>(() => Promise.resolve()),
+}));
+
+vi.mock("$app/paths", () => ({ resolve: (url: string) => url }));
+vi.mock("../shared-navigation.ts", async (original) => ({
+  ...(await original<typeof SharedNavigation>()),
+  approvalOutcome: mocks.outcome,
+  wakeApproval: mocks.wake,
+}));
+
+const { default: ConnectApproval } = await import("./ConnectApproval.svelte");
+const { default: SharedConfirmation } = await import("./SharedConfirmation.svelte");
+
+const FORM = "この URI からの接続の要求";
+const WAITING =
+  "アプリに貼り付けたら、このシートを開いたままお待ちください。この URI からの接続の要求がこの端末に届くと、ここで承認できます。";
+const CONNECTED = "つながりました。クライアントの画面で確かめてください。";
+
+beforeEach(() => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  mocks.outcome.mockResolvedValue(wait);
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  approvals.inline = undefined;
+});
+
+function accountFor(db: Connection, now = () => 1000): Account {
+  return { accountId, key: { publicKey: device }, rt: { db }, api: { now } } as unknown as Account;
+}
+
+async function setup(now?: () => number) {
+  const factory = freshFactory();
+  const db = tab(factory);
+  await seedCurrentAccount(db, device, accountId);
+  const mailbox = approvalFixture(db);
+  const result = vi.fn<() => Promise<ConnectResult>>(() => Promise.resolve({ kind: "unknown" }));
+  const flow = { inlineResult: result } as unknown as ConnectFlow;
+  const account = accountFor(db, now);
+  const open = (props: { account?: Account; tag?: string } = {}) =>
+    render(ConnectApproval, { flow, account, secret, tag, ...props });
+  return { factory, db, mailbox, result, flow, account, open };
+}
+
+/** Long enough for the started reads to settle (nothing here waits on a timer). */
+function pause(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
+}
+
+/** A visible wake: the component reads the mailbox again at once (as on a worker hint). */
+function wake(): void {
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+const ids = { account: accountId, device, job };
+const form = () => screen.queryByRole("region", { name: FORM });
+
+test("a row this device deferred with this sheet's secret is shown inline once the outcome matches", async () => {
+  const { mailbox, open } = await setup();
+  open();
+  expect(await screen.findByText(WAITING)).toBeTruthy();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  wake();
+  const region = await screen.findByRole("region", { name: FORM });
+  expect(within(region).getByRole("button", { name: /^つなぐ（最小）/u })).toBeTruthy();
+  expect(within(region).getByRole("button", { name: "拒否" })).toBeTruthy();
+  expect(screen.queryByText(WAITING)).toBeNull();
+  expect(approvals.inline).toEqual({ job, fence: 1 });
+});
+
+type Fixture = ReturnType<typeof approvalFixture>;
+test.each([
+  [
+    "no tag (another device deferred, or an older worker)",
+    (mailbox: Fixture) =>
+      mailbox.project(accountId, device, wait, pending, undefined, new AbortController().signal),
+  ],
+  [
+    "another secret's tag",
+    (mailbox: Fixture) =>
+      mailbox.projectTagged(accountId, device, wait, pending, connectSecretTag("another-secret")),
+  ],
+])("a row with %s is never shown inline", async (_case, project) => {
+  const { mailbox, open } = await setup();
+  await project(mailbox);
+  open();
+  expect(await screen.findByText(WAITING)).toBeTruthy();
+  wake();
+  // Give the reads time to finish: the row is listed, but never bound.
+  await waitFor(() => {
+    expect(mocks.outcome).not.toHaveBeenCalled();
+  });
+  await pause();
+  expect(form()).toBeNull();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+  expect(approvals.inline).toBeUndefined();
+});
+
+test("a bound row whose outcome is for another fence is not shown", async () => {
+  mocks.outcome.mockResolvedValue({ ...wait, approval: { fence: 2, deadline } });
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await waitFor(() => {
+    expect(mocks.outcome).toHaveBeenCalled();
+  });
+  await pause();
+  expect(form()).toBeNull();
+  expect(approvals.inline).toBeUndefined();
+});
+
+test("つなぐ saves the choice through the mailbox and wakes the worker once", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const button = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
+  await userEvent.setup().click(button);
+  expect(await screen.findByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect(screen.getByText("このシートを閉じても、保存した判断は取り消されません。")).toBeTruthy();
+  expect(await mailbox.read(ids)).toMatchObject({
+    phase: "submitted",
+    selection: { action: "once", template: "minimal" },
+    connectTag: tag,
+  });
+  expect(mocks.wake).toHaveBeenCalledExactlyOnceWith({
+    type: "approval.resume",
+    account: accountId,
+    job,
+  });
+  // The page never claims a connection by itself.
+  expect(screen.queryByText(CONNECTED)).toBeNull();
+});
+
+test("L113: a double press saves one choice; the later press changes nothing", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const connect = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
+  const deny = screen.getByRole("button", { name: "拒否" });
+  connect.click();
+  connect.click();
+  deny.click();
+  expect(await screen.findByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect((await mailbox.read(ids))?.selection).toEqual({ action: "once", template: "minimal" });
+  expect(mocks.wake).toHaveBeenCalledOnce();
+  // Its own second press is not another surface's save.
+  await pause();
+  expect(
+    screen.queryByText("先に判断が保存されていたため、この操作は保存されませんでした。"),
+  ).toBeNull();
+  expect(mocks.outcome).toHaveBeenCalledTimes(2);
+});
+
+test("L113: inline and /confirm on one device: the first save wins and the inline loser says only that", async () => {
+  const { mailbox, open, account } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const inline = await screen.findByRole("region", { name: FORM });
+  const confirm = render(SharedConfirmation, { account, job });
+  const confirmDeny = await within(confirm.container).findByRole("button", { name: "拒否" });
+  await userEvent.setup().click(confirmDeny);
+  await waitFor(async () => {
+    expect(await mailbox.read(ids)).toMatchObject({
+      phase: "submitted",
+      selection: { action: "deny" },
+    });
+  });
+  // The inline form was rendered before the other save; pressing it now must not save a second choice.
+  await userEvent.setup().click(within(inline).getByRole("button", { name: /^つなぐ（最小）/u }));
+  expect(
+    await screen.findByText("先に判断が保存されていたため、この操作は保存されませんでした。"),
+  ).toBeTruthy();
+  expect(
+    screen.getByText("この端末で判断が保存されています。共有の確認を待っています。"),
+  ).toBeTruthy();
+  expect((await mailbox.read(ids))?.selection).toEqual({ action: "deny" });
+  expect(mocks.wake).toHaveBeenCalledOnce();
+});
+
+test("L113: two tabs press at the same time: exactly one choice is saved", async () => {
+  const first = await setup();
+  await first.mailbox.projectTagged(accountId, device, wait, pending, tag);
+  first.open();
+  const second = render(ConnectApproval, {
+    flow: first.flow,
+    account: accountFor(tab(first.factory)),
+    secret,
+    tag,
+  });
+  await waitFor(() => {
+    expect(screen.getAllByRole("button", { name: /^つなぐ（最小）/u })).toHaveLength(2);
+  });
+  const a = screen.getAllByRole("button", { name: /^つなぐ（最小）/u });
+  const b = within(second.container).getByRole("button", { name: "拒否" });
+  a[0]?.click();
+  b.click();
+  await waitFor(() => {
+    expect(
+      screen.queryAllByText("先に判断が保存されていたため、この操作は保存されませんでした。"),
+    ).toHaveLength(1);
+  });
+  expect(screen.getAllByText("判断を保存しました。共有の確認を待っています。")).toHaveLength(1);
+  const saved = await first.mailbox.read(ids);
+  expect(saved?.phase).toBe("submitted");
+  expect(mocks.wake).toHaveBeenCalledOnce();
+});
+
+test("a choice accepted on another device is reported as such, never as connected", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("region", { name: FORM });
+  await mailbox.project(
+    accountId,
+    device,
+    wait,
+    pending,
+    otherDevice,
+    new AbortController().signal,
+  );
+  wake();
+  const region = await screen.findByRole("region", { name: FORM });
+  expect(
+    await within(region).findByText("別の端末で受け付けました。", { selector: "p" }),
+  ).toBeTruthy();
+  expect(screen.queryByText(CONNECTED)).toBeNull();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+});
+
+test.each([
+  [{ kind: "connected" }, [CONNECTED]],
+  [
+    { kind: "denied", unspent: true },
+    ["この接続の要求は拒否されました。", "この URI は、まだ使える状態のままです。"],
+  ],
+  [{ kind: "denied", unspent: false }, ["この接続の要求は拒否されました。"]],
+  [{ kind: "unknown" }, ["処理済み", "結果は「接続アプリ」で確かめてください。"]],
+] as const)("a completed job shows only the verified result %o", async (verdict, texts) => {
+  const { mailbox, open, result } = await setup();
+  result.mockResolvedValue(verdict);
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("region", { name: FORM });
+  // The worker finished: the server says completed and the projection removed the row.
+  const done: JobOutcome = { job_id: job, state: "completed", session_applied: true };
+  mocks.outcome.mockResolvedValue(done);
+  await mailbox.project(
+    accountId,
+    device,
+    done,
+    undefined,
+    undefined,
+    new AbortController().signal,
+  );
+  wake();
+  await waitFor(() => {
+    expect(texts.map((text) => screen.queryByText(text) !== null)).toEqual(texts.map(() => true));
+  });
+  expect(result).toHaveBeenCalledWith(expect.anything(), done, { job, fence: 1 }, secret);
+  expect(form()).toBeNull();
+  expect(approvals.inline).toBeUndefined();
+  // A spent secret waits for nothing more; otherwise the URI may still be used.
+  const connected = verdict.kind === "connected";
+  expect(screen.queryByText(WAITING) === null).toBe(connected);
+  expect(screen.queryByText(CONNECTED) !== null).toBe(connected);
+});
+
+test.each([
+  ["expired_with_response", ["承認期限切れ", "依頼元のアプリから送り直してください。"]],
+  ["closed", ["終了しました"]],
+] as const)("a %s job ends the inline form", async (state, texts) => {
+  const { mailbox, open, result } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("region", { name: FORM });
+  mocks.outcome.mockResolvedValue({ job_id: job, state, session_applied: false });
+  wake();
+  await waitFor(() => {
+    expect(texts.map((text) => screen.queryByText(text) !== null)).toEqual(texts.map(() => true));
+  });
+  expect(form()).toBeNull();
+  expect(result).not.toHaveBeenCalled();
+});
+
+test("past the deadline the form says so and offers no choice", async () => {
+  let now = deadline - 1;
+  const { mailbox, open } = await setup(() => now);
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("button", { name: "拒否" });
+  now = deadline;
+  wake();
+  expect(
+    await screen.findByText("受付期限を過ぎました。要求の状態を確認しています。"),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+});
+
+test("a reconfirm deferred elsewhere (untagged new fence) leaves the sheet and returns to the strip", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  await screen.findByRole("region", { name: FORM });
+  expect(approvals.inline).toEqual({ job, fence: 1 });
+  const next = { ...pending, approvalFence: 2 };
+  const moved = { ...wait, approval: { fence: 2, deadline } };
+  mocks.outcome.mockResolvedValue(moved);
+  await mailbox.project(accountId, device, moved, next, undefined, new AbortController().signal);
+  wake();
+  await waitFor(() => {
+    expect(form()).toBeNull();
+  });
+  expect(approvals.inline).toBeUndefined();
+  expect(screen.getByText(WAITING)).toBeTruthy();
+});
+
+test("closing the sheet (unmount) undecided puts the request back on the strip", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  const view = open();
+  await screen.findByRole("region", { name: FORM });
+  expect(approvals.inline).toEqual({ job, fence: 1 });
+  view.unmount();
+  expect(approvals.inline).toBeUndefined();
+  expect((await mailbox.read(ids))?.phase).toBe("ready");
+  expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+test("a failed save says so and leaves the form", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  mocks.outcome.mockRejectedValueOnce(new Error("offline"));
+  await userEvent.setup().click(deny);
+  expect(await screen.findByRole("alert")).toHaveProperty(
+    "textContent",
+    "判断を保存できませんでした。もう一度お試しください。",
+  );
+  expect((await mailbox.read(ids))?.phase).toBe("ready");
+  expect(mocks.wake).not.toHaveBeenCalled();
+});

@@ -17,15 +17,38 @@ export interface PendingApprovals {
   query: string;
   /** 先頭の承認待ちのジョブと fence（R1d-2 の帯の表示の診断だけに使う）。 */
   head?: SurfaceHead;
+  /**
+   * 承認待ちの全件（期限の早い順。先頭が `query`）。シートの中に出している一件（4.5）を帯から除くために使う。
+   */
+  rows?: readonly PendingApprovalRow[];
+}
+
+export interface PendingApprovalRow {
+  job: string;
+  fence: number;
+  /** この一件の確認ページの問い合わせ。 */
+  query: string;
+}
+
+/** 接続のシートの中で承認を出している一件（docs/ui-sheets.md 4.5）。 */
+export interface InlineApproval {
+  job: string;
+  fence: number;
 }
 
 const holders = new Set<symbol>();
 const releaseListeners = new Set<() => void>();
 let landing: () => boolean = () => false;
 
-export const approvals = $state<{ pending: PendingApprovals | undefined; watching: boolean }>({
+export const approvals = $state<{
+  pending: PendingApprovals | undefined;
+  watching: boolean;
+  /** シートの中に出している承認（4.5）。帯は、この一件を数えずリンクもしない。 */
+  inline: InlineApproval | undefined;
+}>({
   pending: undefined,
   watching: false,
+  inline: undefined,
 });
 let watchers = 0;
 /** 止めている数（画面と試験の読み取り用。判断は `autoNavigationHeld()`）。 */
@@ -58,6 +81,40 @@ export function onAutoNavigationRelease(listener: () => void): () => void {
 
 export function setPendingApprovals(pending: PendingApprovals | undefined): void {
   approvals.pending = pending;
+}
+
+/**
+ * 接続のシートが、この一件を中に出している間だけ印を付ける（4.5）。返した関数で外す（何度呼んでもよい。後から
+ * 付けた印は外さない）。シートを閉じると部品が外れて印も外れ、帯はまたこの一件を出す。
+ */
+export function showInlineApproval(shown: InlineApproval): () => void {
+  const mark = { job: shown.job, fence: shown.fence };
+  approvals.inline = mark;
+  return () => {
+    if (approvals.inline?.job === mark.job && approvals.inline.fence === mark.fence)
+      approvals.inline = undefined;
+  };
+}
+
+/**
+ * 帯に出す承認待ち。シートの中に出している一件（同じジョブと fence）だけを除く。除いた残りが無ければ帯を出さない。
+ * 全件が分からない（`rows` が無い）ときは、そのまま出す。
+ */
+export function stripPending(
+  pending: PendingApprovals | undefined,
+  inline: InlineApproval | undefined,
+): PendingApprovals | undefined {
+  if (pending?.rows === undefined || inline === undefined) return pending;
+  const rows = pending.rows.filter((row) => row.job !== inline.job || row.fence !== inline.fence);
+  if (rows.length === pending.rows.length) return pending;
+  const first = rows[0];
+  if (first === undefined) return undefined;
+  return {
+    count: rows.length,
+    query: first.query,
+    head: { count: rows.length, job: first.job, fence: first.fence },
+    rows,
+  };
 }
 
 /** 見張りが動き始めた（版 2）。返した関数で終わりを知らせる（何度呼んでもよい）。 */

@@ -847,3 +847,33 @@ test.each([
     stop();
   },
 );
+
+test("t418: every ready row reaches the strip before the banner, and again when only the rest changes", async () => {
+  const r = setup();
+  const second = row("f".repeat(64), 2100);
+  const third = row("e".repeat(64), 2200);
+  r.setRows([row(), second]);
+  const order: string[] = [];
+  const ready = vi.fn<(rows: readonly SharedApprovalRow[]) => void>(() => {
+    order.push("rows");
+  });
+  r.banner.mockImplementation(() => {
+    order.push("banner");
+  });
+  const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, {
+    readyRows: ready,
+    home: () => false,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(ready).toHaveBeenLastCalledWith([row(), second]);
+  expect(order.slice(0, 2)).toEqual(["rows", "banner"]);
+  // Same count and first row: no banner update, but the strip learns the new rest of the list.
+  r.setRows([row(), third]);
+  await r.check();
+  expect(ready).toHaveBeenLastCalledWith([row(), third]);
+  expect(r.banner).toHaveBeenCalledOnce();
+  // An unchanged read sends neither.
+  await r.check();
+  expect(ready).toHaveBeenCalledTimes(2);
+  stop();
+});

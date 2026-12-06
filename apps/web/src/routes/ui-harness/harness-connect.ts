@@ -9,6 +9,8 @@
  */
 import type { OutboundStatus } from "../../lib/signer/outbound-results.ts";
 import type { ConnectEnv, ConnectSigner, OutboundPort } from "../../lib/ui/connect-flow.svelte.ts";
+import { connectSecretTag } from "../../lib/signer/connect-tag.ts";
+import type { ConnectResult } from "../../lib/ui/connect-approval.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 export interface HarnessConnectConfig {
@@ -131,6 +133,25 @@ function listGate(hooks: Record<string, unknown>): () => Promise<void> {
   return () => gate?.promise ?? Promise.resolve();
 }
 
+/**
+ * シートの中の承認（docs/ui-sheets.md 4.5）の仕掛け。結果は本物なら確かめた権限ログから読むが、ここでは試験が
+ * 決める（`inlineResult`）。読んだ回数（`inlineReads`）と、作り物の bunker URI の secret の印（SW が承認待ちの行に
+ * 付けるものと同じ計算。`bunkerTag`）も渡す。
+ */
+function inlineHooks(hooks: Record<string, unknown>): () => Promise<ConnectResult> {
+  let result: ConnectResult = { kind: "unknown" };
+  let reads = 0;
+  hooks["inlineResult"] = (next: ConnectResult) => {
+    result = next;
+  };
+  hooks["inlineReads"] = () => reads;
+  hooks["bunkerTag"] = () => connectSecretTag(HARNESS_BUNKER_SECRET);
+  return () => {
+    reads += 1;
+    return Promise.resolve(result);
+  };
+}
+
 export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
   let calls = 0;
   // 保存した結果の照会（`list`・`check`）の回数。本物の `check` は、未確定の予約を送り直すことがある（F4）。
@@ -149,6 +170,7 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
     });
   };
   hooks["expireOutbound"] = expireAll;
+  const inlineResult = inlineHooks(hooks);
   const outbound = fakeOutbound({
     held,
     counted: () => {
@@ -172,5 +194,6 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
     shared: () => config.shared === true,
     outboundEnabled: () => true,
     signer: () => signer,
+    inlineResult,
   };
 }

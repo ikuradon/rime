@@ -5,12 +5,11 @@
   import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
     approvalOutcome,
-    currentForm,
     listenForSharedChanges,
     matchesApproval,
     signatureExpired,
-    wakeApproval,
   } from "../shared-navigation.ts";
+  import { submitSharedChoice } from "../shared-choice.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   import {
     requestExpiredNotice,
@@ -134,13 +133,15 @@
     failure = false;
     submitting = true;
     try {
-      const observed = await approvalOutcome(account, job, diagnostics);
-      if (!currentForm(form, observed, account.api.now())) return;
-      const mailbox = new SharedMailbox(account.rt.db);
-      if (await mailbox.submit(form, selection, account.api.now(), AbortSignal.timeout(2000))) {
-        row = { ...form, phase: "submitted" };
-        await wakeApproval({ type: "approval.resume", account: form.account, job });
-      }
+      await submitSharedChoice(
+        account,
+        form,
+        selection,
+        () => {
+          row = { ...form, phase: "submitted" };
+        },
+        diagnostics,
+      );
     } catch {
       failure = true;
     } finally {
