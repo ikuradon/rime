@@ -793,6 +793,10 @@ URI の secret からの要求だと SW が確かめた一件だけ**を、シ�
 | 期限       | 行が `ready` のまま期限を過ぎた / サーバが `expired_with_response` / `closed`                        | 「受付期限を過ぎました。要求の状態を確認しています。」 / 「承認期限切れ」「依頼元のアプリから送り直してください。」 / 「終了しました」                                                                          |
 | 保存の失敗 | 保存で例外                                                                                           | 「判断を保存できませんでした。もう一度お試しください。」                                                                                                                                                        |
 
+- **secret を見ない照合（t436）。** 権限ログの読み取りの結果（スナップショット）の判断は、使った secret を持たない
+  （`withoutSecret`。チェックポイントの後も残らない）。残るのは「この判断が secret を使った」（`consumedSecret`）だけ。
+  その要求がこのシートの secret のものであることは、SW がこの fence の行に付けた印（上の行の照合）で決まり、接続の
+  判断は自分の要求の secret を使う。そのうえで、このシートの secret が未使用の一覧に無いことを確かめる。
 - **残ること。** 別の端末の SW が先に push を取ると、この端末の行は印を持たず、帯に戻る（どれくらい起きるかは
   実機で測る）。通知は、シートの中に出している間も出る（確認ページの表示の問い合わせは `/confirm` だけを知る）。
   拒否の後も URI はそのまま使える（secret を取り消す操作は無い）。
@@ -800,7 +804,9 @@ URI の secret からの要求だと SW が確かめた一件だけ**を、シ�
   `signer/connect-tag.spec.ts`。画面: `ui/connect-approval.spec.ts`・`ui/components/ConnectApproval.svelte.spec.ts`
   （印の無い・違う行、二度押し、確認ページとの競合、二つの窓、別の端末、結果、期限、閉じる）・
   `ui/components/SheetInlineStrip.svelte.spec.ts`。通し: `apps/web/e2e/sheet-connect-inline.spec.ts`（本物の見張り・帯・
-  箱。SW の代わりに試験が行と outcome を置く）。
+  箱。SW の代わりに試験が行と outcome を置く）。本物の製品・サーバ・SW: `apps/web/e2e-i6/connect-inline.spec.mjs`
+  （C3。シートの中の許可から、確かめた「つながりました。」と、待ちの文が消えるまで）、
+  `packages/crypto-interop/test/shared-worker-e2e.test.ts`（本物の読み取りの結果で `connectResult`）。
 
 ## 5. 確認ページのシート風の見た目
 

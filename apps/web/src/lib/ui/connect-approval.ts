@@ -51,8 +51,12 @@ export function nextBound(
 
 /**
  * What a completed job did, from the verified log only:
- * - `connected`: the decision for this job's approval at `fence` allowed the connection and consumed this sheet's
- *   secret, the secret is spent, and the confirmed history for the server's response says the answer was a success.
+ * - `connected`: the decision for this job's approval at `fence` allowed the connection and consumed a secret, the log
+ *   no longer lists this sheet's secret as unused, and the confirmed history for the server's response says the
+ *   answer was a success. The snapshot never carries the consumed secret itself (`withoutSecret`; a checkpoint does
+ *   not keep it either), only that the decision consumed one (`consumedSecret`). The job is this sheet's because the
+ *   service worker tagged its row with this secret's tag for this fence (`isBound`), and a connect decision consumes
+ *   the secret of its own request.
  * - `denied`: the decision for this job's approval at `fence` denied it. `unspent` is true only when the log still
  *   lists the secret as unused.
  * - `unknown`: anything else (the log is behind, or the job ended in another way).
@@ -75,7 +79,8 @@ export function connectResult(
   );
   if (pending === undefined) return { kind: "unknown" };
   const { client, requestId } = pending.record;
-  const decision = snapshot.currentRequest(client, requestId)?.original;
+  const request = snapshot.currentRequest(client, requestId);
+  const decision = request?.original;
   const source = decision?.approvalSource;
   if (
     decision === undefined ||
@@ -96,7 +101,7 @@ export function connectResult(
   if (
     decision.decision.kind === "allow" &&
     decision.effect?.kind === "connect" &&
-    decision.consumeSecret === secret &&
+    request?.consumedSecret === true &&
     !snapshot.secrets.has(secret) &&
     confirmed?.record.kind === "job_history" &&
     confirmed.record.result === "ok"

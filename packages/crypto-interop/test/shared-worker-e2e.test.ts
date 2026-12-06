@@ -15,6 +15,7 @@ import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { connectSecretTag } from "../../../apps/web/src/lib/signer/connect-tag.ts";
+import { connectResult } from "../../../apps/web/src/lib/ui/connect-approval.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
@@ -370,7 +371,8 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(observed).toHaveLength(beforeChoice);
     await Promise.all([worker.resume(d1.account, job), backup.resume(d1.account, job)]);
     await backup.tick(d1.account);
-    expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
+    const connected = await jobs.outcome(job);
+    expect(connected).toMatchObject({ state: "completed", session_applied: true });
     // 観測の段階: 承認待ちに入り（deferred）、承認後に再開し、署名・complete まで進んだ。
     expect(
       inOrder(stagesOf(job), [
@@ -396,6 +398,15 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(snapshot.currentRequest(who, "shared-connect")?.original).toMatchObject({
       jobId: job,
       effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
+    });
+    // t436: the connect sheet's result reads this real snapshot, whose decision never carries the secret
+    // (docs/ui-sheets.md 4.5). The verified allow that spent the sheet's secret is a connection.
+    expect(snapshot.currentRequest(who, "shared-connect")?.original).not.toHaveProperty(
+      "consumeSecret",
+    );
+    expect(snapshot.secrets.has(initialSecret)).toBe(false);
+    expect(connectResult(snapshot, connected, { job, fence: mine.fence }, initialSecret)).toEqual({
+      kind: "connected",
     });
     expect(observed.filter(({ target }) => target.endsWith("/complete"))).toHaveLength(1);
     expect(
