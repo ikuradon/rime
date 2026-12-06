@@ -12,6 +12,9 @@
     wakeApproval,
   } from "../shared-navigation.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
+  // B1: storage that never answers (docs in storage/stall.ts).
+  import { interactiveSignal, isStorageStalled } from "../../storage/index.ts";
+  import { READ_STALLED_NOTICE, SAVE_STALLED_NOTICE, storageWatchdog } from "../storage-stall.ts";
   import {
     requestExpiredNotice,
     validSelection,
@@ -38,6 +41,9 @@
   let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
+  // B1: the saving of a decision could not be confirmed / the mailbox could not be read in time.
+  let saveStalled = $state(false);
+  let readStalled = $state(false);
   let now = $state(0);
   const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
   const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
@@ -77,9 +83,10 @@
       try {
         const outcome = await approvalOutcome(account, ids.job, diagnostics);
         const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
-          mailbox.read(ids, signal.signal),
+          mailbox.read(ids, interactiveSignal("mailbox-read", signal.signal)),
         );
         signal.signal.throwIfAborted();
+        readStalled = false;
         if (
           outcome.state === "completed" ||
           outcome.state === "expired_with_response" ||
@@ -99,8 +106,11 @@
         }
         now = account.api.now();
         row = current;
+        // A late commit of a stalled save shows as submitted: the notice is answered.
+        if (current !== undefined && current.phase !== "ready") saveStalled = false;
         delay = 5000;
-      } catch {
+      } catch (error) {
+        if (isStorageStalled(error) && !signal.signal.aborted) readStalled = true;
         delay = Math.min(delay + 5000, 15000);
         if (!signal.signal.aborted) row = undefined;
       } finally {
@@ -132,17 +142,26 @@
     const form = row;
     if (form?.phase !== "ready" || submitting) return;
     failure = false;
+    saveStalled = false;
     submitting = true;
     try {
       const observed = await approvalOutcome(account, job, diagnostics);
       if (!currentForm(form, observed, account.api.now())) return;
       const mailbox = new SharedMailbox(account.rt.db);
-      if (await mailbox.submit(form, selection, account.api.now(), AbortSignal.timeout(2000))) {
+      const saving = mailbox.submit(
+        form,
+        selection,
+        account.api.now(),
+        interactiveSignal("mailbox-submit"),
+      );
+      if (await storageWatchdog(saving)) {
         row = { ...form, phase: "submitted" };
         await wakeApproval({ type: "approval.resume", account: form.account, job });
       }
-    } catch {
-      failure = true;
+    } catch (error) {
+      // A stalled save has an unknown outcome. A retry is refused unless the row is still ready.
+      if (isStorageStalled(error)) saveStalled = true;
+      else failure = true;
     } finally {
       submitting = false;
     }
@@ -322,6 +341,9 @@
   {#if failure}
     <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
   {/if}
+  {#if saveStalled}
+    <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
+  {/if}
   {#if row.phase === "ready" && remaining > 0}
     {#if row.display.method !== "connect"}
       <h2 class="section">どうしますか</h2>
@@ -396,5 +418,8 @@
 {/if}
 {#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+{/if}
+{#if (saveStalled && row === undefined) || (readStalled && !saveStalled)}
+  <p class="error" role="alert">{saveStalled ? SAVE_STALLED_NOTICE : READ_STALLED_NOTICE}</p>
 {/if}
 <p><a href={resolve("/")}>ホームへ</a></p>

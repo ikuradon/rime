@@ -11,6 +11,7 @@ import {
   type SharedApprovalRow,
 } from "../worker/shared-mailbox.ts";
 import { WorkerDiagnostics, type DiagnosticFields } from "../worker/diagnostics.ts";
+import { interactiveSignal } from "../storage/index.ts";
 import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
 import {
   pageDocument,
@@ -293,7 +294,7 @@ export function watchSharedApprovals(
     try {
       const row = await mailbox.read(
         { account: accountId, device: key.publicKey, job },
-        AbortSignal.timeout(2000),
+        interactiveSignal("mailbox-read"),
       );
       if (row?.phase === "ready" && row.deadline > api.now()) visited.add(visitKey(row));
     } catch {
@@ -371,7 +372,7 @@ export function watchSharedApprovals(
         );
         if (!visible() || readInterval !== interval) return;
       }
-      const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
+      const rows = await mailbox.list(accountId, key.publicKey, interactiveSignal("mailbox-list"));
       read = true;
       // A read from before a hidden interval is not shown or followed; the return reads again.
       if (!visible() || readInterval !== interval) return;
@@ -412,7 +413,7 @@ export function watchSharedApprovals(
         pending = matches || active.length > 1;
         if (matches && candidate !== undefined && canNavigate() && readInterval === interval) {
           // A newer projection or a submitted choice can arrive while the outcome is in flight.
-          const latest = await mailbox.read(target, AbortSignal.timeout(2000));
+          const latest = await mailbox.read(target, interactiveSignal("mailbox-read"));
           if (
             canNavigate() &&
             readInterval === interval &&

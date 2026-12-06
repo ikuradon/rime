@@ -5,7 +5,13 @@ import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
 import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
-import { readDiagnosticFailures, recordDiagnosticFailure } from "./diagnostic-failures.ts";
+import {
+  readDiagnosticFailureDetails,
+  readDiagnosticFailures,
+  recordDiagnosticFailure,
+  type DiagnosticFailureDetails,
+} from "./diagnostic-failures.ts";
+import { interactiveSignal, type StallOp } from "./stall.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
 import { isF2ProbeVariant, type F2ProbeVariant } from "./notification-probe.ts";
 
@@ -114,6 +120,10 @@ const localEvents = [
   "click-page-received",
   "click-page-ignored",
   "outbound-reconcile-failed",
+  // B1: a page transaction still unsettled after 3 s (copied from the localStorage journal), and the end of a
+  // push in the SW with its count of open transactions.
+  "storage-stalled",
+  "push-done",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -145,6 +155,7 @@ const pageEvents = [
   "click-page-received",
   "click-page-ignored",
   "outbound-reconcile-failed",
+  "storage-stalled",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
@@ -264,7 +275,13 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
-    const pending = this.write(entry).catch(() => recordDiagnosticFailure(this.db));
+    const pending = this.write(entry).catch((error: unknown) =>
+      recordDiagnosticFailure(
+        this.db,
+        { event: entry.event, error },
+        this.signal("diagnostics-write"),
+      ),
+    );
     this.writes.add(pending);
     void pending.finally(() => {
       this.writes.delete(pending);
@@ -286,12 +303,22 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
           done(eventsFromStore(value));
         });
       },
-      AbortSignal.timeout(2000),
+      this.signal("diagnostics-read"),
     );
   }
 
   readFailures(): Promise<number> {
     return readDiagnosticFailures(this.db);
+  }
+
+  /** The failed ring writes with their first and last time and the last event and error (B1). */
+  readFailureDetails(): Promise<DiagnosticFailureDetails> {
+    return readDiagnosticFailureDetails(this.db, this.signal("diagnostics-read"));
+  }
+
+  /** B1: the page's diagnostics settle on their timeout even when IndexedDB never answers. The SW's do not. */
+  private signal(op: StallOp): AbortSignal {
+    return this.mode === "worker" ? AbortSignal.timeout(2000) : interactiveSignal(op);
   }
 
   private write(entry: Diagnostic): Promise<void> {
@@ -305,7 +332,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
           store.put(addDiagnostic(eventsFromStore(value), entry), "events");
         });
       },
-      AbortSignal.timeout(2000),
+      this.signal("diagnostics-write"),
     );
   }
 }

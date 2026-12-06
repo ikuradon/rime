@@ -178,3 +178,17 @@ export {
   type F2ProbeVariant,
 } from "./notification-probe.ts";
 export type { DiagnosticProbeVariant } from "./diagnostics.ts";
+export type { DiagnosticFailureDetails, DiagnosticFailureSummary } from "./diagnostic-failures.ts";
+export {
+  INTERACTIVE_STORAGE_MS,
+  interactiveSignal,
+  isStorageStalled,
+  openTransactions,
+  StorageStalledError,
+} from "./stall.ts";
+export {
+  readStallJournal,
+  startStallJournal,
+  stallRow,
+  type StallJournalEntry,
+} from "./stall-journal.ts";

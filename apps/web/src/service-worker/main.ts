@@ -32,6 +32,7 @@ import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-r
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { Connection } from "../lib/storage/connection.ts";
+import { openTransactions } from "../lib/storage/index.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
@@ -213,7 +214,7 @@ export function start(): void {
   };
 
   // 観測の送信の完了は、処理の Promise とは別に waitUntil へ登録する（処理は観測先の遅れを待たない）。
-  function observed<T>(event: ExtendableEvent, work: Promise<T>): Promise<T> {
+  function observed<T>(event: Pick<ExtendableEvent, "waitUntil">, work: Promise<T>): Promise<T> {
     event.waitUntil(observer.after(work));
     return work;
   }
@@ -227,7 +228,7 @@ export function start(): void {
   }
 
   function waitForShared(
-    event: ExtendableEvent,
+    event: Pick<ExtendableEvent, "waitUntil">,
     work: Promise<void>,
     sweep: () => Promise<void>,
   ): void {
@@ -261,6 +262,46 @@ export function start(): void {
     } finally {
       await diagnostics.flush();
     }
+  }
+
+  /**
+   * B1 diagnostics: a `push-done` row after everything this push waits on has settled and the ring is flushed,
+   * with the count of this SW global's open transactions. A missing row next to a stall points at this push.
+   * The push work extends the event through `lifetime`, which records every promise (keep-alives included).
+   */
+  function trackPush(
+    event: ExtendableEvent,
+    attempt: string,
+    at: number,
+  ): { lifetime: Pick<ExtendableEvent, "waitUntil">; done: () => void } {
+    const pending: Promise<unknown>[] = [];
+    const lifetime = {
+      waitUntil(promise: Promise<unknown>): void {
+        pending.push(promise);
+        event.waitUntil(promise);
+      },
+    };
+    const done = (): void => {
+      event.waitUntil(
+        (async () => {
+          for (let seen = 0; seen < pending.length;) {
+            const batch = pending.slice(seen);
+            seen = pending.length;
+            // oxlint-disable-next-line eslint/no-await-in-loop -- waitUntil can add promises while these settle
+            await Promise.allSettled(batch);
+          }
+          await diagnostics.flush();
+          diagnostics.local("push-done", {
+            attempt,
+            count: openTransactions(),
+            durationMs: Math.max(0, Date.now() - at),
+            run,
+          });
+          await diagnostics.flush();
+        })(),
+      );
+    };
+    return { lifetime, done };
   }
 
   self.addEventListener("push", (event) => {
@@ -307,11 +348,12 @@ export function start(): void {
     observer.pushReceived(data);
     const message = parsePushMessage(data);
     const attempt = crypto.randomUUID();
+    const { lifetime, done: pushDone } = trackPush(event, attempt, at);
     const keepAlive = (pending: Promise<void>) => {
-      event.waitUntil(pending);
+      lifetime.waitUntil(pending);
     };
     if (shared === undefined) {
-      event.waitUntil(observed(event, handler.handle(data, keepAlive, attempt)));
+      lifetime.waitUntil(observed(lifetime, handler.handle(data, keepAlive, attempt)));
     } else {
       if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
@@ -321,9 +363,9 @@ export function start(): void {
               .catch(() => {})
           : handler.handle(data, keepAlive, attempt);
       waitForShared(
-        event,
+        lifetime,
         observed(
-          event,
+          lifetime,
           message?.type === "job" || message?.type === "sync"
             ? work.then(() => shared.tick(message.account_id))
             : work,
@@ -331,7 +373,7 @@ export function start(): void {
         collectShared,
       );
     }
-    event.waitUntil(
+    lifetime.waitUntil(
       finishDiagnostics(
         traceWindows(self.clients, diagnostics, "push-windows", attempt, {
           ...(message?.type === "job" && { job: message.job_id }),
@@ -339,7 +381,8 @@ export function start(): void {
         }),
       ),
     );
-    event.waitUntil(collect());
+    lifetime.waitUntil(collect());
+    pushDone();
   });
 
   function sameOriginWindow(source: ExtendableMessageEvent["source"]): boolean {

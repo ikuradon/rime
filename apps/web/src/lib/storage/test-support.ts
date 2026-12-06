@@ -1,7 +1,8 @@
+/* oxlint-disable eslint/max-lines -- the shared storage fixtures, including the B1 stall stubs */
 import { vi } from "vite-plus/test";
 // oxlint-disable-next-line import/no-unassigned-import -- installs the IndexedDB globals
 import "fake-indexeddb/auto";
-import { IDBFactory } from "fake-indexeddb";
+import { IDBDatabase as FakeDatabase, IDBFactory } from "fake-indexeddb";
 
 import { Connection, type ConnectionOptions } from "./connection.ts";
 import { DB_NAME, META_KEYS, SCHEMA_VERSION, STORES } from "./schema.ts";
@@ -39,6 +40,7 @@ export function mockConnection(open: () => Promise<IDBDatabase>): Connection {
   installConnection(connection, {
     open,
     close: () => {},
+    forget: () => {},
     lifetime: () => new AbortController().signal,
   });
   return connection;
@@ -207,4 +209,122 @@ export function blockOwnerRelease() {
       throw new Error("persistent release interrupted");
     return put.call(this, value, key);
   });
+}
+
+export interface TransactionStall {
+  /** Transactions the stall replaced or held. */
+  readonly stalled: number;
+  /** `abort()` calls they ignored. */
+  readonly aborts: number;
+  /** "late": deliver the held `complete`/`abort` events now. */
+  release(): void;
+  restore(): void;
+}
+
+/**
+ * B1: make the matching new transactions misbehave like the installed iOS PWA.
+ * - `never`: a transaction that runs no request and never fires `complete`, `error` or `abort`, even after
+ *   `abort()` (WebKit bug 315804's signature).
+ * - `late`: the real transaction runs and commits, `abort()` is ignored, and its `complete`/`abort` events are
+ *   held until `release()` (a commit that arrives after the caller gave up).
+ */
+// oxlint-disable-next-line eslint/max-lines-per-function -- one stub per kind of stall
+export function stallTransactions(
+  kind: "never" | "late",
+  matches: (mode: IDBTransactionMode) => boolean = (mode) => mode === "readwrite",
+): TransactionStall {
+  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
+  const original = FakeDatabase.prototype.transaction;
+  let stalled = 0;
+  let aborts = 0;
+  const held: (() => void)[] = [];
+  let released = false;
+  const request: object = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        // Not a thenable; every other member is a no-op that returns the request.
+        if (property === "then") return null;
+        if (property === "addEventListener") return () => {};
+        return () => request;
+      },
+    },
+  );
+  function never(mode: IDBTransactionMode): object {
+    return {
+      mode,
+      error: null,
+      objectStore: () => request,
+      addEventListener: () => {},
+      abort: () => {
+        aborts += 1;
+      },
+    };
+  }
+  function late(real: IDBTransaction): object {
+    return new Proxy(real, {
+      get(target, property) {
+        if (property === "abort")
+          return () => {
+            aborts += 1;
+          };
+        if (property === "addEventListener")
+          return (
+            type: string,
+            listener: (event: Event) => void,
+            options?: boolean | AddEventListenerOptions,
+          ) => {
+            if (type !== "complete" && type !== "abort" && type !== "error") {
+              target.addEventListener(type, listener, options);
+              return;
+            }
+            target.addEventListener(type, (event) => {
+              if (released) listener(event);
+              else
+                held.push(() => {
+                  listener(event);
+                });
+            });
+          };
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+      },
+    });
+  }
+  Object.defineProperty(FakeDatabase.prototype, "transaction", {
+    configurable: true,
+    writable: true,
+    value(
+      this: IDBDatabase,
+      stores: string | string[],
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) {
+      const real = mode ?? "readonly";
+      const start = (): IDBTransaction => original.call(this, stores, mode, options);
+      if (!matches(real)) return start();
+      stalled += 1;
+      return kind === "never" ? never(real) : late(start());
+    },
+  });
+  return {
+    get stalled() {
+      return stalled;
+    },
+    get aborts() {
+      return aborts;
+    },
+    release() {
+      released = true;
+      for (const deliver of held.splice(0)) deliver();
+    },
+    restore() {
+      Object.defineProperty(FakeDatabase.prototype, "transaction", {
+        configurable: true,
+        writable: true,
+        value: original,
+      });
+    },
+  };
 }

@@ -12,16 +12,37 @@
   import { onMount } from "svelte";
   import { Connection } from "../../lib/storage/connection.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
+  // B1: IndexedDB that never answers. The SW lines and the stall journal (localStorage) need no IndexedDB.
+  import {
+    isStorageStalled,
+    readStallJournal,
+    stallRow,
+    type DiagnosticFailureDetails,
+    type DiagnosticFailureSummary,
+  } from "../../lib/storage/index.ts";
+  import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
   let { sheet = false }: { sheet?: boolean } = $props();
 
   const probe = RIME_NOTIFICATION_PROBE ? import("./NotificationProbe.svelte") : undefined;
 
-  let output = $state("");
+  // The panel is never blank (B1): the SW lines come first and do not wait for IndexedDB.
+  let workerLines = $state<string[]>([]);
+  let journal = $state<string[]>([]);
+  let failures = $state<string[]>([]);
+  let records = $state<string[]>([]);
+  const output = $derived(
+    [...workerLines, ...failures, ...journal, ...(records.length > 0 ? ["", ...records] : [])].join(
+      "\n",
+    ),
+  );
   let status = $state("");
   let total = $state<number>();
   let db: Connection | undefined;
   let refreshId = 0;
+  /** While the ring is being read: the seconds so far are shown, and after this long, that it does not answer. */
+  const LOADING_STALLED_S = 6;
+  let loading: ReturnType<typeof setInterval> | undefined;
 
   function address(url: string): string {
     const { origin, pathname } = new URL(url);
@@ -82,31 +103,99 @@
       ["surface", row.surface],
       ["doc", row.doc],
       ["run", row.run],
+      // B1: an unsettled transaction (storage-stalled).
+      ["op", row.op],
+      ["mode", row.mode],
+      ["stores", row.stores],
+      ["abortMs", row.abortMs],
     ]
       .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
       .join("");
     return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}${fields}`;
   }
 
+  function iso(at: number | undefined): string {
+    return at === undefined ? "-" : new Date(at).toISOString();
+  }
+
+  function failureLine(label: string, summary: DiagnosticFailureSummary): string {
+    return `  ${label} ${summary.count} 件 first=${iso(summary.firstAt)} last=${iso(summary.lastAt)} event=${summary.event ?? "-"} error=${summary.error ?? "-"}`;
+  }
+
+  function failureLines({ persisted, unpersisted }: DiagnosticFailureDetails): string[] {
+    const head =
+      persisted === undefined
+        ? `診断の書き込み失敗 ${unpersisted.count} 件以上（保存した件数を読めませんでした）`
+        : `診断の書き込み失敗 ${persisted.count + unpersisted.count} 件`;
+    return [
+      head,
+      ...(persisted !== undefined && persisted.count > 0
+        ? [failureLine("保存済み", persisted)]
+        : []),
+      ...(unpersisted.count > 0 ? [failureLine("未保存", unpersisted)] : []),
+    ];
+  }
+
+  function journalLines(): string[] {
+    const entries = readStallJournal();
+    if (entries.length === 0) return [];
+    return [
+      `保存の応答待ち ${entries.length} 件（3 秒を超えた処理）`,
+      ...entries.map((entry) => {
+        const { doc, op, mode, stores, abortMs, durationMs, result } = stallRow(entry);
+        return `  ${iso(entry.startedAt)} storage-stalled op=${op} mode=${mode} stores=${stores} abortMs=${abortMs ?? "-"} durationMs=${durationMs ?? "-"} result=${result} doc=${doc}${entry.count === undefined ? "" : ` count=${entry.count} last=${iso(entry.lastStartedAt)}`}${entry.copied === true ? " copied" : ""}`;
+      }),
+    ];
+  }
+
+  function stopLoading(): void {
+    clearInterval(loading);
+    loading = undefined;
+  }
+
+  function startLoading(id: number): void {
+    stopLoading();
+    const started = performance.now();
+    const show = (): void => {
+      if (id !== refreshId) return;
+      const seconds = Math.floor((performance.now() - started) / 1000);
+      status =
+        seconds < LOADING_STALLED_S
+          ? `記録を読み込み中 ${seconds} 秒`
+          : `記録の読み込みが ${seconds} 秒応答しません。${READ_STALLED_NOTICE}`;
+    };
+    show();
+    loading = setInterval(show, 1000);
+  }
+
   async function refresh(): Promise<void> {
     if (db === undefined) return;
     const id = ++refreshId;
     const diagnostics = new WorkerDiagnostics(db);
-    const failed = await diagnostics.readFailures();
+    journal = journalLines();
+    startLoading(id);
+    void (async () => {
+      const lines = await workers();
+      if (id === refreshId) workerLines = lines;
+    })();
+    const [details, events] = await Promise.allSettled([
+      diagnostics.readFailureDetails(),
+      diagnostics.read(),
+    ]);
     if (id !== refreshId) return;
-    const failures = `診断の書き込み失敗 ${failed} 件`;
-    try {
-      const [events, registration] = await Promise.all([diagnostics.read(), workers()]);
-      if (id !== refreshId) return;
-      output = [...registration, failures, "", ...events.map((row) => line(row))].join("\n");
-      total = events.length;
-      status = events.length === 0 ? "この端末に記録はありません。" : "";
-    } catch {
-      if (id === refreshId) {
-        output = failures;
-        total = undefined;
-        status = "この端末の記録を読めませんでした。";
-      }
+    stopLoading();
+    journal = journalLines();
+    if (details.status === "fulfilled") failures = failureLines(details.value);
+    if (events.status === "fulfilled") {
+      records = events.value.map((row) => line(row));
+      total = events.value.length;
+      status = events.value.length === 0 ? "この端末に記録はありません。" : "";
+    } else {
+      records = [];
+      total = undefined;
+      status = isStorageStalled(events.reason)
+        ? `この端末の記録を読めませんでした。${READ_STALLED_NOTICE}`
+        : "この端末の記録を読めませんでした。";
     }
   }
 
@@ -128,6 +217,7 @@
       navigator.serviceWorker.removeEventListener("controllerchange", refresh);
       db = undefined;
       refreshId++;
+      stopLoading();
       connection.close();
     };
   });

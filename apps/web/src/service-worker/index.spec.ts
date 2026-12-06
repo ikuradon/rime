@@ -644,6 +644,35 @@ function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
   if (key === "events") tx.abort();
 }
 
+describe("push-done (B1 diagnostics)", () => {
+  it.each([undefined, "2"])(
+    "ends each push with a push-done row after its other rows, with the open transaction count (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      await Promise.all(
+        dispatch(
+          "push",
+          pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 4102444800 }),
+        ),
+      );
+      const saved = await rows();
+      const traced = saved.find((row) => row.event === "push-windows");
+      const done = saved.filter((row) => row.event === "push-done");
+      expect(done).toEqual([
+        expect.objectContaining({
+          attempt: traced?.attempt,
+          run: traced?.run,
+          count: expect.any(Number),
+          durationMs: expect.any(Number),
+        }),
+      ]);
+      expect(saved.at(-1)?.event).toBe("push-done");
+    },
+  );
+});
+
 describe("SW run ID (R1d-2 diagnostics)", () => {
   it.each([undefined, "2"])(
     "push, click and query share one run ID per SW global, and a restart draws a new one (%s)",

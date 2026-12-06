@@ -5,6 +5,13 @@ import { upgrade } from "./schema.ts";
 interface ConnectionState {
   open(this: void): Promise<IDBDatabase>;
   close(this: void): void;
+  /**
+   * Stop reusing the cached native connection (B1: a call on it did not settle in time). Unlike `close`, the
+   * lifetime stays: the database did not change, so Writers and current-device references stay valid. The old
+   * connection is not closed here (a call that already holds it may still be starting its transaction); its own
+   * `versionchange`/`close` listeners still close it.
+   */
+  forget(this: void): void;
   lifetime(this: void): AbortSignal;
   lockName?: string;
 }
@@ -78,6 +85,9 @@ export function connect(
   return {
     open,
     lifetime: () => lifetime.signal,
+    forget() {
+      opened = undefined;
+    },
     close() {
       const pending = opened;
       opened = undefined;
