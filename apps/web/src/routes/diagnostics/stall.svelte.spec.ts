@@ -3,6 +3,7 @@
 // has been reading, and then that the storage does not answer. 更新 never leaves it blank.
 import { cleanup, render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
+import { tick } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Connection } from "../../lib/storage/connection.ts";
 import { STALL_JOURNAL_KEY } from "../../lib/storage/stall-journal.ts";
@@ -119,22 +120,25 @@ test(
   },
 );
 
-test(
-  "a read that escapes the transaction layer turns into the not-answering state after 6 s",
-  { timeout: 20_000 },
-  async () => {
-    vi.spyOn(WorkerDiagnostics.prototype, "read").mockReturnValue(new Promise(() => {}));
+// The panel counts the seconds it has been reading from `performance.now()` on a one-second interval. Both are
+// driven by fake timers here, so the bound is asserted on the observable text at exact times (5 s: still
+// reading; 6 s: not answering), not on how late a loaded machine happens to run the real interval.
+test("a read that escapes the transaction layer turns into the not-answering state after 6 s", async () => {
+  vi.spyOn(WorkerDiagnostics.prototype, "read").mockReturnValue(new Promise(() => {}));
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+  try {
     const { default: Panel } = await import("./DiagnosticsPanel.svelte");
     render(Panel, {});
-    await vi.waitFor(() => {
-      expect(log()).toContain("registrations 0");
-    });
-    await vi.waitFor(
-      () => {
-        expect(status()).toMatch(/^記録の読み込みが 6 秒応答しません。/u);
-      },
-      { timeout: 8000 },
-    );
-    expect(status()).toContain(READ_STALLED_NOTICE);
-  },
-);
+    // Real timers poll here: `vi.waitFor` would advance the fake clock.
+    await expect.poll(log).toContain("registrations 0");
+    expect(status()).toBe("記録を読み込み中 0 秒");
+    vi.advanceTimersByTime(5000);
+    await tick();
+    expect(status()).toBe("記録を読み込み中 5 秒");
+    vi.advanceTimersByTime(1000);
+    await tick();
+    expect(status()).toBe(`記録の読み込みが 6 秒応答しません。${READ_STALLED_NOTICE}`);
+  } finally {
+    vi.useRealTimers();
+  }
+});
