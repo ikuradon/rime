@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- legacy first-kit lifecycle shares one real server fixture
+// oxlint-disable eslint/max-lines -- The real-server kit flows share one server and kit fixture.
 import { fixtureRecipient } from "./integration-support.ts";
 /* oxlint-disable import/max-dependencies -- exercises the normal UI, account, and recovery flows together */
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
@@ -33,7 +33,7 @@ const kitOrigin = "https://kit.rime.example";
 let server: DeviceServer;
 
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(2, kitOrigin);
+  if (available) server = await launchDeviceServer(3, kitOrigin);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -296,6 +296,59 @@ test.skipIf(!available)(
       }
     } finally {
       page.abort();
+      attempt.close();
+      owner.key.free();
+      owner.rt.db.close();
+      vi.unstubAllGlobals();
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "a storage failure at the start of the kit wait is retried in place and publishes exactly one checkpoint",
+  async () => {
+    stubStorage();
+    const owner = await registerOwner(server, 2);
+    const attempt = await offerKit(owner, 1);
+    const app = new AppState();
+    app.account = owner;
+    const stop = new AbortController();
+    try {
+      const file = await attempt.activate();
+      try {
+        const before = (await current(owner.log)).head;
+        const lost = new DOMException(
+          "Connection to Indexed Database server lost.",
+          "UnknownError",
+        );
+        const failing = vi
+          .spyOn(IDBDatabase.prototype, "transaction")
+          .mockImplementationOnce(() => {
+            throw lost;
+          });
+        try {
+          // The first storage call of the wait is lost: the wait ends with that error, publishing nothing.
+          await expect(app.settleKit(attempt.job, stop.signal)).rejects.toBe(lost);
+        } finally {
+          failing.mockRestore();
+        }
+        expect((await current(owner.log)).head).toEqual(before);
+        expect(app.publishedMembers?.has(attempt.id)).not.toBe(true);
+
+        // Retrying in place resumes from the server's state and publishes the kit once.
+        expect(await app.settleKit(attempt.job, stop.signal)).toBe("published");
+        expect(app.publishedMembers?.has(attempt.id)).toBe(true);
+        const after = (await current(owner.log)).head;
+        expect(after.seq).toBe(before.seq + 1);
+        await app.refreshDevices();
+        expect((await current(owner.log)).head).toEqual(after);
+        await attempt.verify(file);
+      } finally {
+        file.fill(0);
+      }
+    } finally {
+      stop.abort();
       attempt.close();
       owner.key.free();
       owner.rt.db.close();

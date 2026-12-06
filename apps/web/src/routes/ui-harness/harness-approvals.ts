@@ -11,6 +11,11 @@ import { SharedMailbox } from "../../lib/worker/shared-mailbox.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 let outcomes = 0;
+/**
+ * 試験が決めたジョブの答え（接続のシートの中の承認。docs/ui-sheets.md 4.5）。SW の代わりに、判断の後の状態
+ * （`awaiting_approval` のまま・`completed`・`expired_with_response`・`closed`）を試験が置く。
+ */
+const fixed = new Map<string, JobOutcome>();
 
 /** 作り物の API の要求。`GET /v1/jobs/<job>/outcome` だけに、箱の行に合う答えを返す。 */
 export function harnessApprovalRequest(
@@ -23,6 +28,8 @@ export function harnessApprovalRequest(
     const job = /^\/v1\/jobs\/([0-9a-f]{64})\/outcome$/u.exec(path)?.[1];
     if (method !== "GET" || job === undefined) throw new Error("ui-harness: no server");
     outcomes += 1;
+    const answer = fixed.get(job);
+    if (answer !== undefined) return answer;
     const row = await mailbox.read({ account, device, job });
     if (row?.phase !== "ready") throw new Error("ui-harness: no approval");
     return {
@@ -38,5 +45,9 @@ export function harnessApprovalRequest(
 export function installApprovalHooks(): void {
   const hooks = harnessHooks();
   hooks["outcomeRequests"] = () => outcomes;
+  hooks["setOutcome"] = (job: string, outcome: JobOutcome | null) => {
+    if (outcome === null) fixed.delete(job);
+    else fixed.set(job, outcome);
+  };
   hooks["watching"] = () => approvals.watching;
 }

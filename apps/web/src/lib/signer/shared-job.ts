@@ -43,6 +43,7 @@ import {
 import { expandTemplate } from "./templates.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { signRule } from "./sign-rules.ts";
+import { connectSecretTag } from "./connect-tag.ts";
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -595,7 +596,17 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     if (observed.approval?.fence !== job.lease.fence) throw error;
   }
   notify(input.options, "deferred", job.job_id);
-  return { kind: "deferred" };
+  return deferredResult(input.request, job.lease.fence);
+}
+
+/**
+ * The result of a defer. A `connect` with a secret also carries the device-local tag of that secret and the fence it
+ * deferred with, so only this device's mailbox row of this fence learns it (docs/ui-sheets.md 4.5). The secret
+ * itself is never returned.
+ */
+export function deferredResult(request: Nip46Request | undefined, fence: number): PushResult {
+  if (request?.method !== "connect" || request.secret === null) return { kind: "deferred" };
+  return { kind: "deferred", fence, connectTag: connectSecretTag(request.secret) };
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- the stage notifications mark each phase in order

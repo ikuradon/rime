@@ -64,7 +64,14 @@ export type PushResult =
       automatic?: boolean;
       client?: string;
     }
-  | { kind: "released" | "ignored" | "handled" | "deferred" };
+  | { kind: "released" | "ignored" | "handled" | "deferred" }
+  | {
+      kind: "deferred";
+      /** The approval fence this job deferred with, when `connectTag` is set. */
+      fence: number;
+      /** Device-local tag of the deferred `connect` request's secret (`connectSecretTag`). */
+      connectTag: string;
+    };
 
 type JobResult = PushResult & { kind: "completed" | "republished" | "released" | "ignored" };
 

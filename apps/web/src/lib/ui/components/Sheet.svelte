@@ -4,7 +4,7 @@
   import { onMount, type Snippet } from "svelte";
   import { resolve } from "$app/paths";
   import type { SheetController } from "../sheet/controller.svelte.ts";
-  import { approvals } from "../sheet/auto-navigation.svelte.ts";
+  import { approvals, stripPending } from "../sheet/auto-navigation.svelte.ts";
   import {
     approvalPageDiagnostics,
     pageDocument,
@@ -40,6 +40,8 @@
   const DRAG_CLOSE_PX = 72;
 
   const guard = $derived(controller.guarded ? controller.guard : null);
+  // 帯の承認待ち。接続のシートの中に出している一件（docs/ui-sheets.md 4.5）は数えず、リンクもしない。
+  const pending = $derived(stripPending(approvals.pending, approvals.inline));
 
   onMount(() => {
     dialog.showModal();
@@ -57,7 +59,6 @@
 
   // 帯を操作できる間（確かめの窓が上に無い間）だけ、表示の診断に渡す（R1d-2）。
   $effect(() => {
-    const pending = approvals.pending;
     reportApprovalSurface(
       "sheet",
       pending === undefined || controller.confirming !== null
@@ -67,7 +68,7 @@
   });
 
   function requestedFromBand(): void {
-    const query = approvals.pending?.query;
+    const query = pending?.query;
     if (query === undefined) return;
     const job = confirmationJob(new URL(`/confirm?${query}`, location.origin));
     approvalPageDiagnostics()?.local("confirmation-route-requested", {
@@ -182,25 +183,21 @@
     <!-- 承認の見張り（版 2）が動いている間は、帯の枠を開いた時から確保する（R1d-2）。帯の表示・件数の更新・消去で
          本文・フッター・ボタンの位置を動かさない。空の枠は操作も読み上げもされない。件数の変化は polite で知らせ、
          焦点は動かさない。 -->
-    <div
-      class="sheet-approvals slot"
-      class:empty={approvals.pending === undefined}
-      aria-live="polite"
-    >
-      {#if approvals.pending !== undefined}
+    <div class="sheet-approvals slot" class:empty={pending === undefined} aria-live="polite">
+      {#if pending !== undefined}
         <span class="sheet-approvals-line">
           <Icon name="lock" size="s" />
-          <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
-            承認待ちが {approvals.pending.count} 件あります
+          <a href={resolve(`/confirm?${pending.query}`)} onclick={requestedFromBand}>
+            承認待ちが {pending.count} 件あります
           </a>
         </span>
       {/if}
     </div>
-  {:else if approvals.pending !== undefined}
+  {:else if pending !== undefined}
     <p class="sheet-approvals">
       <Icon name="lock" size="s" />
-      <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
-        承認待ちが {approvals.pending.count} 件あります
+      <a href={resolve(`/confirm?${pending.query}`)} onclick={requestedFromBand}>
+        承認待ちが {pending.count} 件あります
       </a>
     </p>
   {/if}

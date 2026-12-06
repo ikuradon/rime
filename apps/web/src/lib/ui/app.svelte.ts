@@ -14,6 +14,7 @@ import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
+import { recordStorageLost } from "./storage-lost.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
 import { ApiFailure } from "../api/error.ts";
@@ -188,27 +189,33 @@ export class AppState {
     const account = this.account;
     if (account === undefined) return "closed";
     const deadline = performance.now() + 15 * 60_000;
-    /* oxlint-disable eslint/no-await-in-loop */
-    while (performance.now() < deadline) {
-      if (signal.aborted || this.account !== account) return "closed";
-      const list = await this.refresh();
-      if (signal.aborted || this.account !== account) return "closed";
-      const entry = list?.devices.find((device) => device.device_key === job.key);
-      const current = account.api.now();
-      if (
-        entry?.state === "revoked" ||
-        (entry?.revocation_at !== undefined && entry.revocation_at <= current)
-      )
-        break;
-      if (
-        entry?.kind === "recovery_kit" &&
-        (entry.state === "active" || entry.state === "revocation_pending") &&
-        (await this.refreshMembership())?.has(job.key) === true
-      ) {
-        await job.finish().catch(ignore);
-        return "published";
+    try {
+      /* oxlint-disable eslint/no-await-in-loop */
+      while (performance.now() < deadline) {
+        if (signal.aborted || this.account !== account) return "closed";
+        const list = await this.refresh();
+        if (signal.aborted || this.account !== account) return "closed";
+        const entry = list?.devices.find((device) => device.device_key === job.key);
+        const current = account.api.now();
+        if (
+          entry?.state === "revoked" ||
+          (entry?.revocation_at !== undefined && entry.revocation_at <= current)
+        )
+          break;
+        if (
+          entry?.kind === "recovery_kit" &&
+          (entry.state === "active" || entry.state === "revocation_pending") &&
+          (await this.refreshMembership())?.has(job.key) === true
+        ) {
+          await job.finish().catch(ignore);
+          return "published";
+        }
+        await sleep(1500, signal);
       }
-      await sleep(1500, signal);
+    } catch (error) {
+      // 保存領域との接続を失ったときは、公開できたか分からない。結果にはせず、記録だけ残して投げ直す（job はそのまま）。
+      recordStorageLost(account.rt.db, error);
+      throw error;
     }
     /* oxlint-enable eslint/no-await-in-loop */
     return signal.aborted ? "closed" : "expired";

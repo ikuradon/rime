@@ -115,6 +115,7 @@ const localEvents = [
   "click-page-received",
   "click-page-ignored",
   "outbound-reconcile-failed",
+  "storage-lost",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -147,6 +148,7 @@ const pageEvents = [
   "click-page-ignored",
   "outbound-reconcile-failed",
   "rules-mismatch",
+  "storage-lost",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
