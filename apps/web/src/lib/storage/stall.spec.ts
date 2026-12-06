@@ -180,6 +180,7 @@ test("a Writer-owned write keeps settling only on its transaction while wrapped 
 test("only the page's interactive call sites use the wrapper, never a Writer-owned path", () => {
   expect(wrapperUsers()).toEqual([
     "lib/storage/diagnostics.ts",
+    "lib/ui/components/ConnectApproval.svelte",
     "lib/ui/components/SharedConfirmation.svelte",
     "lib/ui/shared-choice.ts",
     "lib/ui/shared-navigation.ts",
