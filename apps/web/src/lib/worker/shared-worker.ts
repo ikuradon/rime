@@ -865,7 +865,10 @@ export class SharedWorker {
       const snapshot = await current(session.log);
       const pending = this.pending(snapshot, outcome);
       if (pending === undefined) return;
-      await this.project(session, outcome, undefined, signal, snapshot);
+      // The tag binds the row to a bunker secret only for the fence this device deferred (docs/ui-sheets.md 4.5).
+      const tag =
+        "connectTag" in result && result.fence === wait.fence ? result.connectTag : undefined;
+      await this.project(session, outcome, undefined, signal, snapshot, tag);
       await this.showApproval(session, outcome, signal, delivery);
     } else if (outcome.state !== "open") {
       await this.project(session, outcome, undefined, signal);
@@ -943,6 +946,7 @@ export class SharedWorker {
     acceptedBy: string | undefined,
     signal: AbortSignal,
     snapshot?: PermissionSnapshot,
+    connectTag?: string,
   ): Promise<void> {
     const { account, device } = session;
     const pending = snapshot === undefined ? undefined : this.pending(snapshot, outcome);
@@ -959,6 +963,7 @@ export class SharedWorker {
       (row) => {
         projected = row;
       },
+      connectTag,
     );
     if (changed) {
       // `pending` の行は、承認待ちを置いたトランザクションの完了の直後に書く（R1d-2 の保存の時刻）。置いた段階と fence を付ける。

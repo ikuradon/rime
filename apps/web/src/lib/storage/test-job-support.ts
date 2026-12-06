@@ -28,6 +28,28 @@ export function approvalFixture(db: Connection, origin = approvalFixtureOrigin) 
       runTestJob(db, origin, account, outcome.job_id, (writer) =>
         mailbox.project(account, device, outcome, pending, accepted, signal, origin, writer),
       ),
+    /** The projection right after this device deferred a `connect` with this secret tag. */
+    projectTagged: (
+      account: string,
+      device: string,
+      outcome: Parameters<SharedMailbox["project"]>[2],
+      pending: Parameters<SharedMailbox["project"]>[3],
+      connectTag: string,
+    ) =>
+      runTestJob(db, origin, account, outcome.job_id, (writer) =>
+        mailbox.project(
+          account,
+          device,
+          outcome,
+          pending,
+          undefined,
+          new AbortController().signal,
+          origin,
+          writer,
+          undefined,
+          connectTag,
+        ),
+      ),
   };
 }
 

@@ -1,7 +1,7 @@
 /* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies, typescript/no-unsafe-type-assertion -- share the logged SW and mailbox fixture */
 // oxlint-disable vitest/no-conditional-in-test -- fail explicitly when an expected form is missing
 import type { JobOutcome } from "@rime/api-types";
-import { expect, test, vi } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { ApiFailure } from "../api/index.ts";
 import type { PushResult } from "../signer/index.ts";
 import type { Jobs } from "../signer/jobs.ts";
@@ -2535,4 +2535,73 @@ test("R1d-2 fix 5: only a push's own job handling delivers with the push signal;
   await r.make(undefined, deliver, undefined, undefined, { pushSignal }).push(push);
   expect(fromPush).toEqual([true, false, false, false]);
   vi.unstubAllGlobals();
+});
+
+describe("t418: the connect secret tag (docs/ui-sheets.md 4.5)", () => {
+  const tag = hex(9);
+  const open: JobOutcome = { job_id: job, state: "open", session_applied: false };
+
+  /** A push whose run defers this job at `fence` with `result` (the outcome then waits at fence 1). */
+  async function deferred(result: PushResult) {
+    const r = await rig();
+    r.outcome(open);
+    r.run.mockImplementationOnce(() => {
+      r.outcome(wait);
+      return Promise.resolve(result);
+    });
+    await r.make().push(push);
+    expect(r.run).toHaveBeenCalledOnce();
+    return r;
+  }
+
+  test("a connect this device deferred stores its tag on the ready row of that fence", async () => {
+    const r = await deferred({ kind: "deferred", fence: 1, connectTag: tag });
+    expect(await r.mailbox.read({ account, device, job })).toMatchObject({
+      phase: "ready",
+      fence: 1,
+      connectTag: tag,
+    });
+  });
+
+  test.each([
+    ["from another fence", { kind: "deferred", fence: 2, connectTag: tag }],
+    ["absent", { kind: "deferred" }],
+  ] as const)("a tag %s leaves the row unbound", async (_case, result) => {
+    const r = await deferred(result);
+    const row = await r.mailbox.read({ account, device, job });
+    expect(row).toMatchObject({ phase: "ready", fence: 1 });
+    expect(row).not.toHaveProperty("connectTag");
+  });
+
+  test("a row projected by a tick (another device deferred) carries no tag", async () => {
+    const r = await rig();
+    await r.make().tick(account);
+    const row = await r.mailbox.read({ account, device, job });
+    expect(row).toMatchObject({ phase: "ready" });
+    expect(row).not.toHaveProperty("connectTag");
+  });
+
+  test("the tag stays through the submitted and accepted row, and a new fence drops it", async () => {
+    const r = await deferred({ kind: "deferred", fence: 1, connectTag: tag });
+    const row = await r.mailbox.read({ account, device, job });
+    if (row === undefined) throw new Error("missing projected form");
+    await expect(r.mailbox.submit(row, { action: "deny" }, 100)).resolves.toBe(true);
+    expect(await r.mailbox.read(row)).toMatchObject({ phase: "submitted", connectTag: tag });
+    await r.make().resume(account, job);
+    expect(r.written).toHaveBeenCalledOnce();
+    expect(await r.mailbox.read(row)).toMatchObject({ phase: "accepted", connectTag: tag });
+    // A reconfirm at fence 2 deferred elsewhere: the new form is unbound.
+    const next = { ...pending, approvalFence: 2 };
+    r.shared.pendingApprovals.set(approvalKey(next), {
+      author: hex(8),
+      originSeq: 3,
+      createdAt: 100,
+      record: next,
+    });
+    r.outcome({ ...wait, approval: { fence: 2, deadline } });
+    await r.make().tick(account);
+    const again = await r.mailbox.read(row);
+    expect(again).toMatchObject({ phase: "ready", fence: 2 });
+    expect(again).not.toHaveProperty("connectTag");
+  });
 });
