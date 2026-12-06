@@ -1,48 +1,269 @@
+import { isRecord } from "../api/error.ts";
 import { onSuccess, transact, write } from "./db.ts";
 import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
+import { isStorageStalled } from "./stall.ts";
 
-let unpersistedFailures = 0;
-
-export async function readDiagnosticFailures(db: Connection): Promise<number> {
-  const persisted = await transact<number>(
-    db,
-    [STORES.workerDiagnostics],
-    "readonly",
-    0,
-    (tx, done) => {
-      onSuccess<unknown>(
-        tx.objectStore(STORES.workerDiagnostics).get("write-failures"),
-        (value) => {
-          done(failureCount(value));
-        },
-      );
-    },
-    AbortSignal.timeout(2000),
-  ).catch(() => 0);
-  return persisted + unpersistedFailures;
+/**
+ * Failed ring writes (B1 diagnostics).
+ *
+ * - `write-failures` keeps the bare count that every version reads and increments (an older page or SW sharing the
+ *   database during an update still adds to it and never resets it).
+ * - `write-failure-details` keeps the first and last time and the last event and error name. Older versions do not
+ *   write it, so after an update it can lag behind the count.
+ * - A ring write that hit the page's 2 s timeout has an unknown outcome: it is `unconfirmed`, not failed. It becomes a
+ *   failure only if it settles as one later; if it commits it is dropped. The same holds for the failure count's own
+ *   write: a count write that timed out stays `unconfirmed` (never `unpersisted`) until it settles, so one event is
+ *   counted once, also while its completion is held or lost.
+ */
+export interface DiagnosticFailureSummary {
+  count: number;
+  firstAt?: number;
+  lastAt?: number;
+  /** The event whose row could not be written (an allowlisted code constant). */
+  event?: string;
+  /** The error's name (an allowlisted DOMException or storage name), or `other`. */
+  error?: string;
 }
 
-export async function recordDiagnosticFailure(db: Connection): Promise<void> {
+export interface DiagnosticFailureDetails {
+  /** `undefined` when the stored count could not be read. */
+  persisted: DiagnosticFailureSummary | undefined;
+  /** Confirmed failures whose count could not be stored either (this realm only, lost on restart). */
+  unpersisted: DiagnosticFailureSummary;
+  /**
+   * Writes that timed out and have not settled yet (this realm only): ring rows of unknown outcome, and confirmed
+   * failures whose count write may already be stored. Never added to the failure count.
+   */
+  unconfirmed: DiagnosticFailureSummary;
+}
+
+export type RingWriteResult = "ok" | "failed" | "unconfirmed";
+
+const COUNT_KEY = "write-failures";
+const DETAILS_KEY = "write-failure-details";
+const errorNames = new Set([
+  "StorageStalledError",
+  "TimeoutError",
+  "AbortError",
+  "UnknownError",
+  "QuotaExceededError",
+  "InvalidStateError",
+  "TransactionInactiveError",
+  "ConstraintError",
+  "DataError",
+  "NotFoundError",
+  "VersionError",
+]);
+const eventName = /^[a-z0-9-]{1,48}$/u;
+
+interface Pending {
+  state: "unconfirmed" | "unpersisted";
+  at: number;
+  event: string | undefined;
+  error: string;
+}
+/** Per ring row (its identity), so one event is never counted twice. */
+const memory = new Map<string, Pending>();
+
+/** How a storage call is bounded: the page settles on its timeout (`settleOnStall`), the SW does not. */
+export type Bounded = <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+const plain: Bounded = (work) => work(AbortSignal.timeout(2000));
+
+export async function readDiagnosticFailures(db: Connection): Promise<number> {
+  const { persisted, unpersisted } = await readDiagnosticFailureDetails(db, plain);
+  return (persisted?.count ?? 0) + unpersisted.count;
+}
+
+export async function readDiagnosticFailureDetails(
+  db: Connection,
+  bounded: Bounded,
+): Promise<DiagnosticFailureDetails> {
+  let persisted: DiagnosticFailureSummary | undefined;
   try {
-    // Attempt a separate transaction so the failed ring write cannot roll back the counter.
-    await write(
-      db,
-      "diagnostics",
-      undefined,
-      (tx) => {
-        const store = tx.objectStore(STORES.workerDiagnostics);
-        onSuccess<unknown>(store.get("write-failures"), (value) => {
-          store.put(failureCount(value) + 1, "write-failures");
-        });
-      },
-      AbortSignal.timeout(2000),
+    persisted = await bounded((signal) =>
+      transact<DiagnosticFailureSummary>(
+        db,
+        [STORES.workerDiagnostics],
+        "readonly",
+        { count: 0 },
+        (tx, done) => {
+          const store = tx.objectStore(STORES.workerDiagnostics);
+          onSuccess<unknown>(store.get(COUNT_KEY), (count) => {
+            onSuccess<unknown>(store.get(DETAILS_KEY), (details) => {
+              done({ ...detailsFrom(details), count: countFrom(count) });
+            });
+          });
+        },
+        signal,
+      ),
     );
   } catch {
-    unpersistedFailures += 1;
+    // Unreadable: the caller says so instead of showing 0.
+  }
+  return { persisted, unpersisted: summary("unpersisted"), unconfirmed: summary("unconfirmed") };
+}
+
+/**
+ * Run one ring write (`write`, bounded by `bounded`) for the row `key`, and account for its outcome: a failure is
+ * counted once; a timeout is held as unconfirmed until the write settles.
+ */
+export async function trackRingWrite(
+  db: Connection,
+  key: string,
+  event: string,
+  bounded: Bounded,
+  run: (signal: AbortSignal) => Promise<void>,
+): Promise<RingWriteResult> {
+  let underlying: Promise<void> | undefined;
+  try {
+    await bounded((signal) => {
+      underlying = run(signal);
+      return underlying;
+    });
+    return "ok";
+  } catch (error) {
+    if (!isStorageStalled(error) || underlying === undefined) {
+      await recordFailure(db, key, event, error, bounded);
+      return "failed";
+    }
+    // The row may still land: not a failure yet.
+    memory.set(key, pending("unconfirmed", event, error));
+    void settleLate(db, key, event, underlying, bounded);
+    return "unconfirmed";
   }
 }
 
-function failureCount(value: unknown): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+/** Count a confirmed failure of row `key` once, in a separate transaction (the failed write cannot roll it back). */
+async function recordFailure(
+  db: Connection,
+  key: string,
+  event: string,
+  failure: unknown,
+  bounded: Bounded,
+): Promise<void> {
+  const entry = pending("unpersisted", event, failure);
+  let underlying: Promise<void> | undefined;
+  try {
+    await bounded((signal) => {
+      underlying = write(
+        db,
+        "diagnostics",
+        undefined,
+        (tx) => {
+          const store = tx.objectStore(STORES.workerDiagnostics);
+          onSuccess<unknown>(store.get(COUNT_KEY), (count) => {
+            // A number, as every version reads it.
+            store.put(countFrom(count) + 1, COUNT_KEY);
+            onSuccess<unknown>(store.get(DETAILS_KEY), (details) => {
+              const previous = detailsFrom(details);
+              store.put(
+                {
+                  firstAt: previous.firstAt ?? entry.at,
+                  lastAt: entry.at,
+                  ...(entry.event !== undefined && { event: entry.event }),
+                  error: entry.error,
+                },
+                DETAILS_KEY,
+              );
+            });
+          });
+        },
+        signal,
+      );
+      return underlying;
+    });
+  } catch (error) {
+    if (!isStorageStalled(error) || underlying === undefined) {
+      memory.set(key, entry);
+      return;
+    }
+    // t432: the count write timed out and may have committed. It is not a definite unpersisted failure (that would
+    // count it twice next to the stored count): it stays unconfirmed until its write settles.
+    memory.set(key, { ...entry, state: "unconfirmed" });
+    void reconcileCount(key, entry, underlying);
+  }
+}
+
+/** A timed-out ring write settled: dropped if it committed, counted once if it failed. */
+async function settleLate(
+  db: Connection,
+  key: string,
+  event: string,
+  underlying: Promise<void>,
+  bounded: Bounded,
+): Promise<void> {
+  try {
+    await underlying;
+    memory.delete(key);
+  } catch (late) {
+    memory.delete(key);
+    await recordFailure(db, key, event, late, bounded);
+  }
+}
+
+/** A timed-out count write settled: committed → the stored count has it; failed → definitely unpersisted. */
+async function reconcileCount(
+  key: string,
+  entry: Pending,
+  underlying: Promise<void>,
+): Promise<void> {
+  try {
+    await underlying;
+    memory.delete(key);
+  } catch {
+    memory.set(key, entry);
+  }
+}
+
+function pending(state: Pending["state"], event: string, error: unknown): Pending {
+  return {
+    state,
+    at: Date.now(),
+    event: eventName.test(event) ? event : undefined,
+    error: errorName(error),
+  };
+}
+
+function summary(state: Pending["state"]): DiagnosticFailureSummary {
+  let result: DiagnosticFailureSummary = { count: 0 };
+  for (const entry of memory.values()) {
+    if (entry.state !== state) continue;
+    result = {
+      count: result.count + 1,
+      firstAt: Math.min(result.firstAt ?? entry.at, entry.at),
+      lastAt: Math.max(result.lastAt ?? entry.at, entry.at),
+      ...(entry.event !== undefined && { event: entry.event }),
+      error: entry.error,
+    };
+  }
+  return result;
+}
+
+function errorName(error: unknown): string {
+  const name = error instanceof Error || error instanceof DOMException ? error.name : undefined;
+  return name !== undefined && errorNames.has(name) ? name : "other";
+}
+
+function time(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** The stored count: a number (every version), or an object written by an unreleased B1 build (its `count`). */
+function countFrom(value: unknown): number {
+  if (isRecord(value)) return time(value["count"]) ?? 0;
+  return time(value) ?? 0;
+}
+
+function detailsFrom(value: unknown): Omit<DiagnosticFailureSummary, "count"> {
+  if (!isRecord(value)) return {};
+  const { firstAt, lastAt, event, error } = value;
+  const first = time(firstAt);
+  const last = time(lastAt);
+  return {
+    ...(first !== undefined && { firstAt: first }),
+    ...(last !== undefined && { lastAt: last }),
+    ...(typeof event === "string" && eventName.test(event) && { event }),
+    ...(typeof error === "string" && (errorNames.has(error) || error === "other") && { error }),
+  };
 }

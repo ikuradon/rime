@@ -8,11 +8,16 @@ import type { SharedSelection } from "../signer/shared-proposal.ts";
 import { SharedMailbox, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
 import type { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import type { Account } from "./account-flow.ts";
+import { settleOnStall } from "../storage/index.ts";
 import { approvalOutcome, currentForm, wakeApproval } from "./shared-navigation.ts";
+import { storageWatchdog } from "./storage-stall.ts";
 
 /**
  * True only when this call saved the choice (`saved` runs right then, before the worker is woken). False when the
  * form is no longer current or another surface saved a choice first. Throws when the outcome or the save failed.
+ * B1: the save settles on its 2 s timeout (`settleOnStall`, with the 6 s watchdog behind it) with
+ * `StorageStalledError`; its outcome is then unknown (the write may still commit), so callers must say that saving
+ * could not be confirmed. A retry is refused by the mailbox unless the row is still `ready`.
  */
 export async function submitSharedChoice(
   account: Account,
@@ -24,8 +29,10 @@ export async function submitSharedChoice(
   const observed = await approvalOutcome(account, form.job, diagnostics);
   if (!currentForm(form, observed, account.api.now())) return false;
   const mailbox = new SharedMailbox(account.rt.db);
-  if (!(await mailbox.submit(form, selection, account.api.now(), AbortSignal.timeout(2000))))
-    return false;
+  const saving = settleOnStall("mailbox-submit", (signal) =>
+    mailbox.submit(form, selection, account.api.now(), signal),
+  );
+  if (!(await storageWatchdog(saving))) return false;
   saved();
   await wakeApproval({ type: "approval.resume", account: form.account, job: form.job });
   return true;

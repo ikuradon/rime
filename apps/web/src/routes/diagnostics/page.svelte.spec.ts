@@ -183,7 +183,10 @@ test("shows the ring write failure count in the copied diagnostic record", async
     const { default: Diagnostics } = await import("./+page.svelte");
     render(Diagnostics);
     const record = await screen.findByLabelText("サービスワーカーの記録");
-    expect(record.textContent).toContain("診断の書き込み失敗 3 件");
+    // B1: the SW lines are shown first; the count follows once the ring is read.
+    await vi.waitFor(() => {
+      expect(record.textContent).toContain("診断の書き込み失敗 3 件");
+    });
   } finally {
     db.close();
   }

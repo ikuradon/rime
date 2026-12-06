@@ -105,6 +105,13 @@ test("発見・帯・リンクの行が順に一度ずつ残り、push と contr
 
   // 同じ SW のグローバルが処理した push の行は、同じ ID を持つ。
   expect(await push(page, worker)).toBe(startRun?.run);
+  // B1: the push ends with push-done in the same SW global, after its other rows.
+  await expect.poll(async () => (await only(page, "push-done")).length).toBe(1);
+  const pushed = (await only(page, "push-windows")).at(-1);
+  expect((await only(page, "push-done"))[0]).toMatchObject({
+    attempt: pushed?.attempt,
+    run: startRun?.run,
+  });
 
   // シートを開くと、帯の表示を一度だけ記録する（見直しや同じ件数の描き直しでは足さない）。
   await openSheet(page, "ふだんのシート", "plain");
