@@ -266,7 +266,9 @@ export function start(): void {
   /**
    * B1 diagnostics: a `push-done` row after everything this push waits on has settled, with the count of this SW
    * global's ring writes that are still pending. A missing row next to a stall points at this push.
-   * The push work extends the event through `lifetime`, which records every promise (keep-alives included).
+   * The listener extends the event through `lifetime`, which records its promises; `done` waits for the ones
+   * registered so far. Keep-alives that arrive later go to the event directly and are not waited for, so the
+   * push lasts as long as before (plus the one row).
    */
   function trackPush(
     event: ExtendableEvent,
@@ -283,12 +285,8 @@ export function start(): void {
     const done = (): void => {
       event.waitUntil(
         (async () => {
-          for (let seen = 0; seen < pending.length;) {
-            const batch = pending.slice(seen);
-            seen = pending.length;
-            // oxlint-disable-next-line eslint/no-await-in-loop -- waitUntil can add promises while these settle
-            await Promise.allSettled(batch);
-          }
+          // Iterated now: only the promises registered so far.
+          await Promise.allSettled(pending);
           diagnostics.local("push-done", {
             attempt,
             count: diagnostics.pendingWrites(),
@@ -348,7 +346,7 @@ export function start(): void {
     const attempt = crypto.randomUUID();
     const { lifetime, done: pushDone } = trackPush(event, attempt, at);
     const keepAlive = (pending: Promise<void>) => {
-      lifetime.waitUntil(pending);
+      event.waitUntil(pending);
     };
     if (shared === undefined) {
       lifetime.waitUntil(observed(lifetime, handler.handle(data, keepAlive, attempt)));
