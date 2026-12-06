@@ -10,13 +10,16 @@ import {
   begin,
   BODY_COMPARING,
   BODY_VERIFIED,
+  closeStopped,
   confirmWindow,
   expectWindow,
   listLine,
   openAdd,
   restackHook,
   start,
+  stopVerified,
   TEXT,
+  VERIFIED_BUTTONS,
 } from "./devices-sas-support.ts";
 
 test.use(iPhone);
@@ -48,11 +51,10 @@ test("waiting-mac の確かめの窓を出した直後に照合済みへ進む: 
   ).toBeVisible();
   expect(await devicesLog(page)).toMatchObject({ aborted: 0 });
   expect((await sasLog(page)).relayCancel).toBe(0);
-  // 照合済みの窓（題と文は L99 の「閉じますか？」）を出し直せる。
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await expectWindow(page, "追加の途中で閉じますか？", BODY_VERIFIED, ["シートに戻る", "閉じる"]);
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
-  await expect(sheet).toHaveCount(0);
+  // 照合済みの窓（題と文は「追加を中止しますか？」）を出し直せる。止めてもシートは閉じず、止めたことが確かめられてから閉じる。
+  await expect(sheet.getByRole("button", { name: "閉じる…" })).toHaveCount(0);
+  await stopVerified(page);
+  await closeStopped(page);
   await expect(listLine(page, TEXT.absent)).toBeVisible();
   await expect(listLine(page, TEXT.stopped)).toHaveCount(0);
 });
@@ -102,12 +104,12 @@ test("止めた後に照合済みへ進む: 中止の文を出さず、照合済
 
 test("前の試行の遅れた読み直しは、新しい試行の表示に出ない", async ({ page }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await advanceTo(page, "V0");
   await devicesHook(page, "sasRecheck", "hold");
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await stopVerified(page);
+  await closeStopped(page);
   await expect(listLine(page, TEXT.checking)).toBeVisible();
   // 前の試行の `run` は返った（読み直しだけが保留）。新しい試行を始めると、前の文は一覧から消える。
   await expect.poll(async () => (await devicesLog(page)).readCalls).toBe(1);
@@ -197,11 +199,11 @@ test("R3: 失敗の終端の後、後片付けの保留中は「照合画面を�
   ).toHaveCount(0);
   const again = await openAdd(page);
   await expect(again.getByText(TEXT.waitStopping)).toBeVisible();
-  await again.getByLabel("照合コード（カメラなし）").fill("34".repeat(16));
+  await again.getByLabel("照合コード（8 桁の数字）").fill("34".repeat(16));
   await expect(again.getByRole("button", { name: "絵文字で照合する" })).toBeDisabled();
   await expect(again.getByRole("button", { name: "追加する", exact: true })).toBeDisabled();
   // 開始の関数の入口でも抑止する（ボタンの無効だけに頼らない）。
-  await again.getByLabel("照合コード（カメラなし）").evaluate((input: HTMLInputElement) => {
+  await again.getByLabel("照合コード（32 桁の英数字）").evaluate((input: HTMLInputElement) => {
     input.form?.requestSubmit();
   });
   expect(await devicesLog(page)).toMatchObject({ sasCalls: 1 });
@@ -218,8 +220,22 @@ test("照合済みで閉じた試行の精算中は「前の追加の手順を�
   await begin(page);
   await advanceTo(page, "V0");
   await devicesHook(page, "sasHoldEnd");
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  // 止めたことが確かめられない（`run` が返らない）まま上限を越えると、閉じる手段が戻る（出口。docs/ui-sheets.md 4.1）。
+  await page.clock.install();
+  await page.clock.resume();
+  await stopVerified(page);
+  await expect(sheet.getByText("追加の手順を止めています…")).toBeVisible();
+  await expect(sheet.locator(".sheet-close")).toHaveCount(0);
+  await page.clock.fastForward(21_000);
+  await expect(
+    sheet.getByText(
+      "追加の手順を止めたかを、時間内に確かめられませんでした。通信の状態を確認してください。このシートは閉じられます。",
+    ),
+  ).toBeVisible();
+  await sheet
+    .getByRole("region", { name: "絵文字で照合する" })
+    .getByRole("button", { name: "閉じる" })
+    .click();
   await expect(sheet).toHaveCount(0);
   await expect(listLine(page, TEXT.checking)).toBeVisible();
   const again = await openAdd(page);
@@ -238,15 +254,15 @@ test("11.2: 表示のための取り直しだけが別のアカウントを返�
   page,
 }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await advanceTo(page, "V2");
   await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
   await devicesHook(page, "sasRecheck", "added");
   await devicesHook(page, "sasDisplayMismatch", "1");
   const rows = await page.getByRole("main").getByRole("listitem").count();
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await stopVerified(page);
+  await closeStopped(page);
   await expect(listLine(page, TEXT.unreadable)).toBeVisible();
   await expect(listLine(page, TEXT.addedConfirmed)).toHaveCount(0);
   expect(await devicesLog(page)).toMatchObject({ readCalls: 1, displayRefused: 1 });
@@ -262,12 +278,12 @@ test("鍵の無い照合済み（照合済みの view の後、相手の鍵を�
   page,
 }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await devicesHook(page, "sasHoldPeer");
   await advanceTo(page, "V0");
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await stopVerified(page);
+  await closeStopped(page);
   await expect(listLine(page, TEXT.noPeer)).toBeVisible();
   await expect(
     page.getByRole("main").getByRole("button", { name: "もう一度確かめる" }),
@@ -284,13 +300,13 @@ for (const [kind, text, retry] of [
 ] as const) {
   test(`照合済みで閉じた後の読み直し（${kind}）: ${text}`, async ({ page }) => {
     await start(page);
-    const sheet = await openAdd(page);
+    await openAdd(page);
     await begin(page);
     await advanceTo(page, "V2");
     await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
     await devicesHook(page, "sasRecheck", kind);
-    await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-    await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+    await stopVerified(page);
+    await closeStopped(page);
     await expect(listLine(page, text)).toBeVisible();
     await expect(
       page.getByRole("main").getByRole("button", { name: "もう一度確かめる" }),
@@ -306,8 +322,11 @@ test("7 章: 完了待ちの確かめの窓を出している間に成功する�
   await begin(page);
   await advanceTo(page, "V2");
   await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await expectWindow(page, "追加の途中で閉じますか？", BODY_VERIFIED, ["シートに戻る", "閉じる"]);
+  await sheet
+    .getByRole("region", { name: "絵文字で照合する" })
+    .getByRole("button", { name: "中止する", exact: true })
+    .click();
+  await expectWindow(page, "追加を中止しますか？", BODY_VERIFIED, VERIFIED_BUTTONS);
   await devicesHook(page, "complete");
   await expect(confirmWindow(page)).toHaveCount(0);
   const success = sheet.getByRole("region", { name: "絵文字で照合する" }).getByText(TEXT.added);
@@ -321,11 +340,11 @@ test("7 章: 完了待ちの確かめの窓を出している間に成功する�
 
 // ---- 直し 1（独立レビュー t331 の F1〜F3。どれも L73: 確かめていないことを言わない）----
 
-test("直し 1 F1: 完了の確かめが真になった後、リースの解放の待ちの間に「閉じる」と、解放の後に読み直して確かめた文", async ({
+test("直し 1 F1: 完了の確かめが真になった後、リースの解放の待ちの間に「中止する」と、解放の後に読み直して確かめた文", async ({
   page,
 }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await advanceTo(page, "V2");
   await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
@@ -333,12 +352,11 @@ test("直し 1 F1: 完了の確かめが真になった後、リースの解放�
   await devicesHook(page, "sasHoldEnd");
   await devicesHook(page, "complete");
   await expect.poll(async () => (await devicesLog(page)).finishCalls).toBe(1);
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await expectWindow(page, "追加の途中で閉じますか？", BODY_VERIFIED, ["シートに戻る", "閉じる"]);
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
-  await expect(sheet).toHaveCount(0);
+  // 止めてもシートは閉じない。解放の後に `run` が返ってから閉じる。
+  await stopVerified(page);
   await devicesHook(page, "sasRecheck", "absent");
   await devicesHook(page, "sasReleaseEnd");
+  await closeStopped(page);
   // 閉じた試行は、解放の前の観測ではなく、解放の後の読み直しで決める（4.3 の契約 4）。
   await expect(listLine(page, TEXT.absent)).toBeVisible();
   await expect(listLine(page, TEXT.added)).toHaveCount(0);
@@ -349,12 +367,12 @@ test("直し 1 F2: 前の試行の読み直し（副作用の無い取得）の�
   page,
 }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await advanceTo(page, "V0");
   await devicesHook(page, "sasRecheck", "hold");
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await stopVerified(page);
+  await closeStopped(page);
   await expect.poll(async () => (await devicesLog(page)).readCalls).toBe(1);
   const before = (await devicesLog(page)).refreshCalls;
   await openAdd(page);
@@ -369,16 +387,16 @@ test("直し 1 F2: 前の試行の表示のための取り直しが始まった�
   page,
 }) => {
   await start(page);
-  const sheet = await openAdd(page);
+  await openAdd(page);
   await begin(page);
   await advanceTo(page, "V0");
   await devicesHook(page, "sasRecheck", "added");
-  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
+  await stopVerified(page);
   await page.evaluate(() => {
     sessionStorage.setItem("rimeUiHarnessHoldRefresh", "1");
   });
   const before = (await devicesLog(page)).refreshCalls;
-  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await closeStopped(page);
   await expect.poll(async () => (await devicesLog(page)).refreshCalls).toBe(before + 1);
   await openAdd(page);
   await begin(page, "24".repeat(16));
