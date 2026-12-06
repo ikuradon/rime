@@ -417,6 +417,11 @@ test("B1: a save that does not settle says saving could not be confirmed and fre
   }
 });
 
+/** A's outcome for A's job, B's for any other. */
+function outcomeFor(id: string, forA: JobOutcome, forB: JobOutcome): JobOutcome {
+  return id === job ? forA : forB;
+}
+
 test("B1 (t431): the save notice of request A does not appear on the next request B", async () => {
   const { mailbox, open } = await setup();
   await mailbox.projectTagged(accountId, device, wait, pending, tag);
@@ -435,7 +440,7 @@ test("B1 (t431): the save notice of request A does not appear on the next reques
   const jobB = hex(9);
   const waitB: JobOutcome = { ...wait, job_id: jobB };
   mocks.outcome.mockImplementation((_account, id) =>
-    Promise.resolve(id === job ? { ...wait, approval: { fence: 2, deadline } } : waitB),
+    Promise.resolve(outcomeFor(id, { ...wait, approval: { fence: 2, deadline } }, waitB)),
   );
   await mailbox.projectTagged(
     accountId,
