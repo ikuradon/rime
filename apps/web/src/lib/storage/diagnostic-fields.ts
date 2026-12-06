@@ -60,6 +60,8 @@ const triggers = [
   "visibilitychange",
 ] as const;
 const states = ["visible", "hidden"] as const;
+/** The DOMException name of a lost storage connection (never its message). */
+const errorNames = ["UnknownError", "InvalidStateError"] as const;
 const surfaces = ["banner", "sheet"] as const;
 /** B1: the interactive storage call that did not settle in time. */
 const ops = STALL_OPS;
@@ -90,6 +92,7 @@ export interface DiagnosticFields {
   stores?: string;
   /** Milliseconds from the start of the transaction to the abort its signal asked for. */
   abortMs?: number;
+  errorName?: (typeof errorNames)[number];
 }
 
 function nonNegativeInteger(value: number | undefined): value is number {
@@ -101,6 +104,7 @@ function nonNegativeInteger(value: number | undefined): value is number {
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
   const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
+  const { errorName } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -121,5 +125,6 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(typeof stores === "string" &&
       stores.split("+").every((name) => storeNames.has(name)) && { stores }),
     ...(nonNegativeInteger(abortMs) && { abortMs }),
+    ...(errorName !== undefined && errorNames.includes(errorName) && { errorName }),
   };
 }

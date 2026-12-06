@@ -16,12 +16,24 @@ export type SasCodeInput =
   | { kind: "legacy"; sid: string }
   | { kind: "invalid"; reason: "digits_only" | "too_many_digits" | "zero_sid" };
 
-/** An invalid result carries no replacement value for the input field. */
-export function normalizeSasCode(input: string): SasCodeInput {
-  const ascii = input.replaceAll(SEPARATORS, "").replaceAll(FULLWIDTH, (char) => {
+export function foldSasCode(input: string): string {
+  return input.replaceAll(SEPARATORS, "").replaceAll(FULLWIDTH, (char) => {
     const point = char.codePointAt(0);
     return point === undefined ? char : String.fromCodePoint(point - 0xfee0);
   });
+}
+
+/** An invalid result carries no replacement value for the input field. */
+export function normalizeSasCode(input: string, legacyEntry?: false): SasCodeInput;
+export function normalizeSasCode(
+  input: string,
+  legacyEntry: boolean,
+): SasCodeInput | { kind: "legacy-partial"; sid: string };
+export function normalizeSasCode(
+  input: string,
+  legacyEntry = false,
+): SasCodeInput | { kind: "legacy-partial"; sid: string } {
+  const ascii = foldSasCode(input);
   if (/[^0-9a-fA-F]/u.test(ascii)) return { kind: "invalid", reason: "digits_only" };
   const value = ascii.toLowerCase();
   if (value.length === SID_BYTES * 2) {
@@ -29,6 +41,7 @@ export function normalizeSasCode(input: string): SasCodeInput {
       ? { kind: "invalid", reason: "zero_sid" }
       : { kind: "legacy", sid: value };
   }
+  if (legacyEntry && value.length < SID_BYTES * 2) return { kind: "legacy-partial", sid: value };
   if (NON_DIGIT.test(value)) return { kind: "invalid", reason: "digits_only" };
   if (value.length > CODE_LENGTH) return { kind: "invalid", reason: "too_many_digits" };
   return { kind: value.length === CODE_LENGTH ? "code" : "partial", digits: value };

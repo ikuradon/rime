@@ -181,6 +181,7 @@ test("only the page's interactive call sites use the wrapper, never a Writer-own
   expect(wrapperUsers()).toEqual([
     "lib/storage/diagnostics.ts",
     "lib/ui/components/SharedConfirmation.svelte",
+    "lib/ui/shared-choice.ts",
     "lib/ui/shared-navigation.ts",
   ]);
   // The transaction layer and every Writer path stay as they were.

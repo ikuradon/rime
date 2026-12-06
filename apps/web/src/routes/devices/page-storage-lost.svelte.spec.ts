@@ -1,0 +1,136 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
+
+const mocks = vi.hoisted(() => ({
+  settle: vi.fn<() => Promise<string>>(),
+  finish: vi.fn<() => Promise<void>>(),
+  list: undefined as unknown,
+  addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
+}));
+
+const kit = {
+  device_key: "11".repeat(32),
+  name: "Kit",
+  kind: "recovery_kit" as const,
+  state: "active" as const,
+  created_at: 0,
+  kit_generation: 1,
+  revocation_at: 0,
+  pairs: [],
+};
+
+vi.mock("../../lib/ui/app.svelte.ts", () => ({
+  app: {
+    phase: "ready",
+    account: {
+      api: { now: () => 2_000_000, origin: "https://rime.example" },
+      key: { publicKey: "22".repeat(32) },
+    },
+    get list() {
+      return mocks.list;
+    },
+    publishedMembers: undefined,
+    refreshDevices: () => Promise.resolve(),
+    settleKit: mocks.settle,
+  },
+}));
+vi.mock("../../lib/account/index.ts", () => ({
+  cancelRevocation: vi.fn<() => Promise<void>>(),
+  cancelTransfer: vi.fn<() => Promise<void>>(),
+  revokeDevice: vi.fn<() => Promise<void>>(),
+  pairingInvite: () => ({ device_key: "11".repeat(32) }),
+  transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
+}));
+vi.mock("../../lib/ui/device-flow.ts", () => ({
+  addDevice: (...args: unknown[]) => mocks.addDevice(...args),
+}));
+
+const { default: Page } = await import("./+page.svelte");
+
+const LOST_COPY =
+  "この端末の保存領域に接続できませんでした。キットの権限ログを公開できたかは、まだ確認できていません。再読み込みして、もう一度お試しください。";
+let restoreDialog = (): void => {};
+const reload = vi.fn<() => void>();
+
+beforeEach(() => {
+  restoreDialog = installDialogShim();
+  mocks.list = {
+    account_id: "aa".repeat(32),
+    user_key: "bb".repeat(32),
+    signer_key: "cc".repeat(32),
+    devices: [kit],
+  };
+  mocks.addDevice.mockResolvedValue({ finish: mocks.finish });
+  mocks.finish.mockResolvedValue();
+  const { href, origin, pathname, search, hash } = globalThis.location;
+  vi.stubGlobal("location", { href, origin, pathname, search, hash, reload });
+});
+
+afterEach(() => {
+  cleanup();
+  restoreDialog();
+  document.body.removeAttribute("style");
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+async function startKit(): Promise<void> {
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+}
+
+test("a lost storage connection shows the unconfirmed-publication copy and a reload button, and never reloads by itself", async () => {
+  const secret = "platform-detail-that-must-not-be-shown";
+  mocks.settle
+    .mockRejectedValueOnce(new DOMException(secret, "UnknownError"))
+    .mockImplementationOnce(async () => {
+      await mocks.finish();
+      return "published";
+    });
+  await startKit();
+
+  expect(await screen.findByText(LOST_COPY)).toBeTruthy();
+  expect(screen.queryByText(/公開できませんでした/u)).toBeNull();
+  expect(screen.queryByText(/UnknownError/u)).toBeNull();
+  expect(document.body.textContent).not.toContain(secret);
+  expect(reload).not.toHaveBeenCalled();
+  expect(mocks.finish).not.toHaveBeenCalled();
+
+  await fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+  expect(reload).toHaveBeenCalledOnce();
+
+  // The job is intact: retrying in place still settles it once, and the reload offer goes away.
+  await fireEvent.click(screen.getByRole("button", { name: "キットの権限ログの公開を再試行" }));
+  expect(await screen.findByText(/キットの権限ログを公開しました/u)).toBeTruthy();
+  expect(mocks.settle).toHaveBeenCalledTimes(2);
+  expect(mocks.finish).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("button", { name: "再読み込み" })).toBeNull();
+  expect(screen.queryByText(LOST_COPY)).toBeNull();
+});
+
+test("a closing connection is treated the same way", async () => {
+  mocks.settle.mockRejectedValueOnce(
+    new DOMException("The database connection is closing.", "InvalidStateError"),
+  );
+  await startKit();
+  expect(await screen.findByText(LOST_COPY)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "再読み込み" })).toBeTruthy();
+});
+
+test("any other failure keeps its own text and offers no reload", async () => {
+  mocks.settle.mockRejectedValueOnce(new Error("offline"));
+  await startKit();
+  expect(
+    await screen.findByText(
+      "キットの権限ログを公開できませんでした。予期しない問題が起きました（Error）。もう一度試してください。",
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "再読み込み" })).toBeNull();
+  expect(screen.getByRole("button", { name: "キットの権限ログの公開を再試行" })).toBeTruthy();
+});

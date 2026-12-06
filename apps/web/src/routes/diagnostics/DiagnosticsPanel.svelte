@@ -101,6 +101,7 @@
       ["trigger", row.trigger],
       ["state", row.state],
       ["surface", row.surface],
+      ["errorName", row.errorName],
       ["doc", row.doc],
       ["run", row.run],
       // B1: an unsettled transaction (storage-stalled).

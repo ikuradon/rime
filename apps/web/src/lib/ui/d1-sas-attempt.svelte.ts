@@ -15,6 +15,7 @@
 import type { DeviceList } from "@rime/api-types";
 import { QrRetainedClosed } from "../account/qr-pin.ts";
 import type { AbortReason, SasView } from "../pairing/sas-driver.ts";
+import { SasFirstFailure } from "../pairing/sas-start.ts";
 import { RegistrationBusy, SasStartRejected } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import type { SasStage } from "./device-sheets.ts";
@@ -42,6 +43,11 @@ export const SAS_TEXT = {
   stopped: "照合を中止しました。この端末からは追加を進めていません。",
   endedUnattributed: "照合は終わりました。この端末からは追加を進めていません。",
   stopOverdue: "照合を止めたかを確かめられませんでした。",
+  stoppedAfterVerified:
+    "この端末の追加の手順を止めました。ここまでに送った分で追加が済むことがあります。追加が済んだかは、このシートを閉じたあと一覧で確かめます。",
+  stoppingAfterVerified: "追加の手順を止めています…",
+  stopUnconfirmed:
+    "追加の手順を止めたかを、時間内に確かめられませんでした。通信の状態を確認してください。このシートは閉じられます。",
   checking: "追加が済んだかを確かめています…",
   addedConfirmed: "端末が追加されました（確かめました）。",
   peerActive: "一覧ではこの端末が有効です。この操作で追加が済んだかは確かめられていません。",
@@ -51,6 +57,7 @@ export const SAS_TEXT = {
   checkOverdue: "追加が済んだかは、まだ確かめられていません。",
   waitStopping: "前の照合を止めています。終わるまで待ってください。",
   waitAdding: "前の追加の手順を止めています。終わるまで待ってください。",
+  slotReturned: "この照合では、1 日の照合の回数を使っていません。",
 } as const;
 
 /** 待ち時間の上限（2.7）。越えたら一覧の上の文だけを替える（抑止は `run` が返るまで続ける）。 */
@@ -97,8 +104,18 @@ export class StopRequested extends Error {
   }
 }
 
-/** 失敗の文（今の `SasSession.svelte` の `failure()` の D1 の写し。6.2: C2 はここに 404・429 の文を足す）。 */
+/** 失敗の文（UI-S5 6.2・SAS-C 7.3）。 */
 function knownFailure(cause: unknown, closed: boolean): string | undefined {
+  if (cause instanceof SasFirstFailure) {
+    const messages = {
+      missing:
+        "中継でこの照合コードの試行を確認できませんでした。数字を見直してもう一度入力するか、追加する端末で新しいコードを作ってください。",
+      busy: "中継が混み合っていて、この照合を始められませんでした。時間をおいてもう一度入力するか、QR の招待コードで追加してください。",
+      connection:
+        "中継との通信を完了できませんでした。もう一度入力するか、QR の招待コードで追加してください。",
+    };
+    return messages[cause.reason];
+  }
   if (cause instanceof RegistrationBusy) return "別のタブで端末の登録が進行中です。";
   if (cause instanceof QrRetainedClosed)
     return "保持していた登録の終了を確認しました。新しい照合を始めてください。";
@@ -210,7 +227,7 @@ export class D1SasAttempt {
   remaining = $state(0);
   /** シートの中の失敗の文。 */
   failure = $state("");
-  /** 失敗の文の下の補足の一行（C2 の「回数を使っていません」の置き場。6.2。S5 では空）。 */
+  /** 失敗の文の下の補足（SAS-C 7.3）。 */
   note = $state("");
   /** `run` がまだ返らない（リースを持っている）。 */
   running = $state(true);
@@ -223,6 +240,10 @@ export class D1SasAttempt {
   closed = $state(false);
   /** 閉じた後、待ち時間の上限を越えた（2.7）。 */
   overdue = $state(false);
+  /** 照合済みで「中止する」を受け付けた（`run` がまだ返らない間。シートは閉じない）。 */
+  stopping = $state(false);
+  /** 中止を受け付けてから上限（`limitMs`）の間に `run` が返らなかった（出口を出す）。 */
+  stopOverdue = $state(false);
   /** 2.4 の判定の文（照合の前に止めて、`run` が返った後）。 */
   verdict = $state<string>();
   recheck = $state<RecheckResult | "checking">();
@@ -241,6 +262,7 @@ export class D1SasAttempt {
   #recheckSequence = 0;
   #retired = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #stopTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #done = Promise.withResolvers<void>();
 
   constructor(account: Account, page: AbortSignal, env: AttemptEnv) {
@@ -281,9 +303,15 @@ export class D1SasAttempt {
       this.added = true;
     } catch (cause) {
       this.#cause = cause;
-      if (!this.#page.aborted) this.failure = sheetFailure(cause);
+      if (!this.#page.aborted) {
+        // 照合済みで止めた（この端末の手順を止めただけ。追加が止まるとは言わない）。
+        this.failure = this.stopping ? SAS_TEXT.stoppedAfterVerified : sheetFailure(cause);
+        if (cause instanceof SasFirstFailure && cause.slotReturned)
+          this.note = SAS_TEXT.slotReturned;
+      }
     } finally {
       clearInterval(timer);
+      clearTimeout(this.#stopTimer);
       this.running = false;
       this.#advance("ended");
       clearTimeout(this.#timer);
@@ -299,6 +327,14 @@ export class D1SasAttempt {
     if (stage === "verified" || stage === "completing") {
       // 照合済み: 未終端を条件にせず、この端末の追加の手順と完了の待機を止める（契約 4。2.4 の証拠は使わない）。
       this.stopRequest ??= { stage, how: "abort", reason, before: false };
+      if (this.running && !this.stopping) {
+        // シートは閉じない。止めたことが確かめられる（`run` が返る）まで、上限の間だけ待つ。上限は閉じた後の精算と同じ
+        // `SAS_SETTLE_LIMIT_MS`（2.7。止めた後の `run` が返るまでの待ち時間）。
+        this.stopping = true;
+        this.#stopTimer = setTimeout(() => {
+          if (this.running) this.stopOverdue = true;
+        }, this.#env.limitMs ?? SAS_SETTLE_LIMIT_MS);
+      }
       this.#local.abort(reason);
       return;
     }

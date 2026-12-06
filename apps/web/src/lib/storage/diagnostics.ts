@@ -125,6 +125,7 @@ const localEvents = [
   // push in the SW with its count of open transactions.
   "storage-stalled",
   "push-done",
+  "storage-lost",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -157,6 +158,7 @@ const pageEvents = [
   "click-page-ignored",
   "outbound-reconcile-failed",
   "storage-stalled",
+  "storage-lost",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [

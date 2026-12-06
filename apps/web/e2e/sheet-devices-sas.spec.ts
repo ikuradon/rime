@@ -27,17 +27,18 @@ import { confirmQuery, controlled } from "./support.ts";
 import {
   advanceTo,
   begin,
-  BODY_AWAY,
   BODY_COMPARING,
   BODY_PREPARING,
-  BODY_VERIFIED,
   clickTab,
+  closeStopped,
+  confirmWindow,
   expectWindow,
   listLine,
   openAdd as openStaged,
   REASON_BEFORE,
   REASON_VERIFIED,
   start as startStaged,
+  stopVerified,
   TEXT,
   type Point,
 } from "./devices-sas-support.ts";
@@ -68,7 +69,7 @@ async function openAdd(page: Page): Promise<void> {
 
 async function startSas(page: Page): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（カメラなし）").fill(SID.toUpperCase());
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill(SID.toUpperCase());
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toBeVisible();
   return sheet;
@@ -180,7 +181,7 @@ for (const [label, device] of [
         sheet.getByText("10 分が過ぎました。最初からやり直してください。"),
       ).toBeVisible();
       await sheet.getByRole("button", { name: "照合画面を閉じる" }).click();
-      await expect(sheet.getByLabel("照合コード（カメラなし）")).toBeVisible();
+      await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toBeVisible();
 
       sheet = await startSas(page);
       await devicesHook(page, "sasCompare");
@@ -192,7 +193,7 @@ for (const [label, device] of [
       await expect(sheet).toHaveCount(0);
       // 閉じたら最初の段階に戻す（照合の画面も照合コードも残さない）。
       await openAdd(page);
-      await expect(addSheet(page).getByLabel("照合コード（カメラなし）")).toHaveValue("");
+      await expect(addSheet(page).getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
     });
   });
 }
@@ -246,7 +247,7 @@ const STAGES: {
     point: "V0",
     stage: "照合済み",
     verified: true,
-    explicit: "閉じる…",
+    explicit: "中止する",
     after: TEXT.absent,
     aborts: true,
   },
@@ -254,7 +255,7 @@ const STAGES: {
     point: "V2",
     stage: "完了待ち",
     verified: true,
-    explicit: "閉じる…",
+    explicit: "中止する",
     after: TEXT.peerActive,
     aborts: true,
   },
@@ -264,7 +265,7 @@ test.describe("段階ごとの閉じ方と文（S5b）", () => {
   test.use(iPhone);
 
   for (const row of STAGES) {
-    test(`${row.stage}（${row.point}）: 背景・引くは理由の一行、「×」・Esc・戻るは確かめの窓、${row.explicit ?? "「×」"}で実行して一覧の上に確かめた文`, async ({
+    test(`${row.stage}（${row.point}）: ${row.verified ? "閉じる手段なし（背景・引く・Esc・戻るは理由の一行だけ）、" : "背景・引くは理由の一行、「×」・Esc・戻るは確かめの窓、"}${row.explicit ?? "「×」"}で実行して一覧の上に確かめた文`, async ({
       page,
     }) => {
       await startStaged(page);
@@ -285,21 +286,44 @@ test.describe("段階ごとの閉じ方と文（S5b）", () => {
               ).completedCalls,
           )
           .toBe(1);
-      const title = row.verified ? "追加の途中で閉じますか？" : "照合を中止しますか？";
-      const body = row.verified
-        ? BODY_VERIFIED
-        : row.point === "P0"
-          ? BODY_PREPARING
-          : BODY_COMPARING;
-      const buttons: [string, string] = row.verified
-        ? ["シートに戻る", "閉じる"]
-        : ["照合を続ける", "中止して閉じる"];
-      const close = sheet
-        .getByRole("button", { name: row.verified ? "閉じる…" : "中止", exact: true })
-        .first();
+      if (row.verified) {
+        // 進行中（照合済み・完了待ち）は閉じない（docs/ui-sheets.md 4.1 の `lock`）: 閉じる手段を出さず、背景・引く・Esc・
+        // 戻る・アプリの中の遷移は理由の一行だけ（確かめの窓なし）。出口は「中止する」だけで、止めてもシートは閉じない。
+        await expect(sheet.locator(".sheet-close")).toHaveCount(0);
+        await expect(sheet.getByRole("button", { name: "閉じる…" })).toHaveCount(0);
+        await page.mouse.click(5, 5);
+        const status = sheet.getByRole("status").filter({ hasText: REASON_VERIFIED });
+        await expect(status).toBeVisible();
+        await dragDown(page, 140);
+        await expect(sheet).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(confirmWindow(page)).toHaveCount(0);
+        await expect(sheet).toBeVisible();
+        await page.goBack();
+        await expect(page).toHaveURL(/\/devices\?sheet=add$/u);
+        await expect(confirmWindow(page)).toHaveCount(0);
+        await expect(sheet).toBeVisible();
+        await expect(status).toBeVisible();
+        expect(await devicesLog(page)).toMatchObject({ sasCalls: 1, aborted: 0 });
+        expect(await sasPoint(page)).toBe(row.point);
+        await stopVerified(page);
+        await expect(sheet.getByText("追加の手順を止めました。")).toBeVisible();
+        await closeStopped(page);
+        await expect(listLine(page, row.after)).toBeVisible();
+        await expect(page.getByRole("main").getByText(row.after)).toHaveCount(1);
+        expect((await devicesLog(page)).aborted).toBe(1);
+        // 照合済みで止めたときは、照合の前の「中止しました」を言わない（L73・L99）。
+        await expect(listLine(page, TEXT.stopped)).toHaveCount(0);
+        expect(await sameDocument(page)).toBe(true);
+        return;
+      }
+      const title = "照合を中止しますか？";
+      const body = row.point === "P0" ? BODY_PREPARING : BODY_COMPARING;
+      const buttons: [string, string] = ["照合を続ける", "中止して閉じる"];
+      const close = sheet.getByRole("button", { name: "中止", exact: true }).first();
       // 背景・下に引く: 理由の一行だけ。
       await page.mouse.click(5, 5);
-      const reason = row.verified ? REASON_VERIFIED : REASON_BEFORE;
+      const reason = REASON_BEFORE;
       await expect(sheet.getByRole("status").filter({ hasText: reason })).toBeVisible();
       await dragDown(page, 140);
       await expect(sheet).toBeVisible();
@@ -339,7 +363,7 @@ test.describe("段階ごとの閉じ方と文（S5b）", () => {
     });
   }
 
-  test("照合済みで別のルートへ移るときは行き先の文。「シートに戻る」で留まり、「離れる」で止めて移る", async ({
+  test("照合済みで別のルートへ移ろうとしても、確かめの窓は出さず取り消して理由の一行だけを出す（閉じない）", async ({
     page,
   }) => {
     await startStaged(page);
@@ -347,14 +371,11 @@ test.describe("段階ごとの閉じ方と文（S5b）", () => {
     await begin(page);
     await advanceTo(page, "V0");
     await clickTab(page, "/history");
-    await expectWindow(page, "この画面を離れますか？", BODY_AWAY, ["シートに戻る", "離れる"]);
-    await stay(page, "シートに戻る");
+    await expect(confirmWindow(page)).toHaveCount(0);
+    await expect(sheet.getByRole("status").filter({ hasText: REASON_VERIFIED })).toBeVisible();
+    await expect(page).toHaveURL(/\/devices\?sheet=add$/u);
     await expect(sheet).toBeVisible();
     expect(await devicesLog(page)).toMatchObject({ aborted: 0 });
-    await clickTab(page, "/history");
-    await expectWindow(page, "この画面を離れますか？", BODY_AWAY, ["シートに戻る", "離れる"]);
-    await page.getByRole("alertdialog").getByRole("button", { name: "離れる" }).click();
-    await expect(page).toHaveURL(/\/history$/u);
     expect(await sameDocument(page)).toBe(true);
   });
 });

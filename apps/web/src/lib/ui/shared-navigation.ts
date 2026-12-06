@@ -214,6 +214,12 @@ export interface SharedApprovalWatchOptions {
   diagnostics?: Pick<WorkerDiagnostics, "local">;
   /** The screen that may navigate on its own. Home (`/`); the sheet harness passes its own page. */
   home?: (pathname: string) => boolean;
+  /**
+   * Every ready row in the banner's order (the first is the banner's link), called before the banner update whenever
+   * the list changes. The sheet's strip uses it to leave out the approval the connect sheet shows inline
+   * (docs/ui-sheets.md 4.5).
+   */
+  readyRows?: (ready: readonly SharedApprovalRow[]) => void;
 }
 
 type CheckTrigger = NonNullable<DiagnosticFields["trigger"]>;
@@ -257,6 +263,7 @@ export function watchSharedApprovals(
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
     home = isHome,
+    readyRows,
   }: SharedApprovalWatchOptions = {},
 ) {
   const { accountId, key, api } = account;
@@ -270,6 +277,7 @@ export function watchSharedApprovals(
   let retry = 5000;
   let readFailures = 0;
   let shownBanner: string | undefined;
+  let shownRows: string | undefined;
   // R1d-2: the ready job/fence pairs already found in this foreground interval. A hidden page ends the interval,
   // and a read that started in an earlier interval does not count as found.
   let interval = 0;
@@ -313,6 +321,12 @@ export function watchSharedApprovals(
   function showBanner(ready: readonly SharedApprovalRow[]): void {
     const first = ready[0];
     const url = first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline);
+    // The whole list goes first, so a banner update below already carries it (docs/ui-sheets.md 4.5).
+    const list = ready.map((row) => visitKey(row)).join(",");
+    if (list !== shownRows) {
+      shownRows = list;
+      readyRows?.(ready);
+    }
     // The same read again changes nothing on screen.
     const shown = `${ready.length}:${url ?? ""}:${first?.fence ?? ""}`;
     if (shown === shownBanner) return;

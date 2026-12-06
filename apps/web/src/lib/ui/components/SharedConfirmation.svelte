@@ -6,12 +6,11 @@
   import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
     approvalOutcome,
-    currentForm,
     listenForSharedChanges,
     matchesApproval,
     signatureExpired,
-    wakeApproval,
   } from "../shared-navigation.ts";
+  import { submitSharedChoice } from "../shared-choice.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   // B1: storage that never answers (docs in storage/stall.ts).
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
@@ -19,7 +18,6 @@
     EXPIRY_CLASSIFY_MS,
     READ_STALLED_NOTICE,
     SAVE_STALLED_NOTICE,
-    storageWatchdog,
     within,
   } from "../storage-stall.ts";
   import {
@@ -168,17 +166,16 @@
     // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
     try {
-      const observed = await approvalOutcome(account, job, diagnostics);
-      if (!currentForm(form, observed, account.api.now())) return;
-      const mailbox = new SharedMailbox(account.rt.db);
-      const saving = settleOnStall("mailbox-submit", (save) =>
-        mailbox.submit(form, selection, account.api.now(), save),
+      await submitSharedChoice(
+        account,
+        form,
+        selection,
+        () => {
+          saveStalled = false;
+          row = { ...form, phase: "submitted" };
+        },
+        diagnostics,
       );
-      if (await storageWatchdog(saving)) {
-        saveStalled = false;
-        row = { ...form, phase: "submitted" };
-        await wakeApproval({ type: "approval.resume", account: form.account, job });
-      }
     } catch (error) {
       // A stalled save has an unknown outcome. A retry is refused unless the row is still ready.
       if (isStorageStalled(error)) saveStalled = true;
