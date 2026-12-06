@@ -1,14 +1,7 @@
 import type { Connection } from "./connection.ts";
 import { connectionState } from "./connection-state.ts";
 import type { StoreName } from "./schema.ts";
-import {
-  isTimeout,
-  settleOp,
-  StorageStalledError,
-  trackTransaction,
-  type StallOp,
-} from "./stall.ts";
-import { backingConnection, writerState, type Writer } from "./writer-source.ts";
+import { backingConnection, type Writer } from "./writer-source.ts";
 
 type Body<T> = (
   tx: IDBTransaction,
@@ -35,13 +28,8 @@ function asError(error: unknown, fallback: string): Error {
  * A quota error at commit surfaces as the transaction's own
  * `QuotaExceededError` rejection. Readwrite transactions ask for strict
  * durability.
- *
- * B1: by default the promise settles only on the transaction's own events, so a signal only asks for
- * `tx.abort()`. With a signal marked by `interactiveSignal` (and a source that is not a Writer), the promise
- * also settles when the signal aborts: on a timeout it rejects at once with `StorageStalledError` and the
- * cached connection is dropped. A readwrite settled this way may still commit later.
  */
-// oxlint-disable-next-line eslint/max-lines-per-function, eslint/max-statements -- Transaction, cancellation and completion must share one lifetime.
+// oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
 export async function runTransaction<T>(
   source: Connection | Writer,
   stores: readonly StoreName[],
@@ -50,16 +38,8 @@ export async function runTransaction<T>(
   body: Body<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  // Writer-owned work keeps its ordering and revision checks: it never settles before its transaction.
-  const op = writerState(source) === undefined ? settleOp(signal) : undefined;
-  let db: IDBDatabase;
-  try {
-    db = await open(source, signal);
-    signal?.throwIfAborted();
-  } catch (error) {
-    throw op === undefined ? error : stalled(source, op, mode, error);
-  }
-  // oxlint-disable-next-line eslint/max-lines-per-function -- One executor owns the listeners of the transaction.
+  const db = await open(source, signal);
+  signal?.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     let tx: IDBTransaction;
     try {
@@ -71,7 +51,6 @@ export async function runTransaction<T>(
       reject(asError(error, "could not start a transaction"));
       return;
     }
-    const tracked = trackTransaction(stores, mode, op);
     let result = initial;
     let failure: Error | undefined;
     const fail = (error: unknown): void => {
@@ -83,19 +62,14 @@ export async function runTransaction<T>(
       }
     };
     const abort = (): void => {
-      tracked.aborting();
       fail(signal?.reason);
-      // The engine may never fire `abort` (B1): settle now. A late `complete` or `abort` changes nothing.
-      if (op !== undefined) reject(stalled(source, op, mode, signal?.reason));
     };
     signal?.addEventListener("abort", abort, { once: true });
     tx.addEventListener("complete", () => {
-      tracked.settled("complete");
       signal?.removeEventListener("abort", abort);
       resolve(result);
     });
     tx.addEventListener("abort", () => {
-      tracked.settled("abort");
       signal?.removeEventListener("abort", abort);
       reject(failure ?? tx.error ?? new DOMException("aborted", "AbortError"));
     });
@@ -111,18 +85,6 @@ export async function runTransaction<T>(
       fail(error);
     }
   });
-}
-
-/** A timeout of a marked call becomes `StorageStalledError` and drops the cached connection. */
-function stalled(
-  source: Connection | Writer,
-  op: StallOp,
-  mode: IDBTransactionMode,
-  reason: unknown,
-): Error {
-  if (!isTimeout(reason)) return asError(reason, "storage call aborted");
-  connectionState(backingConnection(source)).forget();
-  return new StorageStalledError(op, mode, { cause: reason });
 }
 
 async function open(source: Connection | Writer, signal?: AbortSignal): Promise<IDBDatabase> {

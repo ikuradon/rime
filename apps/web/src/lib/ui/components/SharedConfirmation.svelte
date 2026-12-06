@@ -13,7 +13,7 @@
   } from "../shared-navigation.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   // B1: storage that never answers (docs in storage/stall.ts).
-  import { interactiveSignal, isStorageStalled } from "../../storage/index.ts";
+  import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
   import { READ_STALLED_NOTICE, SAVE_STALLED_NOTICE, storageWatchdog } from "../storage-stall.ts";
   import {
     requestExpiredNotice,
@@ -83,7 +83,7 @@
       try {
         const outcome = await approvalOutcome(account, ids.job, diagnostics);
         const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
-          mailbox.read(ids, interactiveSignal("mailbox-read", signal.signal)),
+          settleOnStall("mailbox-read", (read) => mailbox.read(ids, read), signal.signal),
         );
         signal.signal.throwIfAborted();
         readStalled = false;
@@ -148,11 +148,8 @@
       const observed = await approvalOutcome(account, job, diagnostics);
       if (!currentForm(form, observed, account.api.now())) return;
       const mailbox = new SharedMailbox(account.rt.db);
-      const saving = mailbox.submit(
-        form,
-        selection,
-        account.api.now(),
-        interactiveSignal("mailbox-submit"),
+      const saving = settleOnStall("mailbox-submit", (save) =>
+        mailbox.submit(form, selection, account.api.now(), save),
       );
       if (await storageWatchdog(saving)) {
         row = { ...form, phase: "submitted" };

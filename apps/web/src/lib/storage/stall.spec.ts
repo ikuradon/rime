@@ -1,8 +1,10 @@
-// oxlint-disable eslint/max-lines-per-function -- each case sets up a stalled database and its observers
-/* oxlint-disable import/max-dependencies -- the transaction layer, the mailbox and the Writer over one stall */
-// B1 (t420 section 5 items 3 and 5): a transaction whose engine never fires complete/error/abort. A call marked
-// by `interactiveSignal` settles on its timeout with `StorageStalledError`; every other call, and every Writer
-// call whatever its signal, keeps settling only on the transaction's own events.
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case sets up a stalled database and its observers
+/* oxlint-disable import/max-dependencies -- the wrapper, the mailbox and the Writer over one stall */
+// B1 (t420 section 5 items 3 and 5): a transaction whose engine never fires complete/error/abort. A call wrapped
+// in `settleOnStall` settles on its timeout with `StorageStalledError`; `runTransaction` and every Writer-owned
+// write keep settling only on the transaction's own events (unchanged).
+import { globSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vite-plus/test";
 import type { JobOutcome } from "@rime/api-types";
 import { displayHash } from "../sync/shared-wire.ts";
@@ -10,8 +12,7 @@ import { write } from "./db.ts";
 import { STORES } from "./schema.ts";
 import { SharedMailbox } from "./shared-mailbox.ts";
 import {
-  interactiveSignal,
-  openTransactions,
+  settleOnStall,
   STALL_JOURNAL_MS,
   StorageStalledError,
   watchStalls,
@@ -55,6 +56,19 @@ function defined<T>(value: T | undefined): T {
   return value;
 }
 
+function isProduct(file: string): boolean {
+  return !file.endsWith(".spec.ts") && file !== "lib/storage/stall.ts";
+}
+
+/** Product files (under src/) that call the wrapper, besides its own module. */
+function wrapperUsers(): string[] {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  return globSync("**/*.{ts,svelte}", { cwd: root })
+    .filter((file) => isProduct(file))
+    .filter((file) => readFileSync(`${root}${file}`, "utf8").includes("settleOnStall("))
+    .toSorted();
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -92,38 +106,47 @@ function writerOn(connection: Connection): Writer {
   });
 }
 
-test("a marked call rejects with StorageStalledError on its timeout and drops the cached connection", async () => {
+test("a wrapped call rejects with StorageStalledError on its timeout; the transaction is still asked to abort", async () => {
   const db = tab(freshFactory());
-  const before = await rawDb(db);
+  await rawDb(db);
   stall = stallTransactions("never");
   const started = performance.now();
-  const error: unknown = await putMeta(
-    db,
-    interactiveSignal("mailbox-submit", undefined, 100),
+  const error: unknown = await settleOnStall(
+    "mailbox-submit",
+    (signal) => putMeta(db, signal),
+    undefined,
+    100,
   ).catch((reason: unknown) => reason);
   expect(error).toBeInstanceOf(StorageStalledError);
   expect(error).toMatchObject({ op: "mailbox-submit", mode: "readwrite" });
   expect(performance.now() - started).toBeLessThan(1000);
-  // The transaction was still asked to abort.
   expect(stall.aborts).toBe(1);
-  // The next call opens a new native connection.
-  expect(await rawDb(db)).not.toBe(before);
 });
 
-test("an aborted owner settles a marked call at once with its own reason", async () => {
+test("an aborted owner settles a wrapped call at once with its own reason", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
   stall = stallTransactions("never");
   const owner = new AbortController();
-  const call = putMeta(db, interactiveSignal("mailbox-read", owner.signal, 60_000));
-  // Abort once the transaction exists (before, the open itself would reject).
+  const call = settleOnStall("mailbox-read", (signal) => putMeta(db, signal), owner.signal, 60_000);
+  // Abort once the transaction exists.
   await expect.poll(() => stall?.stalled).toBe(1);
   owner.abort(new DOMException("left", "AbortError"));
   await expect(call).rejects.toMatchObject({ name: "AbortError" });
   expect(stall.aborts).toBe(1);
 });
 
-test("without the mark the same stall still never settles (the default is unchanged)", async () => {
+test("a wrapped call that answers in time settles with its own value or error", async () => {
+  const db = tab(freshFactory());
+  await expect(settleOnStall("mailbox-submit", (signal) => putMeta(db, signal))).resolves.toBe(
+    "written",
+  );
+  await expect(
+    settleOnStall("mailbox-read", () => Promise.reject(new TypeError("bad row"))),
+  ).rejects.toThrow("bad row");
+});
+
+test("without the wrapper the same stall still never settles (runTransaction is unchanged)", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
   stall = stallTransactions("never");
@@ -133,12 +156,11 @@ test("without the mark the same stall still never settles (the default is unchan
   expect(stall.aborts).toBe(1);
 });
 
-test("a Writer-owned write never settles early, even with a marked signal", async () => {
+test("a Writer-owned write keeps settling only on its transaction while wrapped calls settle", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
   const writer = writerOn(db);
   stall = stallTransactions("never");
-  const direct = putMeta(writer, interactiveSignal("mailbox-submit", undefined, 100));
   const owned = write(
     writer,
     "operation",
@@ -146,31 +168,59 @@ test("a Writer-owned write never settles early, even with a marked signal", asyn
     (tx) => {
       tx.objectStore(STORES.ops).put({}, "b1-op");
     },
-    interactiveSignal("mailbox-submit", undefined, 100),
+    AbortSignal.timeout(100),
   );
-  direct.catch(() => {});
   owned.catch(() => {});
-  expect(await within(direct, 500)).toBe(PENDING);
-  expect(await within(owned, 100)).toBe(PENDING);
-  expect(stall.aborts).toBeGreaterThanOrEqual(2);
+  await expect(
+    settleOnStall("mailbox-submit", (signal) => putMeta(db, signal), undefined, 100),
+  ).rejects.toBeInstanceOf(StorageStalledError);
+  expect(await within(owned, 400)).toBe(PENDING);
+});
+
+test("only the page's interactive call sites use the wrapper, never a Writer-owned path", () => {
+  expect(wrapperUsers()).toEqual([
+    "lib/storage/diagnostics.ts",
+    "lib/ui/components/SharedConfirmation.svelte",
+    "lib/ui/shared-navigation.ts",
+  ]);
+  // The transaction layer and every Writer path stay as they were.
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  for (const file of [
+    "transaction.ts",
+    "db.ts",
+    "ownership.ts",
+    "writer-source.ts",
+    "job-writer.ts",
+  ])
+    expect(readFileSync(`${root}lib/storage/${file}`, "utf8")).not.toMatch(
+      /settleOnStall|stall\.ts/u,
+    );
 });
 
 test("a late commit after the timeout lands, and the call stays rejected (unknown outcome)", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
-  const open = openTransactions();
   stall = stallTransactions("late");
-  const call = putMeta(db, interactiveSignal("mailbox-submit", undefined, 100));
+  const running: Promise<string>[] = [];
+  const call = settleOnStall(
+    "mailbox-submit",
+    (signal) => {
+      const work = putMeta(db, signal);
+      running.push(work);
+      return work;
+    },
+    undefined,
+    100,
+  );
   await expect(call).rejects.toBeInstanceOf(StorageStalledError);
   // The engine committed what the caller gave up on.
   await expect.poll(() => rawGet(db, STORES.meta, "b1-probe")).toBe("value");
-  expect(openTransactions()).toBe(open + 1);
   stall.release();
-  expect(openTransactions()).toBe(open);
+  await expect(defined(running[0])).resolves.toBe("written");
   await expect(call).rejects.toBeInstanceOf(StorageStalledError);
 });
 
-test("a marked current-device read keeps settling inside the mailbox submit", async () => {
+test("the mailbox submit and list settle when every transaction stalls", async () => {
   const db = tab(freshFactory());
   const account = hex(1);
   const device = hex(2);
@@ -204,23 +254,28 @@ test("a marked current-device read keeps settling inside the mailbox submit", as
   );
   const mailbox = new SharedMailbox(db);
   const form = defined(await mailbox.read({ account, device, job }));
-  // Every transaction stalls, so the first one (the current-device read) is the one that must settle.
+  // Every transaction stalls, so the first one (the current-device read) already hangs.
   stall = stallTransactions("never", () => true);
   await expect(
-    mailbox.submit(
-      form,
-      { action: "deny" },
-      Date.now(),
-      interactiveSignal("mailbox-submit", undefined, 100),
+    settleOnStall(
+      "mailbox-submit",
+      (signal) => mailbox.submit(form, { action: "deny" }, Date.now(), signal),
+      undefined,
+      100,
     ),
   ).rejects.toBeInstanceOf(StorageStalledError);
   await expect(
-    mailbox.list(account, device, interactiveSignal("mailbox-list", undefined, 100)),
+    settleOnStall(
+      "mailbox-list",
+      (signal) => mailbox.list(account, device, signal),
+      undefined,
+      100,
+    ),
   ).rejects.toBeInstanceOf(StorageStalledError);
 });
 
 test(
-  "the journal receives a transaction unsettled after 3 s, and its late settling",
+  "the journal receives a wrapped call unsettled after 3 s, and its late settling",
   { timeout: 15_000 },
   async () => {
     const db = tab(freshFactory());
@@ -236,18 +291,23 @@ test(
       },
     });
     stall = stallTransactions("late");
-    const call = putMeta(db, interactiveSignal("mailbox-submit", undefined, 100));
+    const call = settleOnStall("mailbox-submit", (signal) => putMeta(db, signal), undefined, 100);
     await expect(call).rejects.toBeInstanceOf(StorageStalledError);
     expect(unsettled).toEqual([]);
     await sleep(STALL_JOURNAL_MS + 300);
     expect(unsettled).toEqual([
-      expect.objectContaining({ op: "mailbox-submit", mode: "readwrite", stores: ["meta"] }),
+      expect.objectContaining({
+        op: "mailbox-submit",
+        mode: "readwrite",
+        stores: ["meta", "device_accounts", "device_keys", "approval_mailbox", "permission_log"],
+      }),
     ]);
     const record = defined(unsettled[0]);
     expect(record.abortAt).toBeGreaterThanOrEqual(record.startedAt);
     expect(settled).toEqual([]);
     stall.release();
-    expect(settled).toEqual([expect.objectContaining({ id: record.id, result: "complete" })]);
+    await expect.poll(() => settled.length).toBe(1);
+    expect(settled).toEqual([expect.objectContaining({ id: record.id, result: "ok" })]);
     expect(settled[0]?.settledAt).toBeGreaterThanOrEqual(record.startedAt);
   },
 );

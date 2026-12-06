@@ -24,7 +24,7 @@ export interface StallJournalEntry extends StallRecord {
   copied?: true;
 }
 
-const ops: ReadonlySet<string> = new Set([...STALL_OPS, "other"]);
+const ops: ReadonlySet<string> = new Set(STALL_OPS);
 const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
 
 function time(value: unknown): value is number {
@@ -60,7 +60,7 @@ function entryFrom(value: unknown): StallJournalEntry | undefined {
     startedAt,
     ...(time(abortAt) && { abortAt }),
     ...(time(settledAt) && { settledAt }),
-    ...((result === "complete" || result === "abort") && { result }),
+    ...((result === "ok" || result === "failed") && { result }),
     ...(time(count) && count > 1 && { count }),
     ...(time(lastStartedAt) && { lastStartedAt }),
     ...(copied === true && { copied }),
@@ -137,7 +137,7 @@ export function stallRow(entry: StallJournalEntry) {
     stores: stores.join("+"),
     ...(abortAt !== undefined && { abortMs: abortAt - startedAt }),
     ...(settledAt !== undefined && { durationMs: settledAt - startedAt }),
-    result: result === undefined ? "timeout" : result === "complete" ? "ok" : "failed",
+    result: result ?? "timeout",
   });
 }
 

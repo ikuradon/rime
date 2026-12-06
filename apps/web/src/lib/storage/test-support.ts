@@ -40,7 +40,6 @@ export function mockConnection(open: () => Promise<IDBDatabase>): Connection {
   installConnection(connection, {
     open,
     close: () => {},
-    forget: () => {},
     lifetime: () => new AbortController().signal,
   });
   return connection;

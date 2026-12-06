@@ -181,9 +181,8 @@ export type { DiagnosticProbeVariant } from "./diagnostics.ts";
 export type { DiagnosticFailureDetails, DiagnosticFailureSummary } from "./diagnostic-failures.ts";
 export {
   INTERACTIVE_STORAGE_MS,
-  interactiveSignal,
   isStorageStalled,
-  openTransactions,
+  settleOnStall,
   StorageStalledError,
 } from "./stall.ts";
 export {

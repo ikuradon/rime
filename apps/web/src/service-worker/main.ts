@@ -32,7 +32,6 @@ import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-r
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { Connection } from "../lib/storage/connection.ts";
-import { openTransactions } from "../lib/storage/index.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
@@ -265,8 +264,8 @@ export function start(): void {
   }
 
   /**
-   * B1 diagnostics: a `push-done` row after everything this push waits on has settled and the ring is flushed,
-   * with the count of this SW global's open transactions. A missing row next to a stall points at this push.
+   * B1 diagnostics: a `push-done` row after everything this push waits on has settled, with the count of this SW
+   * global's ring writes that are still pending. A missing row next to a stall points at this push.
    * The push work extends the event through `lifetime`, which records every promise (keep-alives included).
    */
   function trackPush(
@@ -290,10 +289,9 @@ export function start(): void {
             // oxlint-disable-next-line eslint/no-await-in-loop -- waitUntil can add promises while these settle
             await Promise.allSettled(batch);
           }
-          await diagnostics.flush();
           diagnostics.local("push-done", {
             attempt,
-            count: openTransactions(),
+            count: diagnostics.pendingWrites(),
             durationMs: Math.max(0, Date.now() - at),
             run,
           });

@@ -3,7 +3,7 @@
 // journal of unsettled transactions lives in localStorage and is copied into the ring once on the next start.
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { WorkerDiagnostics } from "./diagnostics.ts";
-import { interactiveSignal, STALL_JOURNAL_MS, StorageStalledError } from "./stall.ts";
+import { settleOnStall, STALL_JOURNAL_MS, StorageStalledError } from "./stall.ts";
 import { readStallJournal, STALL_JOURNAL_KEY, startStallJournal } from "./stall-journal.ts";
 import { STORES } from "./schema.ts";
 import { runTransaction } from "./transaction.ts";
@@ -100,15 +100,21 @@ test(
     stops.push(startStallJournal(doc, new WorkerDiagnostics(db)));
     stall = stallTransactions("late");
     const save = () =>
-      runTransaction(
-        db,
-        [STORES.meta, STORES.approvalMailbox],
-        "readwrite",
+      settleOnStall(
+        "diagnostics-write",
+        (signal) =>
+          runTransaction(
+            db,
+            [STORES.workerDiagnostics],
+            "readwrite",
+            undefined,
+            (tx) => {
+              tx.objectStore(STORES.workerDiagnostics).put("value", "b1-probe");
+            },
+            signal,
+          ),
         undefined,
-        (tx) => {
-          tx.objectStore(STORES.meta).put("value", "b1-probe");
-        },
-        interactiveSignal("mailbox-submit", undefined, 100),
+        100,
       );
     // Two of the same kind: the journal keeps the first and counts the second.
     await expect(save()).rejects.toBeInstanceOf(StorageStalledError);
@@ -120,9 +126,9 @@ test(
     expect(journal).toMatchObject([
       {
         doc,
-        op: "mailbox-submit",
+        op: "diagnostics-write",
         mode: "readwrite",
-        stores: ["meta", "approval_mailbox"],
+        stores: ["worker_diagnostics"],
         count: 2,
       },
     ]);
@@ -131,8 +137,9 @@ test(
     expect(entry.abortAt).toBeGreaterThanOrEqual(entry.startedAt);
     expect(entry.settledAt).toBeUndefined();
     stall.release();
+    await expect.poll(() => readStallJournal()[0]?.result).toBe("ok");
     const settled = defined(readStallJournal()[0]);
-    expect(settled).toMatchObject({ ...entry, result: "complete" });
+    expect(settled).toMatchObject({ ...entry, result: "ok" });
     expect(settled.settledAt).toBeGreaterThanOrEqual(entry.startedAt);
   },
 );

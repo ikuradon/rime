@@ -140,21 +140,3 @@ test("a late commit leaves the form submitted, and a second decision is not save
   expect((await mailbox.read(ids))?.selection).toEqual({ action: "deny" });
   expect(mocks.wake).not.toHaveBeenCalled();
 });
-
-test(
-  "the UI watchdog frees the buttons when a save escapes the transaction layer",
-  { timeout: 15_000 },
-  async () => {
-    await setup();
-    const reject = await screen.findByRole("button", { name: "拒否" });
-    // A promise that never settles, whatever its signal (not a transaction at all).
-    vi.spyOn(SharedMailbox.prototype, "submit").mockReturnValue(new Promise(() => {}));
-    const started = performance.now();
-    await userEvent.setup().click(reject);
-    expect(buttons().every((button) => button.disabled)).toBe(true);
-    const alert = await screen.findByRole("alert", {}, { timeout: SUBMIT_WATCHDOG_MS + 2000 });
-    expect(performance.now() - started).toBeGreaterThanOrEqual(SUBMIT_WATCHDOG_MS - 50);
-    expect(alert.textContent).toBe(SAVE_STALLED_NOTICE);
-    expect(buttons().every((button) => !button.disabled)).toBe(true);
-  },
-);

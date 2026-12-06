@@ -61,8 +61,8 @@ const triggers = [
 ] as const;
 const states = ["visible", "hidden"] as const;
 const surfaces = ["banner", "sheet"] as const;
-/** B1: the interactive path of an unsettled transaction, or `other` for any other transaction. */
-const ops = [...STALL_OPS, "other"] as const;
+/** B1: the interactive storage call that did not settle in time. */
+const ops = STALL_OPS;
 const modes = ["readonly", "readwrite"] as const;
 const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
 

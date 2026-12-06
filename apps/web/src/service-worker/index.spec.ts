@@ -646,7 +646,7 @@ function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
 
 describe("push-done (B1 diagnostics)", () => {
   it.each([undefined, "2"])(
-    "ends each push with a push-done row after its other rows, with the open transaction count (%s)",
+    "ends each push with a push-done row after its other rows, with the count of pending ring writes (%s)",
     async (protocol) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
       vi.resetModules();

@@ -41,31 +41,37 @@ const eventName = /^[a-z0-9-]{1,48}$/u;
 
 let unpersisted: DiagnosticFailureSummary = { count: 0 };
 
+/** How a storage call is bounded: the page settles on its timeout (`settleOnStall`), the SW does not. */
+export type Bounded = <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+const plain: Bounded = (work) => work(AbortSignal.timeout(2000));
+
 export async function readDiagnosticFailures(db: Connection): Promise<number> {
-  const { persisted } = await readDiagnosticFailureDetails(db, AbortSignal.timeout(2000));
+  const { persisted } = await readDiagnosticFailureDetails(db, plain);
   return (persisted?.count ?? 0) + unpersisted.count;
 }
 
 export async function readDiagnosticFailureDetails(
   db: Connection,
-  signal: AbortSignal,
+  bounded: Bounded,
 ): Promise<DiagnosticFailureDetails> {
   let persisted: DiagnosticFailureSummary | undefined;
   try {
-    persisted = await transact<DiagnosticFailureSummary>(
-      db,
-      [STORES.workerDiagnostics],
-      "readonly",
-      { count: 0 },
-      (tx, done) => {
-        onSuccess<unknown>(
-          tx.objectStore(STORES.workerDiagnostics).get("write-failures"),
-          (value) => {
-            done(failureSummary(value));
-          },
-        );
-      },
-      signal,
+    persisted = await bounded((signal) =>
+      transact<DiagnosticFailureSummary>(
+        db,
+        [STORES.workerDiagnostics],
+        "readonly",
+        { count: 0 },
+        (tx, done) => {
+          onSuccess<unknown>(
+            tx.objectStore(STORES.workerDiagnostics).get("write-failures"),
+            (value) => {
+              done(failureSummary(value));
+            },
+          );
+        },
+        signal,
+      ),
     );
   } catch {
     // Unreadable: the caller says so instead of showing 0.
@@ -76,24 +82,26 @@ export async function readDiagnosticFailureDetails(
 export async function recordDiagnosticFailure(
   db: Connection,
   failure: { event: string; error: unknown },
-  signal: AbortSignal,
+  bounded: Bounded,
 ): Promise<void> {
   const at = Date.now();
   const event = eventName.test(failure.event) ? failure.event : undefined;
   const error = errorName(failure.error);
   try {
     // Attempt a separate transaction so the failed ring write cannot roll back the counter.
-    await write(
-      db,
-      "diagnostics",
-      undefined,
-      (tx) => {
-        const store = tx.objectStore(STORES.workerDiagnostics);
-        onSuccess<unknown>(store.get("write-failures"), (value) => {
-          store.put(add(failureSummary(value), at, event, error), "write-failures");
-        });
-      },
-      signal,
+    await bounded((signal) =>
+      write(
+        db,
+        "diagnostics",
+        undefined,
+        (tx) => {
+          const store = tx.objectStore(STORES.workerDiagnostics);
+          onSuccess<unknown>(store.get("write-failures"), (value) => {
+            store.put(add(failureSummary(value), at, event, error), "write-failures");
+          });
+        },
+        signal,
+      ),
     );
   } catch {
     unpersisted = add(unpersisted, at, event, error);

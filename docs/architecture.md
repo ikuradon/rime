@@ -387,11 +387,26 @@ Web Push の購読や他端末の失効要求はサーバへの操作で、上�
 - 診断 probe を有効にしたビルドの画面の probe
   （`probe-reserved`、`probe-showing`、`probe-shown`、`probe-show-failed`、`probe-close`、`probe-close-missing`、
   `probe-close-failed`、`probe-landed`）。
+- `storage-stalled`（B1）。処理の名前（固定値）、取引の種類、ストア名、abort までと終わるまでの時間、結果の分類、
+  文書の ID と畳んだ件数だけを保存する。
 
-`push-windows`、`click-windows`、`notification-issued`、`notification-tapped`、`probe-received` と
+`push-windows`、`click-windows`、`notification-issued`、`notification-tapped`、`probe-received`、`push-done` と
 `probe-declarative-*` は SW の書き込みに限る。診断には任意の URL・本文・例外文字列・資格情報を保存しない。
 許可されないイベントと、時刻が安全な非負の整数でない行は保存入口で拒否する。
-リングへの追記の失敗件数は同じストアの別トランザクションで集計する。
+リングへの追記の失敗件数は同じストアの別トランザクションで集計する。件数に加えて、最初と最後の時刻、書けなかった行の
+イベント名、エラーの名前（許可リストの固定値か `other`）を持つ。その集計も書けなかった失敗は、その実行の場のメモリに同じ形で持つ。
+
+**応答しない取引（B1）。** iOS のホーム画面のアプリでは、取引が complete・error・abort のどれも出さないことがある。
+`runTransaction` はイベントでだけ終わり、signal は `tx.abort()` を求めるだけなので、そのままでは Promise が終わらない。
+ページの操作の経路だけ、`settleOnStall`（`storage/stall.ts`）で呼び出しを 2 秒の時間切れと競わせ、時間切れなら
+`StorageStalledError` ですぐに終える（取引には今までどおり signal で abort を求める）。使うのは確認ページの判断の保存と
+読み直し、承認の見張りの読み取り、ページの診断の読み書きだけで、Writer の書き込み・SW の処理・取引の層（同期の検証の
+閉包にあるファイル）は変えない。時間切れの readwrite は後から書かれることがあるので、結果は不明として扱い、画面は
+「保存できたかは確認できていません」と言う（判断の保存し直しは、行が `ready` のときだけ受け付ける）。
+診断の範囲もこの経路に限る。ページは `settleOnStall` の呼び出しのうち始めて 3 秒たっても終わらないものだけを
+localStorage に控え（同じ文書・同じ種類は最初の一件に数えて畳む）、次の起動で前の文書の分を一度だけ `storage-stalled` として
+リングへ写す。Writer やその他の取引は控えない。SW の `push-done` は、push の終わりにまだ終わっていないリングへの書き込みの数を
+持つ（全取引の数ではない）。キャッシュした接続は捨てない（新しい接続でも同じだったため）。
 
 ### 3.3 競合、終了と引継ぎ
 

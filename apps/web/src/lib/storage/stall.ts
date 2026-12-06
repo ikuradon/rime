@@ -1,42 +1,66 @@
 /**
  * B1: an IndexedDB transaction that never settles (no `complete`, `error` or `abort`, even after
- * `tx.abort()`), as in the installed iOS PWA. Two tools live here:
+ * `tx.abort()`), as in the installed iOS PWA. `runTransaction` settles only on those events, so a timeout
+ * signal there only asks for `tx.abort()`.
  *
- * - An opt-in mark on an `AbortSignal` (`interactiveSignal`). A transaction run with a marked signal settles
- *   when the signal aborts: on its timeout it rejects at once with `StorageStalledError` (it still calls
- *   `tx.abort()`), and the cached connection is dropped. Only the page's interactive paths mark their signal
- *   (the confirmation's mailbox submit/read, the approval watcher's reads, the page's diagnostics). A Writer
- *   (registration) source never settles early, whatever its signal.
- * - A count of open transactions in this realm, and an optional journal of the transactions still unsettled
- *   `STALL_JOURNAL_MS` after they started. The page journals into localStorage (another backend), so a stall
- *   can be shown and copied into the ring later.
+ * `settleOnStall` races one interactive storage call of the page against its timeout: the call gets the signal
+ * (so the transaction is still asked to abort, as before), and the returned promise rejects at once with
+ * `StorageStalledError` when the timeout fires, whether or not the engine ever answers. It is used only at the
+ * page's interactive call sites (the confirmation's mailbox submit and read, the approval watcher's reads, the
+ * page's diagnostics). Writer-owned writes and everything else keep settling only on their transaction's events.
+ *
+ * This module and its callers stay outside the sync-rules validation closure (the storage files reachable from
+ * `lib/sync`): the transaction layer itself is unchanged.
  *
  * A readwrite that settled early has an **unknown** outcome: the engine may still commit it. Callers must say
  * that saving could not be confirmed, never that nothing was saved.
+ *
+ * A call still unsettled `STALL_JOURNAL_MS` after it started is given to the journal sink, if one is installed
+ * (the page journals into localStorage). Only the calls made through `settleOnStall` are journaled.
  */
-import type { StoreName } from "./schema.ts";
+import { STORES, type StoreName } from "./schema.ts";
 
-/** The interactive paths that may settle on their timeout. Names are code constants, safe for diagnostics. */
+/** The interactive calls that settle on their timeout, with the scope of their transactions. */
+const STALL_SCOPES = {
+  "mailbox-submit": {
+    mode: "readwrite",
+    stores: [
+      STORES.meta,
+      STORES.deviceAccounts,
+      STORES.deviceKeys,
+      STORES.approvalMailbox,
+      STORES.permissionLog,
+    ],
+  },
+  "mailbox-read": { mode: "readonly", stores: [STORES.approvalMailbox] },
+  "mailbox-list": { mode: "readonly", stores: [STORES.approvalMailbox] },
+  "diagnostics-read": { mode: "readonly", stores: [STORES.workerDiagnostics] },
+  "diagnostics-write": { mode: "readwrite", stores: [STORES.workerDiagnostics] },
+} as const satisfies Record<
+  string,
+  { mode: "readonly" | "readwrite"; stores: readonly StoreName[] }
+>;
+export type StallOp = keyof typeof STALL_SCOPES;
+/** Names are code constants, safe for diagnostics. */
 export const STALL_OPS = [
   "mailbox-submit",
   "mailbox-read",
   "mailbox-list",
   "diagnostics-read",
   "diagnostics-write",
-] as const;
-export type StallOp = (typeof STALL_OPS)[number];
+] as const satisfies readonly StallOp[];
 
 /** The timeout of one interactive storage call (unchanged from the timeouts these paths used before). */
 export const INTERACTIVE_STORAGE_MS = 2000;
-/** A transaction still unsettled this long after it started goes into the journal. */
+/** A call still unsettled this long after it started goes into the journal. */
 export const STALL_JOURNAL_MS = 3000;
 
-/** A marked storage call did not settle within its timeout. For a readwrite the outcome is unknown. */
+/** An interactive storage call did not settle within its timeout. For a readwrite the outcome is unknown. */
 export class StorageStalledError extends Error {
   override readonly name = "StorageStalledError";
   constructor(
     readonly op: StallOp,
-    readonly mode: IDBTransactionMode,
+    readonly mode: "readonly" | "readwrite",
     options?: ErrorOptions,
   ) {
     super(`storage did not settle in time (${op}, ${mode})`, options);
@@ -47,93 +71,101 @@ export function isStorageStalled(error: unknown): error is StorageStalledError {
   return error instanceof StorageStalledError;
 }
 
-const marks = new WeakMap<AbortSignal, StallOp>();
+function asError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new DOMException("aborted", "AbortError");
+}
 
 /**
- * A signal that aborts after `ms` (reason `TimeoutError`) or when `owner` aborts (its reason), marked so that
- * the storage calls given it settle when it aborts. Built without `AbortSignal.any`, which older Safari lacks.
+ * Run `work` with a signal that aborts after `ms` (reason `TimeoutError`) or when `owner` aborts (its reason).
+ * The result settles with `work`, or at once when that signal aborts: with `StorageStalledError` on the timeout,
+ * with the owner's reason otherwise. `work` keeps running either way. Built without `AbortSignal.any`, which
+ * older Safari lacks.
  */
-export function interactiveSignal(
+// oxlint-disable-next-line eslint/max-lines-per-function -- one lifetime owns the timer, the owner and the race
+export function settleOnStall<T>(
   op: StallOp,
+  work: (signal: AbortSignal) => Promise<T>,
   owner?: AbortSignal,
   ms = INTERACTIVE_STORAGE_MS,
-): AbortSignal {
+): Promise<T> {
+  const { mode } = STALL_SCOPES[op];
   const control = new AbortController();
   const follow = (): void => {
-    clearTimeout(timer);
     control.abort(owner?.reason);
   };
   const timer = setTimeout(() => {
-    owner?.removeEventListener("abort", follow);
     control.abort(new DOMException("storage timed out", "TimeoutError"));
   }, ms);
-  if (owner?.aborted === true) follow();
-  else owner?.addEventListener("abort", follow, { once: true });
-  marks.set(control.signal, op);
-  return control.signal;
-}
-
-/** The op a signal was marked with, if any. */
-export function settleOp(signal: AbortSignal | undefined): StallOp | undefined {
-  return signal === undefined ? undefined : marks.get(signal);
-}
-
-/** Keep the mark of `from` on a signal derived from it (`to` aborts whenever `from` does). */
-export function carrySettle(from: AbortSignal, to: AbortSignal): AbortSignal {
-  const op = marks.get(from);
-  if (op !== undefined) marks.set(to, op);
-  return to;
-}
-
-export function isTimeout(reason: unknown): boolean {
-  return reason instanceof DOMException && reason.name === "TimeoutError";
+  const tracked = track(op);
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => {
+      clearTimeout(timer);
+      owner?.removeEventListener("abort", follow);
+      control.signal.removeEventListener("abort", aborted);
+    };
+    function aborted(): void {
+      tracked.aborting();
+      stop();
+      const reason: unknown = control.signal.reason;
+      reject(
+        reason instanceof DOMException && reason.name === "TimeoutError"
+          ? new StorageStalledError(op, mode, { cause: reason })
+          : asError(reason),
+      );
+    }
+    control.signal.addEventListener("abort", aborted, { once: true });
+    if (owner?.aborted === true) follow();
+    else owner?.addEventListener("abort", follow, { once: true });
+    void (async () => {
+      try {
+        const value = await work(control.signal);
+        tracked.settled("ok");
+        stop();
+        resolve(value);
+      } catch (error) {
+        tracked.settled("failed");
+        stop();
+        reject(asError(error));
+      }
+    })();
+  });
 }
 
 export interface StallRecord {
   /** Random ID of this record. */
   id: string;
-  op: StallOp | "other";
+  op: StallOp;
   stores: StoreName[];
-  mode: IDBTransactionMode;
+  mode: "readonly" | "readwrite";
   startedAt: number;
-  /** When the signal asked the transaction to abort. */
+  /** When the timeout (or the owner) asked the call to stop. */
   abortAt?: number;
-  /** When the transaction finally fired `complete` or `abort`. */
+  /** When the call finally settled. */
   settledAt?: number;
-  result?: "complete" | "abort";
+  result?: "ok" | "failed";
 }
 
 export interface StallSink {
-  /** The transaction is still unsettled `STALL_JOURNAL_MS` after it started. */
+  /** The call is still unsettled `STALL_JOURNAL_MS` after it started. */
   unsettled(record: StallRecord): void;
-  /** A transaction given to `unsettled` settled after all. */
+  /** A call given to `unsettled` settled after all. */
   settled(record: StallRecord): void;
 }
 
 let sink: StallSink | undefined;
-let open = 0;
 
-/** Journal unsettled transactions of this realm into `next` (or stop without it). */
+/** Journal the unsettled interactive calls of this realm into `next` (or stop without it). */
 export function watchStalls(next?: StallSink): void {
   sink = next;
 }
 
-/** Transactions of this realm that were created and have not fired `complete` or `abort` yet. */
-export function openTransactions(): number {
-  return open;
-}
-
-export interface TrackedTransaction {
+interface Tracked {
   aborting(): void;
-  settled(result: "complete" | "abort"): void;
+  settled(result: "ok" | "failed"): void;
 }
 
-export function trackTransaction(
-  stores: readonly StoreName[],
-  mode: IDBTransactionMode,
-  op: StallOp | undefined,
-): TrackedTransaction {
-  open += 1;
+function track(op: StallOp): Tracked {
+  const { mode, stores } = STALL_SCOPES[op];
   const watching = sink;
   const startedAt = Date.now();
   let abortAt: number | undefined;
@@ -146,7 +178,7 @@ export function trackTransaction(
           if (done) return;
           const record: StallRecord = {
             id: crypto.randomUUID(),
-            op: op ?? "other",
+            op,
             stores: [...stores],
             mode,
             startedAt,
@@ -164,7 +196,6 @@ export function trackTransaction(
     settled(result) {
       if (done) return;
       done = true;
-      open -= 1;
       clearTimeout(timer);
       if (reported === undefined) return;
       const record = { ...reported, ...(abortAt !== undefined && { abortAt }) };
@@ -175,7 +206,7 @@ export function trackTransaction(
   };
 }
 
-/** Diagnostics only: a failing sink never changes the transaction. */
+/** Diagnostics only: a failing sink never changes the call. */
 function report(write: () => void): void {
   try {
     write();

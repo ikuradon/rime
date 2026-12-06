@@ -1,4 +1,3 @@
-// oxlint-disable import/max-dependencies -- the current-device reads also carry the B1 settle mark
 import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { onSuccess, transact, type DbSource } from "./db.ts";
@@ -7,7 +6,6 @@ import { readPairingIdentity, type PairingIdentity } from "./pairing.ts";
 import { isDeviceAccountRecord, row } from "./records.ts";
 import { readRecoveryReservation } from "./recipient-reservation.ts";
 import { STORES } from "./schema.ts";
-import { carrySettle } from "./stall.ts";
 import { backingConnection } from "./writer-source.ts";
 import { either } from "../worker/transport.ts";
 
@@ -145,8 +143,7 @@ function captureCurrent<T>(
         capture(tx, frozen, done);
       });
     },
-    // An interactive call (B1) keeps settling on its timeout through the combined signal.
-    signal === undefined ? lifetime : carrySettle(signal, either(lifetime, signal)),
+    signal === undefined ? lifetime : either(lifetime, signal),
   );
 }
 

@@ -11,7 +11,7 @@ import {
   recordDiagnosticFailure,
   type DiagnosticFailureDetails,
 } from "./diagnostic-failures.ts";
-import { interactiveSignal, type StallOp } from "./stall.ts";
+import { settleOnStall, type StallOp } from "./stall.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
 import { isF2ProbeVariant, type F2ProbeVariant } from "./notification-probe.ts";
 
@@ -276,10 +276,8 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
     const pending = this.write(entry).catch((error: unknown) =>
-      recordDiagnosticFailure(
-        this.db,
-        { event: entry.event, error },
-        this.signal("diagnostics-write"),
+      recordDiagnosticFailure(this.db, { event: entry.event, error }, (work) =>
+        this.bounded("diagnostics-write", work),
       ),
     );
     this.writes.add(pending);
@@ -293,17 +291,19 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   }
 
   read(): Promise<Diagnostic[]> {
-    return transact<Diagnostic[]>(
-      this.db,
-      [STORES.workerDiagnostics],
-      "readonly",
-      [],
-      (tx, done) => {
-        onSuccess<unknown>(tx.objectStore(STORES.workerDiagnostics).get("events"), (value) => {
-          done(eventsFromStore(value));
-        });
-      },
-      this.signal("diagnostics-read"),
+    return this.bounded("diagnostics-read", (signal) =>
+      transact<Diagnostic[]>(
+        this.db,
+        [STORES.workerDiagnostics],
+        "readonly",
+        [],
+        (tx, done) => {
+          onSuccess<unknown>(tx.objectStore(STORES.workerDiagnostics).get("events"), (value) => {
+            done(eventsFromStore(value));
+          });
+        },
+        signal,
+      ),
     );
   }
 
@@ -313,26 +313,36 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
 
   /** The failed ring writes with their first and last time and the last event and error (B1). */
   readFailureDetails(): Promise<DiagnosticFailureDetails> {
-    return readDiagnosticFailureDetails(this.db, this.signal("diagnostics-read"));
+    return readDiagnosticFailureDetails(this.db, (work) => this.bounded("diagnostics-read", work));
   }
 
-  /** B1: the page's diagnostics settle on their timeout even when IndexedDB never answers. The SW's do not. */
-  private signal(op: StallOp): AbortSignal {
-    return this.mode === "worker" ? AbortSignal.timeout(2000) : interactiveSignal(op);
+  /** Ring writes that have not settled yet (the SW reports them in `push-done`). */
+  pendingWrites(): number {
+    return this.writes.size;
+  }
+
+  /**
+   * B1: the page's diagnostics settle on their 2 s timeout even when IndexedDB never answers
+   * (`settleOnStall`). The SW's keep the plain timeout and settle only on their transaction, as before.
+   */
+  private bounded<T>(op: StallOp, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return this.mode === "worker" ? work(AbortSignal.timeout(2000)) : settleOnStall(op, work);
   }
 
   private write(entry: Diagnostic): Promise<void> {
-    return write(
-      this.db,
-      "diagnostics",
-      undefined,
-      (tx) => {
-        const store = tx.objectStore(STORES.workerDiagnostics);
-        onSuccess<unknown>(store.get("events"), (value) => {
-          store.put(addDiagnostic(eventsFromStore(value), entry), "events");
-        });
-      },
-      this.signal("diagnostics-write"),
+    return this.bounded("diagnostics-write", (signal) =>
+      write(
+        this.db,
+        "diagnostics",
+        undefined,
+        (tx) => {
+          const store = tx.objectStore(STORES.workerDiagnostics);
+          onSuccess<unknown>(store.get("events"), (value) => {
+            store.put(addDiagnostic(eventsFromStore(value), entry), "events");
+          });
+        },
+        signal,
+      ),
     );
   }
 }
