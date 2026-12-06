@@ -5,6 +5,7 @@ import { QrChecking } from "../account/qr-cleanup.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
+import { KIT_STORAGE_LOST, storageLost } from "./storage-lost.ts";
 
 const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
@@ -60,6 +61,12 @@ export function describeError(error: unknown): string {
   // 型の名前だけを添える（内容には秘密が混ざりうるので出さない）。
   const kind = error instanceof Error ? `（${error.name}）` : "";
   return `予期しない問題が起きました${kind}。もう一度試してください。`;
+}
+
+/** キットの権限ログの公開の待ちが失敗したときの文。保存領域の喪失は、公開できたかを言い切らない別の文にする。 */
+export function describeKitFailure(error: unknown): string {
+  if (storageLost(error) !== undefined) return KIT_STORAGE_LOST;
+  return `キットの権限ログを公開できませんでした。${describeError(error)}`;
 }
 
 export function failureCode(error: unknown): ClientErrorCode | undefined {

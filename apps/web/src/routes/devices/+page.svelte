@@ -54,7 +54,8 @@
     MAX_KNOWN_SHARES,
     STATE_LABELS,
   } from "../../lib/ui/devices.ts";
-  import { describeError, failureCode } from "../../lib/ui/messages.ts";
+  import { describeError, describeKitFailure, failureCode } from "../../lib/ui/messages.ts";
+  import { KIT_STORAGE_LOST } from "../../lib/ui/storage-lost.ts";
   import { parseLogBasis, verifyLogBasis } from "../../lib/sync/log-basis.ts";
   import type { Account } from "../../lib/ui/account-flow.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
@@ -568,7 +569,7 @@
     } catch (cause) {
       if (life.signal.aborted) return;
       messages.add.notice = "";
-      messages.add.error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
+      messages.add.error = describeKitFailure(cause);
     } finally {
       if (life === pageLifetime) waitingForKit = false;
     }
@@ -760,6 +761,12 @@
     {#if !addOpen}
       <!-- 追加のシートを閉じたあと: 操作の様子と続ける手段を一か所だけ（4.2）。 -->
       {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
+      {#if messages.add.error === KIT_STORAGE_LOST}<button
+          type="button"
+          onclick={() => location.reload()}
+        >
+          再読み込み
+        </button>{/if}
       {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
       {#if settling?.listLine}
         <!-- 閉じた照合の試行の文（4.3 の契約 3・4。確かめてから。一か所だけ）。 -->
@@ -947,6 +954,12 @@
       追加した端末は、あなたの署名の持ち分の一部を持ちます。知らない QR は読み取らないでください。
     </p>
     {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
+    {#if messages.add.error === KIT_STORAGE_LOST}<button
+        type="button"
+        onclick={() => location.reload()}
+      >
+        再読み込み
+      </button>{/if}
     {#if formError}<p class="error" role="alert">{formError}</p>{/if}
     {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
     {#if formNotice}<p class="success" role="status">{formNotice}</p>{/if}
