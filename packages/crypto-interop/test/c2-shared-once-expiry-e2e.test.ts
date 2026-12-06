@@ -92,7 +92,7 @@ test.skipIf(!e2eEnabled)(
     const { server } = fixture;
     const d1 = await owner(server, 0);
     const posts: { id: string; step: string; status?: number }[] = [];
-    const arrivals = new Map<string, JobPush>();
+    const arrivals = new Map<string, { push: JobPush; handled: Promise<void> }>();
     const replies: { id: unknown; event: string; result?: unknown; error?: unknown }[] = [];
     // Jobs to stop at a step (the first such post and every later post of that job fail).
     const stopAt = new Map<string, Stop>();
@@ -201,8 +201,9 @@ test.skipIf(!e2eEnabled)(
       await fixture.push.subscribe(api, async (value) => {
         const push = parsePushMessage(value);
         if (push?.type !== "job" || arrivals.has(push.job_id)) return;
-        arrivals.set(push.job_id, push);
-        await worker.push(push);
+        const handled = worker.push(push);
+        arrivals.set(push.job_id, { push, handled });
+        await handled;
         // Connect with the minimal template; every signature then waits for a decision.
         const row = await mailbox.read(ids(push.job_id));
         if (row?.display.method !== "connect") return;
@@ -282,10 +283,13 @@ test.skipIf(!e2eEnabled)(
       };
       const outcome = (job: string) => api.request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`);
       const answers = (id: string) => replies.filter((reply) => reply.id === id);
+      const delivery = (job: string) => required(arrivals.get(job), "delivery");
 
       // The original request waits; the page chooses `once`, which starts the 5-minute permit.
       const original = await send("original");
-      await expect.poll(() => mailbox.read(ids(original)), { timeout: 10_000 }).toBeDefined();
+      // The mailbox row can be visible while the initial push still owns the job writer.
+      // Resume tries that lock only once, so wait for this push to finish before submitting.
+      await delivery(original).handled;
       const form = required(await mailbox.read(ids(original)), "original approval");
       expect(await mailbox.submit(form, { action: "once" }, api.now())).toBe(true);
       await worker.resume(account, original);
@@ -316,7 +320,7 @@ test.skipIf(!e2eEnabled)(
         });
         expect(api.now()).toBeLessThan(validBefore);
         // The job outlives the window by more than the stopped lease (10 s).
-        expect(required(arrivals.get(job), "delivery").deadline).toBeGreaterThan(validBefore + 15);
+        expect(delivery(job).push.deadline).toBeGreaterThan(validBefore + 15);
         return job;
       };
       const beforeSignature = await decided("retry-before-signature", "sign_user_event");
@@ -345,7 +349,7 @@ test.skipIf(!e2eEnabled)(
       stopAt.clear();
       for (const job of [beforeSignature, afterSignature]) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- the SW takes the jobs one by one
-        await worker.push(required(arrivals.get(job), "delivery"));
+        await worker.push(delivery(job).push);
       }
       for (const [id, job] of [
         ["retry-before-signature", beforeSignature],

@@ -19,7 +19,7 @@ import {
   type DbSource,
   type RegistrationLease,
 } from "../storage/index.ts";
-import { RepairControl, type Begun } from "../sync/repair-control.ts";
+import { RepairControl, RepairTakeoverDeclined, type Begun } from "../sync/repair-control.ts";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
 import {
   checkServerRules,
@@ -71,7 +71,10 @@ export type RepairBegin =
       storedRevoke: boolean;
     }
   | {
-      /** 別のキットが回を占有している（開始通知の照会）。このキットが適格なら中止できる。 */
+      /**
+       * 別のキットが回を占有している（開始通知の照会）か、回が段階 U の保留にある（開始したキット自身の回を含む）。
+       * このキットが適格なら中止できる。
+       */
       kind: "other";
       round: LogRepairRound;
       targetCount: number;
@@ -79,6 +82,8 @@ export type RepairBegin =
       outside: boolean;
       /** 照会の応答の時点で、回が段階 U の保留にある（`RepairFound.held`）。 */
       held: boolean;
+      /** 照会した回を占有しているのはこのキット自身（`RepairFound.mine`）。 */
+      mine: boolean;
     };
 
 /** 回を始めずに照会した、占有中の回（L129-2 の保留中の照会を含む）。 */
@@ -95,6 +100,42 @@ export interface RepairFound {
    * false（期限の前の保留は区別できず、通常の占有として扱う）。
    */
   held: boolean;
+  /** 照会した回を占有しているのは、このキット自身（サーバの応答の `kit`）。別のキットの回だけを交代できる。 */
+  mine: boolean;
+}
+
+/**
+ * 原子的な交代の要求（docs/i6-log-repair.md「別の根拠による中止・交代」）。照会で確かめた回（`replace`）と、新しい回の
+ * ID と op_id。結果が分からなかった交代は、この同じ値（同じ本文と op_id）で送り直す。
+ */
+export interface RepairTakeover {
+  replace: LogRepairRound;
+  repairId: string;
+  operation: string;
+}
+
+/**
+ * 中止の応答を確かめられない失敗か。拒否と見なすのは、サーバが誤りの本文つきの 4xx で明示に拒否した場合だけ
+ * （L73 の「キットの中止の結果が不明」の行）。それ以外（通信の途絶、5xx、読めない・形の違う応答、状態と本文の
+ * 合わない応答）は結果不明として、同じ要求の再送で確かめる。
+ */
+export function cancelOutcomeUnknown(cause: unknown): boolean {
+  return !(
+    cause instanceof ApiFailure &&
+    cause.status !== undefined &&
+    cause.status >= 400 &&
+    cause.status < 500 &&
+    cause.code !== "invalid_response"
+  );
+}
+
+/**
+ * 交代の結果を確かめられない失敗か。中止と同じく、サーバの明示の拒否（誤りの本文つきの 4xx）と、読める応答で
+ * 交代しなかったと答えた場合（`RepairTakeoverDeclined`）だけを結果が分かったものとし、それ以外は同じ本文と op_id の
+ * 再送で確かめる。
+ */
+export function takeoverOutcomeUnknown(cause: unknown): boolean {
+  return !(cause instanceof RepairTakeoverDeclined) && cancelOutcomeUnknown(cause);
 }
 
 /** 同じ回（ID と世代）か。 */
@@ -150,6 +191,14 @@ async function closeOffers(
 function ignoreClosed(error: unknown): void {
   if (!(error instanceof ApiFailure && ["enrollment_closed", "not_found"].includes(error.code)))
     throw error;
+}
+
+/**
+ * 照会の前に同じサーバから受け取った時刻が、照会が返した回の固定の期限に達している（`RepairFound.held` の根拠）。
+ * 開始したキット自身の回にも同じ根拠を使う。
+ */
+function isHeld(begun: Begun, serverTime: number): boolean {
+  return serverTime >= begun.round.expires_at;
 }
 
 function sameRound(a: LogRepairRound | undefined, b: LogRepairRound): boolean {
@@ -257,15 +306,53 @@ export class RepairKit {
   /** 開始の入口で現行の規則に揃え、回を始める（または占有中の回を照会する）。 */
   async begin(replace?: LogRepairRound): Promise<RepairBegin> {
     const serverTime = await checkServerRules(this.client);
-    const { previous, failed, head } = this.diagnosis;
-    const control = new RepairControl(this.client);
-    const begun = await control.begin(
+    const begun = await new RepairControl(this.client).begin(
       this.accountId,
-      { rules_id: currentSyncRules().rules_id, previous: previous.head, failed, head },
+      this.repairRange(),
       (replace?.generation ?? 0) + 1,
       replace,
     );
-    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun, serverTime) };
+    return this.accept(begun, serverTime);
+  }
+
+  /**
+   * 原子的な交代（docs/i6-log-repair.md「別の根拠による中止・交代」）。照会で確かめた別のキットの回の中止と、この
+   * キットの新しい回の開始を一つの要求で送る。旧い占有者は、サーバが引継ぎ先の記録に残すので取り返せない。
+   * 戻ると分かるのは、サーバが交代を確定したこと（同じ要求の再送では保存済みの応答のこともある）だけ。応答の回が
+   * 今も占有中か、保留かは言えないので、今の回は `current` の新しい照会で確かめる。送る前に規則の確認はしない
+   * （規則が違えばサーバが拒否する）。結果が分からない同じ交代の再送を、送る前の確認の失敗で止めないため。
+   */
+  async takeover(request: RepairTakeover): Promise<void> {
+    await new RepairControl(this.client).takeover(
+      this.accountId,
+      this.repairRange(),
+      request.replace,
+      request.repairId,
+      request.operation,
+    );
+  }
+
+  /**
+   * 今の回を確かめて受け取る（交代の確定の後）。#167 と同じ根拠（照会の前に同じサーバから受け取った時刻と、その後の
+   * 照会）で保留を判断し、自分の通常の回なら `begin` と同じ照合で受け取る。回が無ければ conflict（新しい回は始めない）。
+   */
+  async current(): Promise<RepairBegin> {
+    const serverTime = await checkServerRules(this.client);
+    const begun = await new RepairControl(this.client).discover(this.accountId, this.repairRange());
+    return this.accept(begun, serverTime);
+  }
+
+  private repairRange() {
+    const { previous, failed, head } = this.diagnosis;
+    return { rules_id: currentSyncRules().rules_id, previous: previous.head, failed, head };
+  }
+
+  /** 開始・交代の応答を受け取る。`serverTime` は要求の前に同じサーバから受け取った時刻。 */
+  private async accept(begun: Begun, serverTime: number): Promise<RepairBegin> {
+    // 開始したキット自身の回でも、段階 U の保留なら（別のキットと同じ根拠: 送る前の server_time とその後の照会）、
+    // 同意の画面に戻さず保留の表示と中止の導線に進める（L129-2。開始した K も中止できる）。
+    if (begun.kit !== this.key || isHeld(begun, serverTime))
+      return { kind: "other", ...this.found(begun, serverTime) };
     if (!sameRound(this.begun?.round, begun.round)) {
       // 回が変われば、前の回の失効・N・期限の照合を使わない。
       this.revoked = undefined;
@@ -300,13 +387,7 @@ export class RepairKit {
    */
   async discover(): Promise<RepairFound> {
     const serverTime = await checkServerRules(this.client);
-    const { previous, failed, head } = this.diagnosis;
-    const begun = await new RepairControl(this.client).discover(this.accountId, {
-      rules_id: currentSyncRules().rules_id,
-      previous: previous.head,
-      failed,
-      head,
-    });
+    const begun = await new RepairControl(this.client).discover(this.accountId, this.repairRange());
     return this.found(begun, serverTime);
   }
 
@@ -315,8 +396,9 @@ export class RepairKit {
     const range = this.range(begun);
     try {
       const outside = !range.authors.includes(this.key) && !range.descendants.includes(this.key);
-      const held = serverTime >= begun.round.expires_at;
-      return { round: begun.round, targetCount: begun.repair_target_count, outside, held };
+      const held = isHeld(begun, serverTime);
+      const mine = begun.kit === this.key;
+      return { round: begun.round, targetCount: begun.repair_target_count, outside, held, mine };
     } finally {
       range.free();
     }
@@ -453,8 +535,9 @@ export class RepairKit {
     await this.cancel(begun.round);
   }
 
-  async cancel(round: LogRepairRound): Promise<void> {
-    await new RepairControl(this.client).cancel(round);
+  /** `operation` を渡すと、その op_id で送る（結果が分からなかった同じ中止の再送）。 */
+  async cancel(round: LogRepairRound, operation?: string): Promise<void> {
+    await new RepairControl(this.client).cancel(round, operation);
     await this.forgetRevoke(round).catch(() => {});
   }
 
@@ -713,7 +796,8 @@ export class RepairKit {
   }
 }
 
-function pendingOrActive(list: DeviceList, key: string, now: number): boolean {
+/** このキットが認証済みの一覧で有効（失効の予約が期限前のものを含む）。 */
+export function pendingOrActive(list: DeviceList, key: string, now: number): boolean {
   const self = list.devices.find((device) => device.device_key === key);
   return (
     self?.state === "active" ||

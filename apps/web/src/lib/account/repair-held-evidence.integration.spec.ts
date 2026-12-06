@@ -48,12 +48,18 @@ test.skipIf(!available)(
         2,
       );
       let slow = false;
+      let clockSample: number | undefined;
       const delayed: typeof fetch = async (input, init) => {
-        if (slow && requestUrl(input).endsWith("/v1/server"))
+        const clockRequest = requestUrl(input).endsWith("/v1/server");
+        if (slow && clockRequest)
           await new Promise<void>((resolve) => {
             setTimeout(resolve, DELAY * 1000);
           });
-        return server.forward(input, init);
+        const response = await server.forward(input, init);
+        if (!clockRequest || clockSample === undefined) return response;
+        const info: unknown = await response.json();
+        if (typeof info !== "object" || info === null) throw new Error("no server info");
+        return Response.json({ ...info, server_time: clockSample }, { status: response.status });
       };
       const other = await RepairKit.open(wasm, secondDb, server.publicOrigin, second, delayed, 2);
       if (starter.kind !== "failed" || other.kind !== "failed") throw new Error("expected X");
@@ -72,6 +78,18 @@ test.skipIf(!available)(
         expect(found.round.repair_id).toBe(begun.round.repair_id);
         expect(found.round.expires_at).toBe(deadline);
         expect(found.held).toBe(false);
+
+        // Pin a server clock sample independently of the browser's estimated time.
+        const sampleDeadline = Math.floor(Date.now() / 1000) + 60;
+        server.moveRoundDeadline(sampleDeadline);
+        clockSample = sampleDeadline - 1;
+        const before = await other.kit.discover();
+        expect(before.round.repair_id).toBe(begun.round.repair_id);
+        expect(before.held).toBe(false);
+        clockSample = before.round.expires_at;
+        const at = await other.kit.discover();
+        expect(at.round).toEqual(before.round);
+        expect(at.held).toBe(true);
       } finally {
         starter.kit.free();
         other.kit.free();

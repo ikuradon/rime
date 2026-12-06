@@ -2,9 +2,10 @@
 // F9 R-c2 の結合試験の共通の準備（試験だけ。製品には入らない）。
 import { expect } from "vite-plus/test";
 import { currentSyncRules, type JobOutcome, type SyncHead } from "@rime/api-types";
-import { ApiClient, opId } from "../api/index.ts";
-import type { Connection } from "../storage/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { ApiClient, ApiFailure, opId } from "../api/index.ts";
+import { loadPairingIdentity, STORES, type Connection } from "../storage/index.ts";
+import { pairingKey } from "../storage/pairing.ts";
+import { freshFactory, rawPut, tab } from "../storage/test-support.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import {
   append,
@@ -16,12 +17,13 @@ import {
 import type { HistoryCandidate } from "../sync/shared-types.ts";
 import { recordTags } from "../sync/state.ts";
 import { LogStore, type LocalLog } from "../sync/store.ts";
+import type { RepairCapsule } from "../sync/repair-capsule.ts";
 import type { LogRecord } from "../sync/types.ts";
 import { encode } from "../sync/wire.ts";
 import type { Account } from "../ui/account-flow.ts";
 import { requestUrl } from "./integration-support.ts";
 import { RepairKit } from "./repair-kit.ts";
-import { kitWasm, newBrowser, type Server } from "./repair.integration-support.ts";
+import { kitWasm, newBrowser, v2, type Server } from "./repair.integration-support.ts";
 
 export type Wasm = Awaited<ReturnType<typeof kitWasm>>;
 
@@ -166,7 +168,12 @@ export async function reconciledHistory(
 }
 
 /** R-b の回を通す（K の診断・開始・失効・N への再共有・公開）。 */
-export async function runRepair(server: Server, file: Uint8Array, kitDb: Connection) {
+export async function runRepair(
+  server: Server,
+  file: Uint8Array,
+  kitDb: Connection,
+  laterAnchor?: Uint8Array,
+) {
   const wasm = await kitWasm();
   const repairOpened = await RepairKit.open(
     wasm,
@@ -183,11 +190,21 @@ export async function runRepair(server: Server, file: Uint8Array, kitDb: Connect
     if (begun.kind !== "own") throw new Error("expected own round");
     await kit.revoke();
     const webDb = tab(freshFactory());
-    const n = await newBrowser(server, webDb);
+    const syncWrites: string[] = [];
+    const capture: typeof fetch = (input, init) => {
+      const path = new URL(requestUrl(input)).pathname;
+      if (path.startsWith("/v1/sync/") && init?.method === "POST") syncWrites.push(path);
+      return server.forward(input, init);
+    };
+    const n = await newBrowser(server, webDb, capture);
     try {
       await kit.offer(n.opened.recipient());
       await n.opened.activateRepair();
       const capsule = await kit.handoff();
+      if (laterAnchor !== undefined) {
+        await rejectAnchorAfterP(server, n, webDb, capsule, laterAnchor);
+        expect(syncWrites).toEqual([]);
+      }
       const published = await n.opened.publishRepair(capsule);
       await kit.finish();
       return { published, n: { key: n.key, db: webDb }, diagnosis: kit.diagnosis };
@@ -197,5 +214,33 @@ export async function runRepair(server: Server, file: Uint8Array, kitDb: Connect
     }
   } finally {
     kit.free();
+  }
+}
+
+async function rejectAnchorAfterP(
+  server: Server,
+  n: Awaited<ReturnType<typeof newBrowser>>,
+  db: Connection,
+  capsule: RepairCapsule,
+  anchor: Uint8Array,
+) {
+  const { publicOrigin: origin } = server;
+  const deviceKey = n.key.publicKey;
+  const identity = await loadPairingIdentity(db, origin, deviceKey);
+  if (identity === undefined) throw new Error("N has no recorded handoff");
+  const store = new LogStore({ db, origin, accountId: identity.accountId, deviceKey });
+  const saved = await store.read();
+  const id = pairingKey(origin, deviceKey);
+  await rawPut(db, STORES.meta, id, { ...identity, anchor });
+  try {
+    await expect(n.opened.publishRepair(capsule)).rejects.toEqual(new ApiFailure("conflict"));
+    expect(await store.read()).toEqual(saved);
+    await expect(
+      v2(server, n.key).request("GET", "/v1/sync/records/after/0"),
+    ).resolves.toMatchObject({
+      head: capsule.round.range.head,
+    });
+  } finally {
+    await rawPut(db, STORES.meta, id, identity);
   }
 }

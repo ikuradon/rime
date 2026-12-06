@@ -45,6 +45,12 @@ export interface LocalLog {
   history?: Map<string, ConfirmedHistory>;
   plaintextVersion?: number;
   entries: Map<number, VerifiedEntry>;
+  /**
+   * この行が R-c で越えた最新の公開済みの復旧の H+1（位置と hash）。復旧版の H+1 は署名済みの grant（復旧 ID と世代）を
+   * 公開部で確定するので、この端末が確かめた最新の復旧の ID として、設定の写しに束縛する（docs/i6-log-repair.md の
+   * 「権限と一回性」）。復旧を越えていない行には無い（今の形のまま）。
+   */
+  repair?: SyncHead;
 }
 
 export interface Candidate {

@@ -1468,6 +1468,375 @@ fn published_reader_rejects_a_grantee_who_wrote_inside_the_range() {
   ));
 }
 
+/// An anchor with the given head, epoch and lists, as a reader could hold
+/// after storing one (only to drive [`TrustAnchor::repair_at_head`]'s checks).
+fn anchor_with(
+  head: &SyncHead,
+  epoch: u64,
+  publishers: &[PublicKey],
+  recoverers: &[PublicKey],
+) -> TrustAnchor {
+  anchor_for(&ACCOUNT, head, epoch, publishers, recoverers)
+}
+
+/// [`anchor_with`] for another account.
+fn anchor_for(
+  account: &[u8; 32],
+  head: &SyncHead,
+  epoch: u64,
+  publishers: &[PublicKey],
+  recoverers: &[PublicKey],
+) -> TrustAnchor {
+  let mut w = Writer::new(Kind::TrustAnchor, 4096);
+  w.bytes(account);
+  w.u64(epoch);
+  w.u64(head.seq);
+  w.bytes(&head.hash.to_bytes());
+  write_keys(&mut w, publishers).unwrap();
+  write_keys(&mut w, recoverers).unwrap();
+  <TrustAnchor as crate::wire::Wire>::from_bytes(&w.finish()).unwrap()
+}
+
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "each check of the read-only repair flag on one signed history"
+)]
+fn repair_at_head_reads_only_the_verified_checkpoint_at_this_anchor() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let first = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&first.header);
+  let last = scenario.record(&scenario.publisher, &failed, Some(earlier_id()));
+  let end = head_of(&last.header);
+  let range = scenario.range(&[&first, &last], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let checkpoint = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&checkpoint);
+  let cp = proof(&checkpoint, &meta);
+  let entries = [RepairEntry::Record(&first), RepairEntry::Record(&last)];
+  // The anchor a reader holds at H+1 (a 4.7 offer sealed there).
+  let repaired = previous.follow_repaired(&failed, &entries, cp).unwrap();
+  let repaired_head = head_of(&checkpoint.header);
+  assert_eq!(repaired.head(), &repaired_head);
+  assert_eq!(
+    repaired.repair_at_head(cp).unwrap(),
+    Some(repaired_head.clone())
+  );
+  // Acceptance is unchanged: the ordinary reader still refuses the repair checkpoint.
+  let at_end = previous
+    .extend(&[first.header.clone(), last.header.clone()], None)
+    .unwrap();
+  assert!(
+    at_end
+      .follow(cp.header, cp.info, cp.parts, cp.wraps)
+      .is_err()
+  );
+
+  // Not the checkpoint at this anchor's head: another position, or another
+  // repair checkpoint of the same epoch, lists and position.
+  for other in [&previous, &at_end] {
+    assert!(matches!(
+      other.repair_at_head(cp),
+      Err(Error::Sync("checkpoint is not at this anchor's head"))
+    ));
+  }
+  let resealed = scenario.seal(&grant, &roles).unwrap();
+  let resealed_info = info(&resealed);
+  assert_ne!(head_of(&resealed.header), repaired_head);
+  assert!(matches!(
+    repaired.repair_at_head(proof(&resealed, &resealed_info)),
+    Err(Error::Sync("checkpoint is not at this anchor's head"))
+  ));
+  // A changed header no longer hashes to the head.
+  let mut moved = checkpoint.header.clone();
+  moved.created_at += 1;
+  assert!(matches!(
+    repaired.repair_at_head(RepairCheckpoint {
+      header: &moved,
+      ..cp
+    }),
+    Err(Error::Sync("checkpoint is not at this anchor's head"))
+  ));
+  // Parts that do not match the signed root.
+  let mut bad_parts = checkpoint.parts.clone();
+  let mut data = from_b64(&bad_parts[0].data, MAX_EPOCH_PART_BYTES).unwrap();
+  *data.last_mut().unwrap() ^= 1;
+  bad_parts[0].data = to_b64(&data).unwrap();
+  assert!(matches!(
+    repaired.repair_at_head(RepairCheckpoint {
+      parts: &bad_parts,
+      ..cp
+    }),
+    Err(Error::Sync("parts do not match"))
+  ));
+  // Wraps other than the author's sealed set.
+  assert!(
+    repaired
+      .repair_at_head(RepairCheckpoint {
+        wraps: &checkpoint.wraps[1..],
+        ..cp
+      })
+      .is_err()
+  );
+  let publishers = repaired.publishers().to_vec();
+  let recoverers = repaired.recoverers().to_vec();
+  // A broken header signature, even at an anchor whose head is its hash.
+  let mut unsigned = checkpoint.header.clone();
+  let mut sig = unsigned.sig.to_bytes();
+  sig[5] ^= 1;
+  unsigned.sig = Hex64::from_bytes(&sig);
+  let at_unsigned = anchor_with(&head_of(&unsigned), meta.epoch, &publishers, &recoverers);
+  assert!(
+    at_unsigned
+      .repair_at_head(RepairCheckpoint {
+        header: &unsigned,
+        ..cp
+      })
+      .is_err()
+  );
+  // A grant whose kit signature no longer covers it, re-signed by the author.
+  let mut forged_grant = grant.clone();
+  forged_grant.repair.as_mut().unwrap().state[0] ^= 1;
+  let forged = replace_checkpoint_grant(
+    scenario.seal(&grant, &roles).unwrap(),
+    &forged_grant,
+    &scenario.replacement,
+  );
+  let forged_info = info(&forged);
+  let at_forged = anchor_with(
+    &head_of(&forged.header),
+    meta.epoch,
+    &publishers,
+    &recoverers,
+  );
+  assert!(
+    at_forged
+      .repair_at_head(proof(&forged, &forged_info))
+      .is_err()
+  );
+  // The same head held with another epoch or other lists.
+  let wrong_epoch = anchor_with(&repaired_head, meta.epoch + 1, &publishers, &recoverers);
+  assert!(matches!(
+    wrong_epoch.repair_at_head(cp),
+    Err(Error::Sync("checkpoint is not at this anchor's head"))
+  ));
+  assert!(!publishers.contains(&scenario.publisher.public_key()));
+  let wrong_lists = anchor_with(
+    &repaired_head,
+    meta.epoch,
+    &[scenario.publisher.public_key()],
+    &recoverers,
+  );
+  assert!(matches!(
+    wrong_lists.repair_at_head(cp),
+    Err(Error::Sync("checkpoint lists differ from this anchor"))
+  ));
+  // The same anchor bytes as the followed one still read the repair.
+  let rebuilt = anchor_with(&repaired_head, meta.epoch, &publishers, &recoverers);
+  assert_eq!(rebuilt, repaired);
+  assert_eq!(rebuilt.repair_at_head(cp).unwrap(), Some(repaired_head));
+
+  // An ordinary checkpoint at its own anchor is not a repair.
+  let normal_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![scenario.kit.public_key(), scenario.other_kit.public_key()],
+  };
+  let plain = ordinary_checkpoint(&scenario, 2, &end, 2, &normal_roles);
+  let plain_info = info(&plain);
+  let plain_cp = proof(&plain, &plain_info);
+  let at_plain = at_end
+    .follow(
+      plain_cp.header,
+      plain_cp.info,
+      plain_cp.parts,
+      plain_cp.wraps,
+    )
+    .unwrap();
+  assert_eq!(at_plain.repair_at_head(plain_cp).unwrap(), None);
+  // Nor is a 4.7 recovery checkpoint, whose grant has no repair extension.
+  let recovered = delegated_checkpoint(
+    &at_end,
+    &scenario.kit,
+    &DeviceKey::generate(&mut OsRng),
+    &scenario.evidence,
+    2,
+    &[scenario.other_kit.public_key()],
+  );
+  let recovered_info = info(&recovered);
+  let recovered_cp = proof(&recovered, &recovered_info);
+  let at_recovered = at_end
+    .follow(
+      recovered_cp.header,
+      recovered_cp.info,
+      recovered_cp.parts,
+      recovered_cp.wraps,
+    )
+    .unwrap();
+  assert_eq!(at_recovered.repair_at_head(recovered_cp).unwrap(), None);
+  // Neither reads as a repair at the repair checkpoint's anchor.
+  assert!(repaired.repair_at_head(plain_cp).is_err());
+  assert!(at_plain.repair_at_head(cp).is_err());
+}
+
+/// Rewrites a grant-less checkpoint's public lists and signed wraps root
+/// (keeping its encrypted body) and re-signs the header with `author`.
+fn replace_checkpoint_lists(
+  mut checkpoint: SealedCheckpoint,
+  publishers: &[PublicKey],
+  recoverers: &[PublicKey],
+  root: &[u8; 32],
+  author: &DeviceKey,
+) -> SealedCheckpoint {
+  assert_eq!(checkpoint.parts.len(), 1);
+  let data = from_b64(&checkpoint.parts[0].data, MAX_EPOCH_PART_BYTES).unwrap();
+  let mut reader = Reader::open(&data, Kind::CheckpointData, max_checkpoint_ciphertext()).unwrap();
+  let (_, _, _, grant) = read_public(&mut reader, &ACCOUNT, &info(&checkpoint)).unwrap();
+  assert!(grant.is_none());
+  let sealed = reader.take(reader.remaining()).unwrap();
+  let mut writer = Writer::new(Kind::CheckpointData, data.len());
+  write_keys(&mut writer, publishers).unwrap();
+  write_keys(&mut writer, recoverers).unwrap();
+  writer.bytes(root);
+  writer.u8(0);
+  writer.bytes(sealed);
+  checkpoint.parts[0].data = to_b64(&writer.finish()).unwrap();
+  checkpoint.parts_root = parts_root(&[part_digest(&checkpoint.parts[0])]);
+  checkpoint.header.ciphertext_hash = Hex32::from_bytes(&checkpoint.parts_root);
+  sign_header(author, &mut checkpoint.header, &mut OsRng).unwrap();
+  checkpoint
+}
+
+/// L150 (t407 G2–G5): without a previous anchor, `repair_at_head` still
+/// runs the checks the head hash already binds — the account, the signed
+/// wraps root, the author among the members and the repair grant against
+/// the checkpoint — each on a checkpoint that hashes to the anchor's head.
+/// Each case would otherwise read as a checkpoint (a repair for G3 and G4).
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "each bound check of the read-only repair flag on one signed history"
+)]
+fn repair_at_head_without_a_previous_anchor_keeps_the_hash_bound_checks() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let first = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&first.header);
+  let last = scenario.record(&scenario.publisher, &failed, Some(earlier_id()));
+  let end = head_of(&last.header);
+  let range = scenario.range(&[&first, &last], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let checkpoint = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&checkpoint);
+  let cp = proof(&checkpoint, &meta);
+  let entries = [RepairEntry::Record(&first), RepairEntry::Record(&last)];
+  let repaired = previous.follow_repaired(&failed, &entries, cp).unwrap();
+  let head = head_of(&checkpoint.header);
+  let publishers = repaired.publishers().to_vec();
+  let recoverers = repaired.recoverers().to_vec();
+  assert_eq!(repaired.repair_at_head(cp).unwrap(), Some(head.clone()));
+
+  // G2: the same head held for another account.
+  let other_account = [43; 32];
+  let elsewhere = anchor_for(&other_account, &head, meta.epoch, &publishers, &recoverers);
+  assert!(matches!(
+    elsewhere.repair_at_head(cp),
+    Err(Error::Sync("checkpoint is for another account"))
+  ));
+
+  // Also for a grant-less checkpoint, whose other checks never read the account.
+  let normal_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![scenario.kit.public_key(), scenario.other_kit.public_key()],
+  };
+  let ordinary = ordinary_checkpoint(&scenario, 2, &end, 2, &normal_roles);
+  let ordinary_info = info(&ordinary);
+  let mut kits = normal_roles.kits.clone();
+  kits.sort_unstable_by_key(|key| key.to_bytes());
+  let ordinary_elsewhere = anchor_for(
+    &other_account,
+    &head_of(&ordinary.header),
+    2,
+    &normal_roles.browsers,
+    &kits,
+  );
+  assert!(matches!(
+    ordinary_elsewhere.repair_at_head(proof(&ordinary, &ordinary_info)),
+    Err(Error::Sync("checkpoint is for another account"))
+  ));
+
+  // G3: a repair grant the kit signed, but for another member version than
+  // the checkpoint's, at an anchor whose head is that checkpoint's hash.
+  let mut mismatched = grant.clone();
+  mismatched.repair.as_mut().unwrap().member_version += 1;
+  scenario.resign(&mut mismatched);
+  let forged = replace_checkpoint_grant(
+    scenario.seal(&grant, &roles).unwrap(),
+    &mismatched,
+    &scenario.replacement,
+  );
+  let forged_info = info(&forged);
+  assert_eq!(forged_info.member_version, meta.member_version);
+  let at_forged = anchor_with(
+    &head_of(&forged.header),
+    meta.epoch,
+    &publishers,
+    &recoverers,
+  );
+  assert!(matches!(
+    at_forged.repair_at_head(proof(&forged, &forged_info)),
+    Err(Error::Sync("repair grant does not match the checkpoint"))
+  ));
+
+  // G4: wraps the same author sealed for the same members and epoch, but not
+  // the set it signed, with the server's root claimed for them.
+  let resealed = scenario.seal(&grant, &roles).unwrap();
+  let mut swapped = meta.clone();
+  swapped.wraps_root = info(&resealed).wraps_root;
+  assert_ne!(swapped.wraps_root, meta.wraps_root);
+  assert!(matches!(
+    repaired.repair_at_head(RepairCheckpoint {
+      info: &swapped,
+      wraps: &resealed.wraps,
+      ..cp
+    }),
+    Err(Error::Sync("wraps differ from the author's"))
+  ));
+
+  // G5: a grant-less checkpoint whose signed lists and wraps leave out its
+  // own author (as if the server served it at an anchor held there).
+  let plain = ordinary_checkpoint(&scenario, 2, &end, 2, &normal_roles);
+  let author = scenario.publisher.public_key();
+  let others: Vec<SyncKeyWrap> = plain
+    .wraps
+    .iter()
+    .filter(|wrap| public_key(&wrap.recipient_key).unwrap() != author)
+    .cloned()
+    .collect();
+  assert_eq!(others.len() + 1, plain.wraps.len());
+  let root = wraps_root(&others);
+  let lists = (
+    [scenario.kit.public_key()],
+    [scenario.other_kit.public_key()],
+  );
+  let outside = replace_checkpoint_lists(plain, &lists.0, &lists.1, &root, &scenario.publisher);
+  let mut outside_info = info(&outside);
+  outside_info.wrap_count = u32::try_from(others.len()).unwrap();
+  outside_info.wraps_root = Hex32::from_bytes(&root);
+  let at_outside = anchor_with(&head_of(&outside.header), 2, &lists.0, &lists.1);
+  assert!(matches!(
+    at_outside.repair_at_head(RepairCheckpoint {
+      header: &outside.header,
+      info: &outside_info,
+      parts: &outside.parts,
+      wraps: &others,
+    }),
+    Err(Error::Sync("the author is not a member"))
+  ));
+}
+
 #[test]
 fn repair_boundary_reads_only_a_verified_repair_checkpoint_at_this_anchor() {
   let scenario = Scenario::new();

@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, vitest/no-conditional-in-test, vitest/require-to-throw-message -- Each case builds a real incident; narrowing results is a type guard.
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test, vitest/require-to-throw-message -- The cases share the real enrollment fixture; narrowing results is a type guard.
 // F9 R-b 追補（t377 の (2)）: N の活性化の間に別のキットの予約の期限が来ると、再共有の確定が用途の一覧の版で 409 になる
 // （docs/i6-log-repair.md「N の活性化中の期限」）。同じ回の中で、確定しなかった用途だけを同じ N に再共有し直して続ける。
 // 片方の持ち分だけが確定したまま残さず、旧い N の資格・旧い許可を戻さず、固定の期限と期限の墓標を保つ。
@@ -7,6 +7,7 @@ import type { DeviceList } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
+import * as registrationStorage from "../storage/index.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { available, launchDeviceServer, observePost } from "./integration-support.ts";
@@ -172,6 +173,9 @@ for (const moment of ["before the user share", "between the user and signer shar
             expect(again.deviceKey).toBe(n.key.publicKey);
             // user が確定していれば残し（retainedUser）、確定していなければ両方を受け直す。
             expect(again.retainedUser === null).toBe(moment === "before the user share");
+            await expect(
+              kit.reoffer({ ...again, retainedUser: "00".repeat(32) }),
+            ).rejects.toBeInstanceOf(ApiFailure);
             await kit.reoffer(again);
             await n.opened.activateRepair();
 
@@ -183,6 +187,8 @@ for (const moment of ["before the user share", "between the user and signer shar
             const published = await n.opened.publishRepair(capsule);
             expect(published.seq).toBeGreaterThan(begun.round.range.head.seq);
             await kit.finish();
+            expect(await n.opened.retireRepair()).toBe(false);
+            await expectUnrelatedReservationUntouched(world, n);
 
             const after = await devices(v2(world.server, n.key));
             const own = after.devices.find((device) => device.device_key === n.key.publicKey);
@@ -207,6 +213,34 @@ for (const moment of ["before the user share", "between the user and signer shar
     },
     90_000,
   );
+}
+
+async function expectUnrelatedReservationUntouched(
+  { server }: Incident,
+  recipient: Awaited<ReturnType<typeof newBrowser>>,
+): Promise<void> {
+  const isLocalRepair = {
+    kind: "recover" as const,
+    origin: server.publicOrigin,
+    key: recipient.key.publicKey,
+    operations: [],
+  };
+  const inspect = vi.spyOn(registrationStorage, "inspectRegistrationCancellation");
+  const remove = vi
+    .spyOn(registrationStorage, "completeRegistrationCancellation")
+    .mockResolvedValue(true);
+  try {
+    inspect.mockResolvedValueOnce({ ...isLocalRepair, kind: "join" });
+    expect(await recipient.opened.retireRepair()).toBe(false);
+    inspect.mockResolvedValueOnce({ ...isLocalRepair, origin: "https://other.example" });
+    expect(await recipient.opened.retireRepair()).toBe(false);
+    inspect.mockResolvedValueOnce({ ...isLocalRepair, key: "00".repeat(32) });
+    expect(await recipient.opened.retireRepair()).toBe(false);
+    expect(remove).not.toHaveBeenCalled();
+  } finally {
+    inspect.mockRestore();
+    remove.mockRestore();
+  }
 }
 
 test.skipIf(!available)(
@@ -259,6 +293,7 @@ test.skipIf(!available)(
         const list = await kit.list();
         expect(list.devices.find((device) => device.device_key === oldKey)?.state).toBe("revoked");
         expect(list.repair_target_count).toBeUndefined();
+        expect(await kit.canRestart(false)).toBe(false);
         expect(await kit.canRestart(true)).toBe(true);
 
         // 中止の後の再開（画面と同じ順）: 新しい世代の回、新しい同意、同じブラウザの保存から開く新しい N。

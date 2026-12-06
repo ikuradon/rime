@@ -74,7 +74,7 @@ test.skipIf(!available)(
       const shared = emptySharedState();
       shared.history.set(jobId, { ...history, originSeq: history.originSeq + 1 });
       body.shared = shared;
-      const x = await rotateMarked(owner, previous.head, body);
+      const { head: x } = await rotateMarked(owner, previous.head, body);
       expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
       expect((await savedRow(second)).head).toEqual(previous.head);
 
