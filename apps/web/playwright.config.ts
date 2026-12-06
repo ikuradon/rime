@@ -3,10 +3,10 @@
 // - shipping: `VITE_RIME_UI_HARNESS=1` だけ（離脱の確かめは出荷と同じく無効）。
 // - leave: さらに `VITE_RIME_LEAVE_CONFIRM=1`（試験用のビルドの印。4.4）。
 // - probe: `VITE_RIME_UI_HARNESS=1` と `VITE_RIME_NOTIFICATION_PROBE=1`（通知の診断の検証のビルド。UI-S2 のゲート）。
-// - bfcache: shipping と同じビルドを、BFCache に入れる配信（`no-store` なし）と、BFCache を止めない Chromium で動かす
+// - bfcache: shipping と同じビルド（既定の版 2）を、BFCache に入れる配信（`no-store` なし）と、BFCache を止めない Chromium で動かす
 //   （文書を実際に離れて戻ったときのページの寿命。UI-S4 のレビュー t279 の F2）。
-// - bfcache-api1: bfcache と同じ配信・Chromium で、ビルドだけ `VITE_RIME_JOB_PROTOCOL=1`（版 1）にしたもの。SAS の
-//   BFCache からの復元の試験（devices-sas-bfcache-build）専用。既定の版 2 のページは、文書を離れるときの診断の書込みなどで
+// - bfcache-api1: bfcache と同じ配信・Chromium で、ビルドだけ `VITE_RIME_JOB_PROTOCOL=1`（版 1）にしたもの。BFCache からの
+//   復元を断言する試験（bfcache-build・devices-sas-bfcache-build）用。既定の版 2 のページは、文書を離れるときの診断の書込みなどで
 //   BFCache に入れたり入れなかったりする（`pageshow.persisted` が決まらない）ので、復元の経路をいつも通す試験は版 1 のビルドで動かす。
 //   版 2 の既定のビルドでは、復元されても されなくても成り立つ不変条件を devices-sas-default-bfcache-build が確かめる。
 // 配信のポートは、`RIME_UI_PORT_BASE` から五つ続ける（既定は 4310: shipping=4310・leave=4311・probe=4312・bfcache=4313・bfcache-api1=4314）。
@@ -93,8 +93,7 @@ export default defineConfig({
         channel: "chromium",
         launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] },
       },
-      testMatch: /bfcache-build\.spec\.ts/u,
-      testIgnore: /devices-sas-bfcache-build\.spec\.ts/u,
+      testMatch: /default-bfcache-build\.spec\.ts/u,
     },
     {
       name: "bfcache-api1",
@@ -103,7 +102,7 @@ export default defineConfig({
         channel: "chromium",
         launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] },
       },
-      testMatch: /devices-sas-bfcache-build\.spec\.ts/u,
+      testMatch: /[\\/](?:devices-sas-)?bfcache-build\.spec\.ts$/u,
     },
   ],
 });
