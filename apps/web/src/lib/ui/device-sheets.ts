@@ -141,21 +141,22 @@ export const SAS_STOP_BODY = {
     "中止すると、この照合は続けられません。この端末からは追加を進めません。追加し直すときは、新しい照合コードから始めます。",
 } as const;
 
-/** 照合済み（`verified`・完了待ち）。閉じても追加が止まるとは限らない（「閉じますか？」。L99）。 */
+/**
+ * 照合済み（`verified`・完了待ち）。進行中の操作なので、閉じる手段を出さない（`lock`。docs/ui-sheets.md 4.1）。出口は
+ * 「中止する」だけで、シートは止めた後も閉じない（止めたことが確かめられるまで、または上限を越えるまで）。
+ */
 const SAS_VERIFIED = {
-  reason: "追加を進めている間は、下に引いても外を押しても閉じません。",
-  closeLabel: "閉じる…",
-  title: "追加の途中で閉じますか？",
-  body: "照合は済み、この端末で追加を進めています。閉じると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、閉じたあと一覧を読み直して確かめます。",
-  stay: "シートに戻る",
-  leave: "閉じる",
-  // 照合済みで別のルートへ移るとき（docs/ui-s5-plan.md 4 章・13 章の 5）。
-  away: {
-    title: "この画面を離れますか？",
-    body: "照合は済み、この端末で追加を進めています。離れると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、戻ったあと端末の一覧で確かめてください。",
-    leave: "離れる",
-  },
+  reason: "追加を進めている間は、閉じられません。止めるときは「中止する」を押してください。",
+  closeLabel: "",
+  title: "追加を中止しますか？",
+  body: "照合は済み、この端末で追加を進めています。中止すると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、止めたあと一覧を読み直して確かめます。",
+  stay: "追加を続ける",
+  leave: "中止する",
+  lock: true,
 } as const;
+
+/** 中止を受け付けた後（止めたことが確かめられるまで）の理由の一行。 */
+const SAS_STOPPING_REASON = "追加の手順を止めています。終わるまで閉じられません。";
 
 /**
  * D1 の照合の試行から作るガード（docs/ui-s5-plan.md 2.2・2.3）。段階の鍵は試行の id と段階なので、確かめの窓の間に
@@ -163,7 +164,17 @@ const SAS_VERIFIED = {
  * （照合前の失敗の終端の後・`run` の後）はガードなし。
  */
 export function sasGuard(
-  attempt: { id: string; stage: SasStage; stop: () => void } | undefined,
+  attempt:
+    | {
+        id: string;
+        stage: SasStage;
+        stop: () => void;
+        /** 照合済みで中止を受け付けた（`run` はまだ返っていない）。 */
+        stopping?: boolean;
+        /** 中止の上限を越えても `run` が返らない（出口を出す）。 */
+        stopOverdue?: boolean;
+      }
+    | undefined,
 ): SheetGuard | null {
   if (attempt === undefined) return null;
   const { id, stage } = attempt;
@@ -175,7 +186,17 @@ export function sasGuard(
     },
   };
   if (stage === "ending" || stage === "ended") return null;
-  if (stage === "verified" || stage === "completing") return { ...common, ...SAS_VERIFIED };
+  if (stage === "verified" || stage === "completing") {
+    // 中止の上限を越えたら閉じない決まりを外す（出口。docs/ui-sheets.md 4.1）。閉じたあとは精算の文が引き継ぐ。
+    if (attempt.stopOverdue === true) return null;
+    const stopping = attempt.stopping === true;
+    return {
+      ...common,
+      ...SAS_VERIFIED,
+      stage: stopping ? `${common.stage}:stopping` : common.stage,
+      ...(stopping && { reason: SAS_STOPPING_REASON }),
+    };
+  }
   return {
     ...common,
     ...SAS_BEFORE,

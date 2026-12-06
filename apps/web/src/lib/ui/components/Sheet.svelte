@@ -149,7 +149,9 @@
     <div class="sheet-grabber" bind:this={grabber} aria-hidden="true"></div>
     <div class="sheet-head">
       <h2 id={`${id}-title`} tabindex="-1" bind:this={heading}>{title}</h2>
-      {#if guard === null || guard.hold === true}
+      {#if guard?.lock === true}
+        <!-- 進行中の操作の間（`lock`）は、閉じる手段を出さない。出口はシートの中の「中止する」だけ（docs/ui-sheets.md 4.1）。 -->
+      {:else if guard === null || guard.hold === true}
         <!-- 短い送信の間（`hold`）は「×」のまま。押すと理由の一行だけを出す（4.2）。 -->
         <button
           type="button"
