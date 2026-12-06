@@ -1,4 +1,5 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
+import { protocolMismatchMessage } from "../api/error.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { QrChecking } from "../account/qr-cleanup.ts";
@@ -27,7 +28,7 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
   network: "サーバーに接続できません。接続を確認して、もう一度試してください。",
   internal: "サーバーで問題が起きました。しばらくしてからやり直してください。",
   invalid_response: "サーバーの応答を確認できませんでした。時間をおいてやり直してください。",
-  protocol_mismatch: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+  protocol_mismatch: protocolMismatchMessage,
   invalid_request: "入力の形式が正しくありません。",
   body_too_large: "送る内容が大きすぎます。",
   signing_failed: "要求の署名に失敗しました。",

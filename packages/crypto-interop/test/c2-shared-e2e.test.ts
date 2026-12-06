@@ -17,11 +17,14 @@ import { bytesToHex } from "nostr-tools/utils";
 import * as nip04 from "nostr-tools/nip04";
 import { v2 as nip44 } from "nostr-tools/nip44";
 
-import type {
-  ClientSessionList,
-  JobClaim,
-  JobOutcome,
-  SyncRecords,
+import {
+  currentSyncRules,
+  type ClientSessionList,
+  type EpochPart,
+  type JobClaim,
+  type JobOutcome,
+  type SyncRecords,
+  type SyncKeyWraps,
 } from "../../api-types/src/index.ts";
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import {
@@ -29,6 +32,7 @@ import {
   openCurrentDevice,
   revokeDevice,
 } from "../../../apps/web/src/lib/account/index.ts";
+import { jobProtocol } from "../../../apps/web/src/lib/api/protocol.ts";
 import { ApiClient, opId } from "../../../apps/web/src/lib/api/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
@@ -50,6 +54,7 @@ import {
   rotationVersion,
 } from "../../../apps/web/src/lib/sync/integration-support.ts";
 import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import { decode } from "../../../apps/web/src/lib/sync/wire.ts";
 import {
   createKit,
   device as rosterDevice,
@@ -69,8 +74,6 @@ import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture, rustSession } from "./signer-fixture.ts";
 
 vi.hoisted(() => {
-  // I6 §6.1: the shared C2 states API 2 explicitly (the legacy C2 states API 1).
-  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
   // The shared outbound writer stays off in product builds (architecture.md 5.6, I3b-2s); like
   // outbound-shared-e2e, this isolated suite enables it to carry #77's nostrconnect switch cases.
   vi.stubEnv("VITE_RIME_SHARED_OUTBOUND", "1");
@@ -515,7 +518,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
 
   beforeAll(async () => {
-    fixture = await launchSignerFixture(true, "shared");
+    fixture = await launchSignerFixture(true);
     setDefaultCACertificates([...trusted, fixture.ca]);
     vi.stubGlobal("navigator", { locks: new SharedLocks() });
     d1 = await owner(fixture.server, 0);
@@ -565,9 +568,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   // ───── the protocol: API announcement, claim steps and the checkpoint format ─────
 
   test("shared announces API 2, refuses API 1 and publishes checkpoint v3 after a rotation", async () => {
-    expect(fixture.protocol).toBe("shared");
+    expect(fixture.protocol).toBeUndefined();
     expect(fixture.api).toBe(2);
-    expect(await fixture.server.signed().server()).toMatchObject({ api_version: 2 });
+    expect(jobProtocol).toBe(2);
+    expect(await fixture.server.signed().server()).toMatchObject({
+      api_version: 2,
+      rules_id: currentSyncRules().rules_id,
+    });
     const legacy = new ApiClient(
       fixture.server.publicOrigin,
       1,
@@ -579,8 +586,37 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     await expect(legacy.request("GET", "/v1/sync/records/after/0")).rejects.toMatchObject({
       code: "unavailable",
     });
-    // A checkpoint v2 (legacy) carries no shared state; v3 always does (checkpoint.ts `readCheckpoint`).
-    expect((await current(d1.log)).shared).toBeDefined();
+    const api = fixture.server.signed(d1.key);
+    const { records } = await api.request<SyncRecords>("GET", "/v1/sync/records/after/0");
+    const first = required(records.find((entry) => entry.kind === "checkpoint"));
+    const { header, checkpoint: info } = first;
+    expect(header.rules_id).toBe(currentSyncRules().rules_id);
+    const endpoint = `/v1/sync/checkpoints/${header.seq}`;
+    const [parts, { wraps }] = await Promise.all([
+      Promise.all(
+        Array.from({ length: info.part_count }, (_, index) =>
+          api.request<EpochPart>("GET", `${endpoint}/parts/${index}`),
+        ),
+      ),
+      api.request<SyncKeyWraps>("GET", `${endpoint}/wraps`),
+    ]);
+    const wasm = await wasmForSync();
+    const anchor = wasm.TrustAnchor.fromBytes(d1.anchor);
+    try {
+      const opened = anchor.open(d1.key, { header, info, parts, wraps });
+      try {
+        const bytes = opened.state;
+        try {
+          expect(decode(bytes)).toMatchObject({ version: 3 });
+        } finally {
+          bytes.fill(0);
+        }
+      } finally {
+        opened.free();
+      }
+    } finally {
+      anchor.free();
+    }
   });
 
   // ───── connect, get_public_key, ping (#77: js_bunker_connect and js_get_public_key, js_ping) ─────
@@ -598,8 +634,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(approvals.filter((entry) => entry.job === job)).toEqual([
         { device: 1, job, method: "connect", choice: "once" },
       ]);
-      // L50: the writer is enabled only in the isolated shared-client-metadata-e2e; here it stays off.
-      expect(sharedClientMetadataWriter()).toBe(false);
+      // L50: without the cutover confirmation the writer stays off.
+      expect(sharedClientMetadataWriter(2)).toBe(false);
       expect(displays.get(job)).not.toHaveProperty("clientMetadata");
       // The shared claim path: claim → defer (approval_pending) → approval claim → complete.
       const actions = jobPosts(job).map(({ action, step }) => step ?? action);
@@ -1892,7 +1928,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
 describe.skipIf(!e2eEnabled)("development Relay CA (shared)", () => {
   test("the default trust does not accept the fixture CA even for an allowlisted loopback", async () => {
-    const fixture = await launchSignerFixture(false, "shared");
+    const fixture = await launchSignerFixture(false);
     vi.stubGlobal("navigator", { locks: new SharedLocks() });
     const d1 = await owner(fixture.server, 0);
     try {

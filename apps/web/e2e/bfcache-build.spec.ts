@@ -1,9 +1,11 @@
 /* oxlint-disable eslint/max-lines-per-function -- Playwright の試験: 利用者の一つの流れを一つの試験に順に書く */
 // 文書を実際に離れたときのページの寿命（docs/ui-sheets.md 3.2・4.4、PR #130 のレビュー t279 の F2）。BFCache に入れる
-// 配信と、BFCache を止めない Chromium（playwright.config.ts の bfcache）で:
+// 配信と、BFCache を止めない Chromium（playwright.config.ts の bfcache-api1。版 1 のビルド）で:
 // - 別の文書へ移る（`pagehide`）と、ページの寿命を終える（キットの公開の待ちなどを止める）。
 // - BFCache から戻ったら、前の試行とその入力を捨て、新しい試行には新しい寿命（中止されていない signal）を渡す。
 // - 同じ文書の中の離脱（アプリの中のリンク）でも寿命を終える。取り消された遷移では終えない（ほかの試験）。
+// 版 1 のビルドで動かすのは、既定の版 2 のページが文書を離れるときに BFCache へ入ったり入らなかったりして、
+// `pageshow.persisted` の断言が揺れるため（`notRestoredReasons` は masked／navigation-canceled）。
 import { expect, test, type Page } from "@playwright/test";
 import { devicesHook, devicesLog, dialog, iPhone, useHarnessApp } from "./real-entry.ts";
 

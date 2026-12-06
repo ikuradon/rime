@@ -38,7 +38,7 @@ test.skipIf(!available)(
     try {
       const device = await owner(server, 0);
       try {
-        const legacy = server.signed(device.key);
+        const legacy = new ApiClient(server.publicOrigin, 1, device.key, server.forward);
         const posted: unknown[] = [];
         const transport = observeAppend(server.forward, posted);
         const shared = new ApiClient(server.publicOrigin, 2, device.key, transport);

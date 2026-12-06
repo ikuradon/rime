@@ -87,7 +87,13 @@ function stubFull(
     Object.assign(() => null, { prototype: { navigate: "" }, requestPermission: () => null }),
   );
   vi.stubGlobal("indexedDB", { open: () => null });
-  vi.stubGlobal("BroadcastChannel", class {});
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class extends EventTarget {
+      postMessage() {}
+      close() {}
+    },
+  );
   vi.stubGlobal("navigator", {
     serviceWorker: {
       addEventListener: () => {},

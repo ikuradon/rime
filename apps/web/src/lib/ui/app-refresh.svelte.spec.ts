@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vite-plus/test";
 import type { DeviceList } from "@rime/api-types";
+import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiClient } from "../api/index.ts";
 import {
   approvalFixtureOrigin as origin,
@@ -14,6 +15,7 @@ import {
 } from "../storage/test-support.ts";
 import type { Account } from "./account-flow.ts";
 import { AppState } from "./app.svelte.ts";
+import * as membership from "./membership.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -125,4 +127,29 @@ test("a refresh that retires during roster processing cannot assign the list (L1
   expect(result).toBeUndefined();
   expect(list).toBe(kept);
   expect(live).toHaveBeenCalledTimes(2);
+});
+
+test("a membership refresh displays confirmed rules mismatch even when the old log is readable", async () => {
+  const app = new AppState();
+  const api = new ApiClient(origin, 2);
+  const reread = vi.fn<Account["log"]["catchUp"]>();
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only refreshMembership's dependencies are needed
+  app.account = {
+    accountId,
+    key: { publicKey: device },
+    api,
+    log: { diagnostic: () => {}, catchUp: reread },
+  } as unknown as Account;
+  app.list = roster;
+  const failure = new SyncRulesMismatch();
+  const publish = vi.spyOn(membership, "syncMembership").mockRejectedValueOnce(failure);
+  try {
+    await expect(app.refreshMembership(roster)).rejects.toBe(failure);
+    expect(app.permissionFailure).toBe(
+      "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+    );
+    expect(reread).not.toHaveBeenCalled();
+  } finally {
+    publish.mockRestore();
+  }
 });

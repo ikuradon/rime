@@ -82,7 +82,7 @@ git fetch origin
 git switch --detach origin/main
 git merge-base --is-ancestor e649c4a HEAD && echo "main e649c4a included"
 git grep -n "NOTICE_ASK" apps/web/src/lib/worker/notice.ts | head -1   # SW の通知が入っている
-git grep -n "VITE_RIME_JOB_PROTOCOL" apps/web/src/lib/ui/runtime.ts    # shared のビルドの印（C6）
+git grep -n "VITE_RIME_JOB_PROTOCOL" apps/web/src/lib/api/protocol.ts  # shared のビルドの印（C6）
 git grep -n "PUBLIC_RIME_OBS_BUILD" apps/web/vite.config.ts            # 観測のビルドの印（C6）
 ```
 
@@ -767,13 +767,15 @@ shared では承認待ちの期限が既定 300 秒（`RIME_JOB_APPROVAL_TIMEOUT
    依存と Wasm の準備（`mise install && just install`、`wasm-pack build crates/rime-wasm --target web --release --locked`）**だけ**を行う
    （Wasm を作らないと WebApp の署名に使うバインディングがない）。新しいサーバのデータ（新しい `$T`）と shared のビルドは作らない（TU の後）。
    そのうえで旧 `$T/env.sh` を読み、前回と同じ `RIME_ORIGIN` を復元する（`. "$T/env.sh"; echo "$RIME_ORIGIN"`）。
-   旧い設定のまま `RIME_JOB_PROTOCOL` を設定しない（`env -u RIME_JOB_PROTOCOL`）。
-   `VITE_RIME_JOB_PROTOCOL=2` を付けずにビルドする（既存データを shared に切り替えない）:
+   未指定の既定は shared。TU の旧データには `RIME_JOB_PROTOCOL=legacy` を明示し、同じオリジンの WebApp・SW とキットを
+   `VITE_RIME_JOB_PROTOCOL=1` でビルドする。キットのオリジンも前回と同じ値を使う。
 
    ```sh
    cargo build -p rime-server --locked
-   PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build      # 観測なし・legacy。$RIME_ORIGIN は前回と同じ
-   ( . "$T/env.sh"; env -u RIME_JOB_PROTOCOL target/debug/rime-server )   # $T は旧
+   export PUBLIC_RIME_KIT_ORIGIN="$RIME_KIT_ORIGIN"
+   VITE_RIME_JOB_PROTOCOL=1 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build
+   VITE_RIME_JOB_PROTOCOL=1 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/kit build
+   ( . "$T/env.sh"; RIME_JOB_PROTOCOL=legacy target/debug/rime-server )   # $T は旧
    ```
 
    手順 2 のプロキシとトンネルを同じオリジンで起動し、手順 3 の経路の確認を通す。`curl -s $RIME_ORIGIN/v1/server | grep -o '"api_version":[0-9]*'` が

@@ -98,6 +98,7 @@ const localEvents = [
   "choice-accepted",
   "job-fence-rejected",
   "job-failed",
+  "rules-mismatch",
   "click-dismiss-failed",
   "click-clients",
   "click-clients-failed",
@@ -157,6 +158,7 @@ const pageEvents = [
   "click-page-received",
   "click-page-ignored",
   "outbound-reconcile-failed",
+  "rules-mismatch",
   "storage-stalled",
   "storage-lost",
 ] as const satisfies readonly LocalEvent[];

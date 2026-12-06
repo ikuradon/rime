@@ -103,6 +103,18 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "95bc1677f23becfbadfe7183c3c9fd9a5418de0dfb1447dee18523bd63b919de",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "I6 PR 4 は新規の API 2 の追記と epoch 公開に現行の印を付けて必須化する。過去の印なし・同系列の印付き履歴と公開済みの復旧の読取り、X の失敗の分類、平文・checkpoint の受理は同じ。受理は Rust と Web/WASM の sync-repair-vector および Web/WASM の公開済み復旧の再読で確認する。",
+      "repair_reread_start": true,
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

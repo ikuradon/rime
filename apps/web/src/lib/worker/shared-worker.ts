@@ -10,7 +10,7 @@ import type { PermissionLog } from "../sync/index.ts";
 import type { PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
-import { isRecord } from "../api/error.ts";
+import { isRecord, protocolMismatchMessage, SyncRulesMismatch } from "../api/error.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import {
@@ -709,10 +709,28 @@ export class SharedWorker {
     } catch (error) {
       if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
       else {
-        this.options.diagnostic?.("job-failed", job);
+        const mismatch = error instanceof SyncRulesMismatch;
+        this.options.diagnostic?.(mismatch ? "rules-mismatch" : "job-failed", job);
         this.options.report?.("approval.job", error);
+        if (mismatch) await this.showRulesUpdate(job, delivery);
       }
     }
+  }
+
+  private async showRulesUpdate(job: string, delivery?: Delivery): Promise<void> {
+    const spec = updateNotice();
+    spec.options.body = protocolMismatchMessage;
+    spec.options.tag = "rime-rules-update";
+    spec.options.renotify = false;
+    spec.options.silent = true;
+    const shown = await this.within(
+      this.show(spec, job, "general", crypto.randomUUID(), {
+        ...(delivery === undefined ? {} : { attempt: delivery.instance }),
+        reason: "update",
+      }),
+      COMMON_ATTEMPT_MS,
+    );
+    if (shown === true && delivery !== undefined) delivery.shown ??= "quiet";
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- one verified outcome governs the projection and claim

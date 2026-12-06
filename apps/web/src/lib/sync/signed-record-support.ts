@@ -1,5 +1,10 @@
 import { readFileSync } from "node:fs";
-import type { AppendSyncReply, SyncKeyWrap, SyncKeyWraps } from "@rime/api-types";
+import {
+  currentSyncRules,
+  type AppendSyncReply,
+  type SyncKeyWrap,
+  type SyncKeyWraps,
+} from "@rime/api-types";
 import type { DeviceServer } from "../account/integration-support.ts";
 import type { AccountWasm, DeviceKey } from "../account/wasm.ts";
 import { opId } from "../api/index.ts";
@@ -39,6 +44,7 @@ export async function appendRaw(
   createdAt?: number,
 ): Promise<AppendSyncReply> {
   const api = server.signed(device.key);
+  const rules = currentSyncRules();
   const [wasm, { wraps }] = await Promise.all([
     wasmForSync(),
     api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self"),
@@ -54,6 +60,7 @@ export async function appendRaw(
         after: snapshot.head,
         created_at: createdAt ?? api.now(),
         unique_tags: tagging === undefined ? [] : recordTags(keys, tagging),
+        ...(api.protocol === rules.api_protocol ? { rules_id: rules.rules_id } : {}),
       },
       encode(value),
     );

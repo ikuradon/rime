@@ -8,6 +8,11 @@ import { browser, registerOwner, required, stubStorage } from "./flow-support.ts
 import { Registration } from "./registration-flow.ts";
 import type { Runtime } from "./runtime.ts";
 
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
+
 let server: Awaited<ReturnType<typeof launchDeviceServer>>;
 beforeAll(async () => {
   if (available) server = await launchDeviceServer(3);

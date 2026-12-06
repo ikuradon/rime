@@ -24,6 +24,11 @@ import {
   type DeviceServer,
 } from "./integration-support.ts";
 
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
+
 const kitOrigin = "https://kit.rime.example";
 let server: DeviceServer;
 

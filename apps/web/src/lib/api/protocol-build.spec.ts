@@ -57,9 +57,9 @@ afterEach(() => {
 
 // Review t324 finding 5: the value the Web, the SW and the kit select from the same resolved env
 // (`protocol.ts`, re-exported by `ui/runtime.ts` and imported by the SW session and the kit entry).
-// The built products of explicit 1 and 2 are observed by 3b (`scripts/test-i6-c3.sh`, cutover.spec).
+// The built products of explicit 1 and default 2 are observed by 3b (`scripts/test-i6-c3.sh`, cutover.spec).
 test.each([
-  { configured: undefined, expected: 1 },
+  { configured: undefined, expected: 2 },
   { configured: "1", expected: 1 },
   { configured: "2", expected: 2 },
 ] as const)(

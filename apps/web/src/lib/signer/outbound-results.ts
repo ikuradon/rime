@@ -1,11 +1,14 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- durable phases share the same lock and storage scope
 import type { OutboundJob } from "@rime/api-types";
+import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiFailure, opId } from "../api/index.ts";
 import {
   activeOutboundDevice,
+  Connection,
   deleteSettledOutboundResults,
   outboundResults,
   saveOutboundResult,
+  WorkerDiagnostics,
   type CurrentDeviceRef,
   type OutboundReservation,
   type OutboundResultRow,
@@ -282,12 +285,33 @@ export class SharedOutbound {
       });
     } catch (error) {
       if (persisted.phase === "reserved") await this.jobs().release(job.job_id, job.lease);
+      if (error instanceof SyncRulesMismatch) {
+        // Preserve the outcome if it can be read. The journal can retry this read later.
+        await this.observe(persisted).catch(() => {});
+        return this.reportRulesMismatch(error);
+      }
       if (!(error instanceof ApiFailure || error instanceof NoReply)) throw error;
     }
     const status = await this.observe(persisted);
     if (status.kind === "completed" || status.kind === "released")
-      await this.log.reconcileOutbound?.().catch(() => {});
+      await this.log.reconcileOutbound?.().catch(async (error: unknown) => {
+        if (error instanceof SyncRulesMismatch) await this.reportRulesMismatch(error);
+      });
     return status;
+  }
+
+  private async reportRulesMismatch(error: SyncRulesMismatch): Promise<never> {
+    const { db } = this.context;
+    try {
+      if (db instanceof Connection) {
+        const diagnostics = new WorkerDiagnostics(db);
+        diagnostics.local("rules-mismatch");
+        await diagnostics.flush();
+      }
+    } catch {
+      console.warn("Could not record shared outbound rules mismatch");
+    }
+    throw error;
   }
 
   private async observe(row: OutboundResultRow, manual = false): Promise<OutboundStatus> {

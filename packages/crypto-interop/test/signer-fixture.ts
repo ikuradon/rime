@@ -299,7 +299,10 @@ async function mockPush(key: Buffer, cert: Buffer) {
  * The server's job protocol is always explicit (I6 §6.1): the legacy C2 suite passes `legacy` with API 1
  * and the shared suite passes `shared` with API 2. `server.signed` builds a client of the same API.
  */
-export async function launchSignerFixture(loopbackRelayCa: boolean, protocol: "legacy" | "shared") {
+export async function launchSignerFixture(
+  loopbackRelayCa: boolean,
+  protocol?: "legacy" | "shared",
+) {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
   const children = new Set<ChildProcess>();

@@ -8,6 +8,7 @@ use rime_core::{
     seal_record,
   },
   server::head_of,
+  sync::{seal_marked_checkpoint, seal_marked_record},
 };
 use rime_server::store::CounterKind;
 use rusqlite::params;
@@ -269,9 +270,37 @@ pub(super) fn checkpoint(
   kits: &[PublicKey],
   carried_tags: &[[u8; 32]],
 ) -> SealedCheckpoint {
+  checkpoint_for(false, author, anchor, version, browsers, kits, carried_tags)
+}
+
+pub(super) fn marked_checkpoint(
+  author: &DeviceKey,
+  anchor: &TrustAnchor,
+  version: u64,
+  browsers: &[PublicKey],
+  kits: &[PublicKey],
+  carried_tags: &[[u8; 32]],
+) -> SealedCheckpoint {
+  checkpoint_for(true, author, anchor, version, browsers, kits, carried_tags)
+}
+
+fn checkpoint_for(
+  marked: bool,
+  author: &DeviceKey,
+  anchor: &TrustAnchor,
+  version: u64,
+  browsers: &[PublicKey],
+  kits: &[PublicKey],
+  carried_tags: &[[u8; 32]],
+) -> SealedCheckpoint {
   let members: Vec<_> = browsers.iter().chain(kits).copied().collect();
   let state = vec![21; 40_000];
-  seal_checkpoint(
+  let seal = if marked {
+    seal_marked_checkpoint
+  } else {
+    seal_checkpoint
+  };
+  seal(
     author,
     EpochKeys::generate(anchor.account(), anchor.epoch() + 1, &mut OsRng),
     &CheckpointDraft {
@@ -388,10 +417,34 @@ pub(super) fn record(
   base: &SyncHead,
   tags: &[[u8; 32]],
 ) -> AppendSyncRecord {
+  record_for(false, author, keys, base, tags)
+}
+
+pub(super) fn marked_record(
+  author: &DeviceKey,
+  keys: &EpochKeys,
+  base: &SyncHead,
+  tags: &[[u8; 32]],
+) -> AppendSyncRecord {
+  record_for(true, author, keys, base, tags)
+}
+
+fn record_for(
+  marked: bool,
+  author: &DeviceKey,
+  keys: &EpochKeys,
+  base: &SyncHead,
+  tags: &[[u8; 32]],
+) -> AppendSyncRecord {
+  let seal = if marked {
+    seal_marked_record
+  } else {
+    seal_record
+  };
   AppendSyncRecord {
     op_id: op(),
     suppress_push: None,
-    record: seal_record(
+    record: seal(
       author,
       keys,
       &RecordDraft {

@@ -13,7 +13,7 @@ afterEach(() => {
 
 const reply = (serverTime: number) =>
   Response.json({
-    api_version: 1,
+    api_version: 2,
     server_time: serverTime,
     server_version: "x",
     vapid_public_key: "k",

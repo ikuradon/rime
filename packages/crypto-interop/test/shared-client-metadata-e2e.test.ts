@@ -1,10 +1,10 @@
 /* oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- exercises real devices, relay, WASM and push */
 // oxlint-disable vitest/no-conditional-in-test, vitest/no-conditional-expect -- the session fixture opens conditionally like shared-worker-e2e
-// L50（I6 PR 2、docs/i6-shared-switch.md §3）: 書き手を有効にするのは、この隔離した試験だけ（製品は既定で無効、PR 4 で
-// 有効化）。申告つきの待ちを別の端末が表示・選択し、切替をまたぐ待ちは元の表示で続け、空の申告は旧い digest のまま。
+// L50（docs/i6-shared-switch.md §3）: 配備の確認を模擬し、申告つきの待ちを別端末で表示・選択する。
+// 切替をまたぐ待ちは元の表示で続け、空の申告は旧い digest のまま。
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterAll, expect, test, vi } from "vite-plus/test";
+import { expect, test, vi } from "vite-plus/test";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { v2 as nip44 } from "nostr-tools/nip44";
 import { SimplePool } from "nostr-tools/pool";
@@ -37,28 +37,16 @@ import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
-const gate = vi.hoisted(() => {
-  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
-  return { enabled: false };
-});
-// The writer gate takes no input in a product build; this isolated test injects its value.
-vi.mock("../../../apps/web/src/lib/signer/client-metadata-gate.ts", () => ({
-  clientMetadataWriterEnabled: () => gate.enabled,
-}));
-afterAll(() => {
-  vi.unstubAllEnvs();
-});
-
 function useWriter(enabled: boolean): void {
-  gate.enabled = enabled;
-  expect(sharedClientMetadataWriter()).toBe(enabled);
+  vi.stubEnv("VITE_RIME_L50_CUTOVER_CONFIRMED", enabled ? "1" : undefined);
+  expect(sharedClientMetadataWriter(2)).toBe(enabled);
 }
 
 test.skipIf(!e2eEnabled)(
   "L50: another device shows and selects the claimed display; a wait across the switch keeps its original display and digest",
   async () => {
     // 既定では無効（API 2 を明示していても）。
-    expect(sharedClientMetadataWriter()).toBe(false);
+    expect(sharedClientMetadataWriter(2)).toBe(false);
     const fixture = await launchSignerFixture(true, "shared");
     const trusted = getCACertificates("default");
     setDefaultCACertificates([...trusted, fixture.ca]);
@@ -342,7 +330,7 @@ test.skipIf(!e2eEnabled)(
         ),
       ).toEqual([]);
     } finally {
-      gate.enabled = false;
+      vi.unstubAllEnvs();
       pool.destroy();
       await server.close();
       dispose(d1, local);

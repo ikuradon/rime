@@ -279,7 +279,7 @@ impl Incident {
     .await;
     let account = ok::<DeviceList>(&signed(&app, &writer, "GET", DEVICES, vec![]).await).account_id;
     let anchor = genesis(&account, &writer);
-    let epoch = checkpoint(
+    let epoch = marked_checkpoint(
       &writer,
       &anchor,
       version(&files, &account, 2),

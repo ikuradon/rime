@@ -107,7 +107,7 @@ async fn assert_job_samples(metrics_addr: SocketAddr) {
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,

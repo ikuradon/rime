@@ -1,6 +1,6 @@
 // oxlint-disable eslint/max-lines -- Signing, transport, and clock correction share the request lifetime.
-import { MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
-import { ApiFailure, isRecord, responseFailure } from "./error.ts";
+import { currentSyncRules, MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
+import { ApiFailure, isRecord, responseFailure, SyncRulesMismatch } from "./error.ts";
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 type RequestGuard = (method: Method, target: string, body: Uint8Array) => Promise<void>;
@@ -258,10 +258,35 @@ export class ApiClient {
       throw new ApiFailure("invalid_response", response.status);
     }
     signal?.throwIfAborted();
-    if (!response.ok) throw responseFailure(response.status, json);
+    if (!response.ok) {
+      const error = responseFailure(response.status, json);
+      if (
+        signed &&
+        method === "POST" &&
+        (target === "/v1/sync/records" || target === "/v1/sync/epochs") &&
+        error.status === 409 &&
+        error.code === "conflict"
+      )
+        await this.confirmWriteRules();
+      throw error;
+    }
     // Endpoints own their success type. The transport owns HTTP/error validation.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     return json as T;
+  }
+
+  private async confirmWriteRules(): Promise<void> {
+    const current = currentSyncRules();
+    if (this.protocol !== current.api_protocol) return;
+    // A 409 is also used for normal write races. Keep it if the server's rules
+    // cannot be confirmed, or if its announcement changed API protocol.
+    const info = await this.withRequestTimeout(5_000)
+      .interruptOnAbort()
+      .server()
+      .catch(() => null);
+    const id = info?.rules_id;
+    if (typeof id === "string" && /^[0-9a-f]{64}$/u.test(id) && id !== current.rules_id)
+      throw new SyncRulesMismatch();
   }
 
   private headers(

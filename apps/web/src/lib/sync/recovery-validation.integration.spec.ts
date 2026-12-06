@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- Exercises complete kit and receiver traffic with the signed-log fixture.
-import { afterAll, assert, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, assert, beforeAll, expect, test, vi } from "vite-plus/test";
 import { cancelRevocation, devices, recoverySource, revokeDevice } from "../account/index.ts";
 import {
   available,
@@ -26,6 +26,11 @@ import { LogStore } from "./store.ts";
 import type { SessionApproval } from "./types.ts";
 import { encodeLogRecord, updateRequired } from "./wire.ts";
 import { serverInfo } from "../api/test-support.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 const allowedOrigin = "https://kit.rime.example";
 let server: DeviceServer;

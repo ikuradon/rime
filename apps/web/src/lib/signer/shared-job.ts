@@ -136,8 +136,9 @@ function inbound(
     const eventId =
       request?.method === "sign_event" ? options.wasm.eventId(request.event) : undefined;
     const plain = displayFor(identity.client, options.userKey, request, eventId);
-    // L50: the writer is off by default; readers accept the field from any build.
-    const display = sharedClientMetadataWriter() ? withClaimedClient(plain, request) : plain;
+    const display = sharedClientMetadataWriter(options.api.protocol)
+      ? withClaimedClient(plain, request)
+      : plain;
     const input: Inbound = {
       options,
       context,

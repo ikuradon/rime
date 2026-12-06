@@ -74,7 +74,7 @@ async fn shared_prepare_with_two_seconds_left_preserves_lease_for_renewal() {
   );
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -347,7 +347,7 @@ async fn shared_request_binding_and_authorization_choose_one_completion() {
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -538,10 +538,53 @@ async fn protocol_mismatches_reject_all_gated_api_families() {
 }
 
 #[tokio::test]
+async fn shared_requires_current_rules_on_new_appends_and_epoch_publication() {
+  let f = shared_fixture(300).await;
+  let account = Hex32::from_bytes(&f.account);
+  let anchor = sync::genesis(&account, &f.device);
+  let version = sync::version(&f.files, &account, 2);
+  let members = [f.device.public_key()];
+
+  let unmarked = sync::checkpoint(&f.device, &anchor, version, &members, &[], &[]);
+  sync::stage(&f.app, &f.device, &unmarked, NOW).await;
+  let publish = unmarked.publish(random());
+  failure(
+    &signed_at(
+      &f.app,
+      &f.device,
+      "POST",
+      "/v1/sync/epochs",
+      json(&publish),
+      NOW,
+    )
+    .await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  assert_eq!(row_count(&f.main(), "SELECT count(*) FROM sync_epochs"), 0);
+
+  let marked = sync::marked_checkpoint(&f.device, &anchor, version, &members, &[], &[]);
+  let head = sync::stage_publish(&f.app, &f.device, &marked, NOW).await;
+  let unmarked = sync::record(&f.device, &marked.keys, &head, &[random()]);
+  failure(
+    &sync::append(&f.app, &f.device, &unmarked, NOW).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  assert_eq!(row_count(&f.main(), "SELECT count(*) FROM sync_entries"), 1);
+
+  let marked = sync::marked_record(&f.device, &marked.keys, &head, &[random()]);
+  assert_eq!(
+    ok::<rime_api::AppendSyncReply>(&sync::append(&f.app, &f.device, &marked, NOW).await),
+    rime_api::AppendSyncReply::Appended { seq: 2 },
+  );
+}
+
+#[tokio::test]
 async fn protocol_two_worker_cannot_publish_staged_epoch_after_rollback_to_legacy() {
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
-  let candidate = sync::checkpoint(
+  let candidate = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     sync::version(&f.files, &account, 2),
@@ -708,7 +751,7 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -754,7 +797,7 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
   )
   .unwrap();
   let signed = round.sign_user(&device_commitment, &share).unwrap();
-  let mut write = sync::record(&f.device, &epoch.keys, &head, &[random()]);
+  let mut write = sync::marked_record(&f.device, &epoch.keys, &head, &[random()]);
   write.suppress_push = Some(true);
   let next = rime_core::server::head_of(&write.record.header);
   ok::<rime_api::AppendSyncReply>(&sync::append(&f.app, &f.device, &write, NOW).await);
@@ -808,7 +851,7 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
 async fn membership_head(f: &Fixture) -> (SyncHead, u64) {
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -1052,7 +1095,7 @@ async fn shared_and_legacy_reclaim_do_not_return_an_interrupted_response_commitm
     let epoch_data = if shared {
       let account = Hex32::from_bytes(&f.account);
       let version = sync::version(&f.files, &account, 2);
-      let epoch = sync::checkpoint(
+      let epoch = sync::marked_checkpoint(
         &f.device,
         &sync::genesis(&account, &f.device),
         version,
@@ -1127,7 +1170,7 @@ async fn shared_restore_of_wait_snapshot_never_replaces_the_selected_response() 
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -1177,7 +1220,7 @@ async fn shared_revoked_resume_owner_returns_wait_and_old_membership_cannot_auth
   let (second, _, _) = f.second_device().await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -1276,7 +1319,7 @@ async fn shared_response_t1_before_deadline_loses_to_expiry_at_t2() {
   let f = shared_fixture(120).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -1323,7 +1366,7 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   let f = shared_fixture(120).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,

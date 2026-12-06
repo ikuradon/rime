@@ -76,7 +76,7 @@ function pushAddress(port) {
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Fixture initialization and its cleanup own the same resources.
-export async function startServer(protocol = "shared") {
+export async function startServer(protocol) {
   const directory = await mkdtemp(join(target, "i6-c3", "case-"));
   const trusted = getCACertificates("default");
   const listeners = [];
@@ -109,11 +109,11 @@ export async function startServer(protocol = "shared") {
   try {
     const web = join(directory, "web");
     const kitRoot = join(directory, "kit");
-    const serveBuilds = (mode) =>
-      Promise.all([
-        pointBuild(process.env["RIME_WEB_BUILD_DIR"], web, mode),
-        pointBuild(process.env["RIME_KIT_BUILD_DIR"], kitRoot, mode),
-      ]);
+    const serveBuilds = (
+      mode,
+      webBuild = process.env["RIME_WEB_BUILD_DIR"],
+      kitBuild = process.env["RIME_KIT_BUILD_DIR"],
+    ) => Promise.all([pointBuild(webBuild, web, mode), pointBuild(kitBuild, kitRoot, mode)]);
     await serveBuilds(protocol);
     const tls = process.env["RIME_C3_TLS"];
     const [cert, tlsKey] = await Promise.all([
@@ -139,7 +139,7 @@ export async function startServer(protocol = "shared") {
       RIME_PUBLIC_ORIGIN: webOrigin,
       RIME_KIT_ORIGIN: kitOrigin,
       RIME_RELAY_URL: relayUrl,
-      RIME_JOB_PROTOCOL: protocol,
+      ...(protocol === "default" ? {} : { RIME_JOB_PROTOCOL: protocol }),
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: join(tls, "cert.der"),
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "open",
@@ -195,8 +195,11 @@ export async function startServer(protocol = "shared") {
        FROM jobs WHERE client_key = unhex(?) AND outbound_device IS NULL ORDER BY rowid DESC LIMIT 1`,
     );
     const start = async (mode, executable = binary) => {
+      const next = { ...env, RIME_ADDR: upstream };
+      if (mode === "default") delete next.RIME_JOB_PROTOCOL;
+      else next.RIME_JOB_PROTOCOL = mode;
       child = spawn(executable, [], {
-        env: { ...env, RIME_ADDR: upstream, RIME_JOB_PROTOCOL: mode },
+        env: next,
         stdio: ["ignore", "pipe", "ignore"],
       });
       await upstreamPort(child);
@@ -239,6 +242,14 @@ export async function startServer(protocol = "shared") {
           (SELECT count(*) FROM shared_log_intents) AS intents`)
           .all(),
       ],
+      rulesInLog: () =>
+        db
+          .prepare("SELECT entry FROM sync_entries ORDER BY seq")
+          .all()
+          .map(({ entry }) => {
+            const { kind, header, record } = JSON.parse(Buffer.from(entry).toString("utf8"));
+            return { kind, rules: (header ?? record.header).rules_id };
+          }),
       kitPath: (name) => join(directory, name),
       pushAddress: () => pushAddress(pushPort),
       keys: () =>

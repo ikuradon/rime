@@ -3,6 +3,10 @@
 // - 入力の部品（照合コードの欄）は作り直され、打った値は消える。
 // - 照合の試行の表示の記録とガードの元を捨て、最初の段階から。`pagehide` で止めた旧 `run` が返っていなければ、
 //   開始の抑止だけを残す（前の試行のことは言わない）。旧 `run` が返ると抑止は解ける。
+// この試験は BFCache からの復元の経路を必ず通す（`pageshow.persisted` が true であることを断言する）ので、`bfcache-api1`
+// の projects（playwright.config.ts）で、版 1（`VITE_RIME_JOB_PROTOCOL=1`）のビルドを使う。既定の版 2 のページは、文書を
+// 離れるときに BFCache へ入ったり入らなかったりする（`notRestoredReasons` は masked／navigation-canceled）ので、同じ断言は
+// 揺れる。版 2 の既定のビルドでは、復元の有無によらない不変条件を devices-sas-default-bfcache-build.spec.ts が確かめる。
 import { expect, test, type Page } from "@playwright/test";
 import { devicesHook, devicesLog, iPhone, sasPoint } from "./real-entry.ts";
 import { addSheet, advanceTo, begin, openAdd, start, TEXT } from "./devices-sas-support.ts";

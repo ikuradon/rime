@@ -969,14 +969,16 @@ test.skipIf(!available)(
   async () => {
     const { second, server, wasm } = required();
     const head = await headAfter(second);
-    // 印の無い、読めない記録（製品の書き手は PR 4 まで印を付けない）。
+    // Reproduce a historical server response with a genuinely signed unmarked record.
     const { wraps } = await second.api.request<{ wraps: Parameters<Wasm["openWrap"]>[2][] }>(
       "GET",
       "/v1/sync/keys/self",
     );
     const wrap = wraps.at(-1);
     if (!wrap) throw new Error("no epoch keys");
+    const row = await savedRow(second);
     const keys = wasm.openWrap(second.key, second.accountId, wrap);
+    const anchor = wasm.TrustAnchor.fromBytes(row.anchor);
     try {
       const record = wasm.sealRecord(
         second.key,
@@ -984,19 +986,22 @@ test.skipIf(!available)(
         { after: head, created_at: second.api.now(), unique_tags: [] },
         Uint8Array.of(0x7b),
       );
-      const reply = await v2(server, second.key).request<{ result: string }>(
-        "POST",
-        "/v1/sync/records",
-        { op_id: opId(), record },
-      );
-      expect(reply.result).toBe("appended");
+      const next = anchor.extend([record.header]);
+      try {
+        const response = { head: next.head, records: [{ kind: "record", record }] };
+        const { fetcher } = rewriting(server, (path, body) =>
+          path === `/v1/sync/records/after/${head.seq}` ? response : body,
+        );
+        const result = await readFrom(row, { fetcher });
+        expect(result.error).toBeDefined();
+        expect(result.trace.stopped?.observed.kind).toBe("rules");
+      } finally {
+        next.free();
+      }
     } finally {
+      anchor.free();
       keys.free();
     }
-    const row = await savedRow(second);
-    const result = await readFrom(row);
-    expect(result.error).toBeDefined();
-    expect(result.trace.stopped?.observed.kind).toBe("rules");
     expect((await savedRow(second)).head).toEqual(row.head);
   },
   120_000,

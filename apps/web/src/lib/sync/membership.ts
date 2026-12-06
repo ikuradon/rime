@@ -1,4 +1,9 @@
-import type { AppendSyncReply, DeviceList, SyncHead } from "@rime/api-types";
+import {
+  currentSyncRules,
+  type AppendSyncReply,
+  type DeviceList,
+  type SyncHead,
+} from "@rime/api-types";
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/index.ts";
 import { writableCheckpointVersion } from "./checkpoint.ts";
@@ -16,6 +21,7 @@ const MEMBERSHIP_RECHECK_SEC = 5 * 60;
 /** A future-epoch record at this exact head can never be appended. If another
  * publisher reaches that epoch first, the probe's base is already stale. */
 async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog): Promise<number> {
+  const rules = currentSyncRules();
   const keys = wasm.EpochKeys.generate(accountId, BigInt(row.epoch + 1));
   try {
     const reply = await api.request<AppendSyncReply>("POST", "/v1/sync/records", {
@@ -27,6 +33,7 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
           after: row.head,
           created_at: api.now(),
           unique_tags: [],
+          ...(api.protocol === rules.api_protocol ? { rules_id: rules.rules_id } : {}),
         },
         new Uint8Array([0]),
       ),

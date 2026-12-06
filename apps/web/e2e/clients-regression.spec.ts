@@ -349,9 +349,13 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       cards: await cards(page),
     };
     await hook(page, "release");
+    // 切断の完了の後の一覧取得は二つ: 前のページの操作の finally と、戻ったページの再開（ロックを待ってから読む）。
+    // 二つは別のページの並行した続きで、順が決まっていない（戻ったページが先に読み終え、「一覧を更新する」が
+    // 押せるようになった後に、前のページの読み直しが来ることがある）。ボタンの状態では二つ目を待てないので、
+    // 呼び出しの数そのものを待つ（上の M3 のブロックと同じ）。
     await expect
       .poll(() => callsOf(page, "listClients"))
-      .toBeGreaterThan(before.calls["listClients"] ?? 0);
+      .toBe((before.calls["listClients"] ?? 0) + 2);
     await idle(page);
     const { logoutIds, ...rest } = delta(before, await clientsLog(page));
     expect({
