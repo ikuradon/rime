@@ -213,7 +213,7 @@ export function start(): void {
   };
 
   // 観測の送信の完了は、処理の Promise とは別に waitUntil へ登録する（処理は観測先の遅れを待たない）。
-  function observed<T>(event: ExtendableEvent, work: Promise<T>): Promise<T> {
+  function observed<T>(event: Pick<ExtendableEvent, "waitUntil">, work: Promise<T>): Promise<T> {
     event.waitUntil(observer.after(work));
     return work;
   }
@@ -227,7 +227,7 @@ export function start(): void {
   }
 
   function waitForShared(
-    event: ExtendableEvent,
+    event: Pick<ExtendableEvent, "waitUntil">,
     work: Promise<void>,
     sweep: () => Promise<void>,
   ): void {
@@ -261,6 +261,44 @@ export function start(): void {
     } finally {
       await diagnostics.flush();
     }
+  }
+
+  /**
+   * B1 diagnostics: a `push-done` row once the promises this listener registered through `lifetime` have settled
+   * (the push work, its observation, the shared sweep and the window trace, each with its ring flush). Keep-alives
+   * go to the event directly and are not waited for: the event may still be extended by them after the row, and a
+   * keep-alive registered by the handler while the listener runs is not covered either. `count` is this SW global's
+   * ring queue at that moment, which can include writes of other events. A missing row next to a stall points at
+   * this push. Probe-build probe pushes return before this.
+   */
+  function trackPush(
+    event: ExtendableEvent,
+    attempt: string,
+    at: number,
+  ): { lifetime: Pick<ExtendableEvent, "waitUntil">; done: () => void } {
+    const pending: Promise<unknown>[] = [];
+    const lifetime = {
+      waitUntil(promise: Promise<unknown>): void {
+        pending.push(promise);
+        event.waitUntil(promise);
+      },
+    };
+    const done = (): void => {
+      event.waitUntil(
+        (async () => {
+          // Iterated now: only the promises registered so far.
+          await Promise.allSettled(pending);
+          diagnostics.local("push-done", {
+            attempt,
+            count: diagnostics.pendingWrites(),
+            durationMs: Math.max(0, Date.now() - at),
+            run,
+          });
+          await diagnostics.flush();
+        })(),
+      );
+    };
+    return { lifetime, done };
   }
 
   self.addEventListener("push", (event) => {
@@ -307,11 +345,12 @@ export function start(): void {
     observer.pushReceived(data);
     const message = parsePushMessage(data);
     const attempt = crypto.randomUUID();
+    const { lifetime, done: pushDone } = trackPush(event, attempt, at);
     const keepAlive = (pending: Promise<void>) => {
       event.waitUntil(pending);
     };
     if (shared === undefined) {
-      event.waitUntil(observed(event, handler.handle(data, keepAlive, attempt)));
+      lifetime.waitUntil(observed(lifetime, handler.handle(data, keepAlive, attempt)));
     } else {
       if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
@@ -321,9 +360,9 @@ export function start(): void {
               .catch(() => {})
           : handler.handle(data, keepAlive, attempt);
       waitForShared(
-        event,
+        lifetime,
         observed(
-          event,
+          lifetime,
           message?.type === "job" || message?.type === "sync"
             ? work.then(() => shared.tick(message.account_id))
             : work,
@@ -331,7 +370,7 @@ export function start(): void {
         collectShared,
       );
     }
-    event.waitUntil(
+    lifetime.waitUntil(
       finishDiagnostics(
         traceWindows(self.clients, diagnostics, "push-windows", attempt, {
           ...(message?.type === "job" && { job: message.job_id }),
@@ -339,7 +378,8 @@ export function start(): void {
         }),
       ),
     );
-    event.waitUntil(collect());
+    lifetime.waitUntil(collect());
+    pushDone();
   });
 
   function sameOriginWindow(source: ExtendableMessageEvent["source"]): boolean {

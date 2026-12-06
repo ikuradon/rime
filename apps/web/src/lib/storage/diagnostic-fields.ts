@@ -1,3 +1,6 @@
+import { STORES } from "./schema.ts";
+import { STALL_OPS } from "./stall.ts";
+
 export const diagnosticUuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -60,6 +63,10 @@ const states = ["visible", "hidden"] as const;
 /** The DOMException name of a lost storage connection (never its message). */
 const errorNames = ["UnknownError", "InvalidStateError"] as const;
 const surfaces = ["banner", "sheet"] as const;
+/** B1: the interactive storage call that did not settle in time. */
+const ops = STALL_OPS;
+const modes = ["readonly", "readwrite"] as const;
+const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
 
 export interface DiagnosticFields {
   source?: (typeof sources)[number];
@@ -79,6 +86,12 @@ export interface DiagnosticFields {
   trigger?: (typeof triggers)[number];
   state?: (typeof states)[number];
   surface?: (typeof surfaces)[number];
+  op?: (typeof ops)[number];
+  mode?: (typeof modes)[number];
+  /** Store names of the transaction, joined with `+`. */
+  stores?: string;
+  /** Milliseconds from the start of the transaction to the abort its signal asked for. */
+  abortMs?: number;
   errorName?: (typeof errorNames)[number];
 }
 
@@ -90,7 +103,8 @@ function nonNegativeInteger(value: number | undefined): value is number {
 // oxlint-disable-next-line eslint/complexity -- one allowlist check per stored field
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
-  const { run, doc, fence, trigger, state, surface, errorName } = fields;
+  const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
+  const { errorName } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -106,6 +120,11 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(trigger !== undefined && triggers.includes(trigger) && { trigger }),
     ...(state !== undefined && states.includes(state) && { state }),
     ...(surface !== undefined && surfaces.includes(surface) && { surface }),
+    ...(op !== undefined && ops.includes(op) && { op }),
+    ...(mode !== undefined && modes.includes(mode) && { mode }),
+    ...(typeof stores === "string" &&
+      stores.split("+").every((name) => storeNames.has(name)) && { stores }),
+    ...(nonNegativeInteger(abortMs) && { abortMs }),
     ...(errorName !== undefined && errorNames.includes(errorName) && { errorName }),
   };
 }

@@ -221,7 +221,7 @@ test("the displayed countdown follows the corrected clock and disables expired d
 });
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- One pending ledger read spans both stages of the screen.
-test("records a suppressed refresh and the reads that precede completed display", async () => {
+test("records a suppressed refresh and the ledger read that precedes completed display", async () => {
   const ledger = Promise.withResolvers<CatchUpResult>();
   const catchUp = vi.fn<() => Promise<CatchUpResult>>(() => ledger.promise);
   mocks.outcome.mockResolvedValue({
@@ -244,18 +244,12 @@ test("records a suppressed refresh and the reads that precede completed display"
       expect(rows).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ event: "confirmation-stage", job, result: "checking" }),
-          expect.objectContaining({
-            event: "confirmation-mailbox",
-            job,
-            result: "ok",
-          }),
           expect.objectContaining({ event: "confirmation-ledger-started", job }),
           expect.objectContaining({ event: "confirmation-refresh-suppressed", job, count: 2 }),
         ]),
       );
-      expect(
-        rows.find((row) => row.event === "confirmation-mailbox")?.durationMs,
-      ).toBeGreaterThanOrEqual(0);
+      // B1 (t430 P2-1): a terminal outcome is shown without reading the mailbox first.
+      expect(rows.some((row) => row.event.startsWith("confirmation-mailbox"))).toBe(false);
     });
     expect(mocks.outcome).toHaveBeenCalledTimes(1);
     ledger.resolve({

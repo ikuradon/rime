@@ -1,6 +1,7 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 確認の部品。判断の入口と、表示の部品・文言の import がある
   import { resolve } from "$app/paths";
+  import type { JobOutcome } from "@rime/api-types";
   import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
   import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
@@ -11,6 +12,14 @@
   } from "../shared-navigation.ts";
   import { submitSharedChoice } from "../shared-choice.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
+  // B1: storage that never answers (docs in storage/stall.ts).
+  import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
+  import {
+    EXPIRY_CLASSIFY_MS,
+    READ_STALLED_NOTICE,
+    SAVE_STALLED_NOTICE,
+    within,
+  } from "../storage-stall.ts";
   import {
     requestExpiredNotice,
     validSelection,
@@ -37,6 +46,9 @@
   let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
+  // B1: the saving of a decision could not be confirmed / the mailbox could not be read in time.
+  let saveStalled = $state(false);
+  let readStalled = $state(false);
   let now = $state(0);
   const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
   const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
@@ -75,21 +87,20 @@
       running = true;
       try {
         const outcome = await approvalOutcome(account, ids.job, diagnostics);
-        const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
-          mailbox.read(ids, signal.signal),
-        );
         signal.signal.throwIfAborted();
         if (
           outcome.state === "completed" ||
           outcome.state === "expired_with_response" ||
           outcome.state === "closed"
         ) {
-          row = undefined;
-          const expired = await signatureExpired(account, outcome, diagnostics);
-          signal.signal.throwIfAborted();
-          phase = expired ? "signature_expired" : outcome.state;
+          await showEnd(outcome, outcome.state, signal.signal);
           return;
         }
+        const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
+          settleOnStall("mailbox-read", (read) => mailbox.read(ids, read), signal.signal),
+        );
+        signal.signal.throwIfAborted();
+        readStalled = false;
         // A reopened page can still explain an expired form if the same fence is on record.
         const current = saved !== undefined && matchesApproval(saved, outcome) ? saved : undefined;
         if (current?.fence !== row?.fence) {
@@ -98,8 +109,11 @@
         }
         now = account.api.now();
         row = current;
+        // A late commit of a stalled save shows as submitted: the notice is answered.
+        if (current !== undefined && current.phase !== "ready") saveStalled = false;
         delay = 5000;
-      } catch {
+      } catch (error) {
+        if (isStorageStalled(error) && !signal.signal.aborted) readStalled = true;
         delay = Math.min(delay + 5000, 15000);
         if (!signal.signal.aborted) row = undefined;
       } finally {
@@ -127,10 +141,29 @@
     };
   });
 
+  /**
+   * B1: the server-verified end does not need the mailbox, so a storage stall cannot hide it. The expiry
+   * classification reads the local ledger: bounded, and the server's state stands if it cannot finish.
+   */
+  async function showEnd(
+    outcome: JobOutcome,
+    state: "completed" | "expired_with_response" | "closed",
+    signal: AbortSignal,
+  ): Promise<void> {
+    row = undefined;
+    readStalled = false;
+    const expired =
+      state === "completed" &&
+      (await within(signatureExpired(account, outcome, diagnostics), EXPIRY_CLASSIFY_MS, false));
+    signal.throwIfAborted();
+    phase = expired ? "signature_expired" : state;
+  }
+
   async function submit(selection: SharedSelection): Promise<void> {
     const form = row;
     if (form?.phase !== "ready" || submitting) return;
     failure = false;
+    // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
     try {
       await submitSharedChoice(
@@ -138,12 +171,15 @@
         form,
         selection,
         () => {
+          saveStalled = false;
           row = { ...form, phase: "submitted" };
         },
         diagnostics,
       );
-    } catch {
-      failure = true;
+    } catch (error) {
+      // A stalled save has an unknown outcome. A retry is refused unless the row is still ready.
+      if (isStorageStalled(error)) saveStalled = true;
+      else failure = true;
     } finally {
       submitting = false;
     }
@@ -323,6 +359,9 @@
   {#if failure}
     <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
   {/if}
+  {#if saveStalled}
+    <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
+  {/if}
   {#if row.phase === "ready" && remaining > 0}
     {#if row.display.method !== "connect"}
       <h2 class="section">どうしますか</h2>
@@ -397,5 +436,8 @@
 {/if}
 {#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+{/if}
+{#if (saveStalled && row === undefined) || (readStalled && !saveStalled)}
+  <p class="error" role="alert">{saveStalled ? SAVE_STALLED_NOTICE : READ_STALLED_NOTICE}</p>
 {/if}
 <p><a href={resolve("/")}>ホームへ</a></p>

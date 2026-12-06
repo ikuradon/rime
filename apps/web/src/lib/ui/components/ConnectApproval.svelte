@@ -16,6 +16,9 @@
   import { nextBound, isBound, type BoundJob, type ConnectResult } from "../connect-approval.ts";
   import { CONNECTED, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { submitSharedChoice } from "../shared-choice.ts";
+  // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts).
+  import { isStorageStalled } from "../../storage/index.ts";
+  import { SAVE_STALLED_NOTICE } from "../storage-stall.ts";
   import {
     approvalOutcome,
     listenForSharedChanges,
@@ -53,6 +56,7 @@
   let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
+  let saveStalled = $state(false);
   let now = $state(0);
   /** このシートで終わりまで出した要求。もう一度は出さない。 */
   const settled = new SvelteSet<string>();
@@ -106,6 +110,8 @@
     mine = false;
     lost = false;
     failure = false;
+    // B1: a save notice belongs to the decision attempted on the previous request, never to this one.
+    saveStalled = false;
     template = "minimal";
   }
 
@@ -113,6 +119,7 @@
     bound = undefined;
     row = undefined;
     verified = false;
+    saveStalled = false;
   }
 
   /** 箱の行の段階の順。同じ要求（job・fence）の行は、この順にしか進まない（submitted・accepted から ready には戻らない）。 */
@@ -277,6 +284,7 @@
     submitting = true;
     try {
       const saved = await submitSharedChoice(account, form, selection, () => {
+        saveStalled = false;
         saves += 1;
         mine = true;
         if (bound?.job === form.job && bound.fence === form.fence)
@@ -297,8 +305,13 @@
           lost = true;
         }
       }
-    } catch {
-      failure = true;
+    } catch (error) {
+      // The notice stays with the attempted decision until a save is confirmed, and only while that request is
+      // still the bound one (t432: a late result of request A never speaks on request B).
+      if (bound?.job === form.job && bound.fence === form.fence) {
+        if (isStorageStalled(error)) saveStalled = true;
+        else failure = true;
+      }
     } finally {
       submitting = false;
     }
@@ -394,6 +407,9 @@
       <TemplateChoice requested={shown.display.requestedPermissions} bind:template />
       {#if failure}
         <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+      {/if}
+      {#if saveStalled}
+        <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
       {/if}
       <div class="actions stack">
         <button

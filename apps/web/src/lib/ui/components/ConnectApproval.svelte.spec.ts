@@ -6,7 +6,8 @@ import type { JobOutcome } from "@rime/api-types";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import { freshFactory, hex, tab } from "../../storage/test-support.ts";
+import { freshFactory, hex, stallTransactions, tab } from "../../storage/test-support.ts";
+import { SAVE_STALLED_NOTICE } from "../storage-stall.ts";
 import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
 import type { Connection } from "../../storage/connection.ts";
 import { connectSecretTag } from "../../signer/connect-tag.ts";
@@ -395,6 +396,109 @@ test("a failed save says so and leaves the form", async () => {
   );
   expect((await mailbox.read(ids))?.phase).toBe("ready");
   expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+test("B1: a save that does not settle says saving could not be confirmed and frees the buttons", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  const stall = stallTransactions("never");
+  try {
+    await userEvent.setup().click(deny);
+    expect((await screen.findByRole("alert", {}, { timeout: 4000 })).textContent).toBe(
+      SAVE_STALLED_NOTICE,
+    );
+    expect(screen.queryByText("判断を保存できませんでした。もう一度お試しください。")).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
+    expect(mocks.wake).not.toHaveBeenCalled();
+  } finally {
+    stall.restore();
+  }
+});
+
+/** A's outcome for A's job, B's for any other. */
+function outcomeFor(id: string, forA: JobOutcome, forB: JobOutcome): JobOutcome {
+  return id === job ? forA : forB;
+}
+
+test("B1 (t431): the save notice of request A does not appear on the next request B", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  const stall = stallTransactions("never");
+  try {
+    await userEvent.setup().click(deny);
+    expect((await screen.findByRole("alert", {}, { timeout: 4000 })).textContent).toBe(
+      SAVE_STALLED_NOTICE,
+    );
+  } finally {
+    stall.restore();
+  }
+  // The server moves A to another fence, and a new request B arrives for this sheet.
+  const jobB = hex(9);
+  const waitB: JobOutcome = { ...wait, job_id: jobB };
+  mocks.outcome.mockImplementation((_account, id) =>
+    Promise.resolve(outcomeFor(id, { ...wait, approval: { fence: 2, deadline } }, waitB)),
+  );
+  await mailbox.projectTagged(
+    accountId,
+    device,
+    waitB,
+    { ...pending, jobId: jobB, requestId: "request-b" },
+    tag,
+  );
+  wake();
+  await waitFor(() => {
+    expect(approvals.inline).toEqual({ job: jobB, fence: 1 });
+  });
+  expect(await screen.findByRole("button", { name: "拒否" })).toBeTruthy();
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+// Rework 3 (t432 P3): the gate's inverse ordering. A's save is still pending when B is bound; A times out later.
+test("B1 (t432): a late save timeout of request A does not speak on request B", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  const jobB = hex(9);
+  const waitB: JobOutcome = { ...wait, job_id: jobB };
+  open();
+  const denyA = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  const stall = stallTransactions("never");
+  try {
+    denyA.click();
+    await expect.poll(() => stall.stalled).toBe(1);
+  } finally {
+    stall.restore();
+  }
+  mocks.outcome.mockImplementation((_account, id) =>
+    Promise.resolve(outcomeFor(id, { ...wait, approval: { fence: 2, deadline } }, waitB)),
+  );
+  await mailbox.projectTagged(
+    accountId,
+    device,
+    waitB,
+    { ...pending, jobId: jobB, requestId: "request-b" },
+    tag,
+  );
+  wake();
+  await waitFor(() => {
+    expect(approvals.inline).toEqual({ job: jobB, fence: 1 });
+  });
+  const denyB = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  // A's save times out while B is shown.
+  await waitFor(
+    () => {
+      expect(denyB.disabled).toBe(false);
+    },
+    { timeout: 4000 },
+  );
+  expect(stall.aborts).toBe(1);
+  expect(mocks.wake).not.toHaveBeenCalled();
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 const MOVED =
