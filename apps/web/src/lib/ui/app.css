@@ -419,6 +419,8 @@ select,
 textarea {
   width: 100%;
   font: inherit;
+  /* iOS Safari は 16px 未満の入力欄に焦点が当たると画面を拡大する。ユーザーズームは止めず、欄の字を 16px 以上にする。 */
+  font-size: max(16px, 1em);
   padding: 0.65rem 0.8rem;
   border: 1px solid var(--rule2);
   border-radius: 12px;
@@ -436,7 +438,7 @@ input[type="radio"] {
 textarea {
   min-height: 5rem;
   font-family: ui-monospace, monospace;
-  font-size: 0.85rem;
+  font-size: max(16px, 0.85rem);
 }
 
 fieldset {

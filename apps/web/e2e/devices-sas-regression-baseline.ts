@@ -388,7 +388,8 @@ export const SAS_PAGE_BASELINE_S5A: Record<
 // ---- UI-S5b（docs/ui-s5-plan.md 4.1・11.2 の S5b）----
 
 const REASON_BEFORE = "照合中は、下に引いても外を押しても閉じません。";
-const REASON_VERIFIED = "追加を進めている間は、下に引いても外を押しても閉じません。";
+const REASON_VERIFIED =
+  "追加を進めている間は、閉じられません。止めるときは「中止する」を押してください。";
 const VERIFIED = "この端末で絵文字の照合を確認しました。端末の追加を続けています…";
 const STOPPED = "照合を中止しました。この端末からは追加を進めていません。";
 /** 確かめて閉じた行: シートは閉じ、文は一覧の上（`list`）。 */
@@ -401,8 +402,8 @@ const closed = (text: string) => ({
 });
 /** 照合の前のガード: 「×」は「中止」に替わる（2.3。S5a は hold で「×」〔名前「閉じる」〕のまま）。 */
 const BEFORE_BUTTONS = ["中止", "中止する"];
-/** 照合済みのガード: 「×」は「閉じる…」、照合の欄の明示のボタンも「閉じる…」（L99）。 */
-const VERIFIED_BUTTONS = ["閉じる…", "閉じる…"];
+/** 照合済み（進行中）のロック: 閉じる手段（「×」・「閉じる…」）は無く、照合の欄の「中止する」だけ（2026-12-06 の決定）。 */
+const VERIFIED_BUTTONS = ["中止する"];
 
 /**
  * UI-S5b の値。S5a の値（`SAS_PAGE_BASELINE_S5A`）から変えたのは、4.1 の「S5 で変わる」行の文と操作の経路と、次の
@@ -467,7 +468,12 @@ export const SAS_PAGE_BASELINE: typeof SAS_PAGE_BASELINE_S5A = {
     status: ["相手の端末の応答を待っています…"],
     buttons: BEFORE_BUTTONS,
   },
-  "N8-V0": { ...SAS_PAGE_BASELINE_S5A["N8-V0"], status: [VERIFIED], buttons: VERIFIED_BUTTONS },
+  // 照合済みは確かめの窓も出さず、遷移を取り消して理由の一行だけを出す（ロック）。
+  "N8-V0": {
+    ...SAS_PAGE_BASELINE_S5A["N8-V0"],
+    status: [REASON_VERIFIED, VERIFIED],
+    buttons: VERIFIED_BUTTONS,
+  },
   // 意図した差（N7 と同じ理由）: 照合中は「×」が「中止」に替わる。S5a: ["閉じる", "中止する"]。文と数は同じ。
   "N9a-P0": { ...SAS_PAGE_BASELINE_S5A["N9a-P0"], buttons: BEFORE_BUTTONS },
   "N9a-P1": { ...SAS_PAGE_BASELINE_S5A["N9a-P1"], buttons: BEFORE_BUTTONS },

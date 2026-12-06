@@ -356,9 +356,15 @@
 
   /** 失敗の後の「照合画面を閉じる」: 入力の段階に戻す（`run` が返った後だけ出る。2.7）。 */
   function resetSas(): void {
-    if (shown?.running !== false) return;
+    const attempt = shown;
+    if (attempt?.running !== false) return;
     shown = undefined;
     entryKey += 1;
+    // 照合済みで止めた試行は、追加が済んだかを一覧の上で確かめる（閉じたときと同じ精算に移す）。
+    if (attempt.verifiedSeen && !attempt.added) {
+      settling = attempt;
+      attempt.markClosed();
+    }
   }
 
   function kitPublicationPending(device: DeviceInfo): boolean {
