@@ -19,6 +19,28 @@ export const SAVE_STALLED_NOTICE =
 export const READ_STALLED_NOTICE =
   "この端末の保存が応答しません。アプリを終了して開き直してください。";
 
+/**
+ * How long the confirmation waits for the signature-expiry classification of a completed job (a read of the local
+ * ledger) before it shows the server-confirmed 「処理済み」 instead. The same bound as the outcome fetch.
+ */
+export const EXPIRY_CLASSIFY_MS = 4000;
+
+/** Settle with `work`, or with `fallback` after `ms` (or if `work` fails). `work` keeps running either way. */
+export function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => {
+      resolve(fallback);
+    }, ms);
+    work
+      .then(resolve, () => {
+        resolve(fallback);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+      });
+  });
+}
+
 /** Settle with `work`, or reject with `StorageStalledError` after `ms`. `work` keeps running either way. */
 export function storageWatchdog<T>(work: Promise<T>, ms = SUBMIT_WATCHDOG_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {

@@ -264,11 +264,12 @@ export function start(): void {
   }
 
   /**
-   * B1 diagnostics: a `push-done` row after everything this push waits on has settled, with the count of this SW
-   * global's ring writes that are still pending. A missing row next to a stall points at this push.
-   * The listener extends the event through `lifetime`, which records its promises; `done` waits for the ones
-   * registered so far. Keep-alives that arrive later go to the event directly and are not waited for, so the
-   * push lasts as long as before (plus the one row).
+   * B1 diagnostics: a `push-done` row once the promises this listener registered through `lifetime` have settled
+   * (the push work, its observation, the shared sweep and the window trace, each with its ring flush). Keep-alives
+   * go to the event directly and are not waited for: the event may still be extended by them after the row, and a
+   * keep-alive registered by the handler while the listener runs is not covered either. `count` is this SW global's
+   * ring queue at that moment, which can include writes of other events. A missing row next to a stall points at
+   * this push. Probe-build probe pushes return before this.
    */
   function trackPush(
     event: ExtendableEvent,

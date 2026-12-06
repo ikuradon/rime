@@ -9,6 +9,13 @@ export function eventsFromStore(value: unknown): Diagnostic[] {
 }
 
 export function addDiagnostic(rows: Diagnostic[], entry: Diagnostic): Diagnostic[] {
+  // B1: a journal import keeps the journal entry's ID as `attempt`, so a retried import replaces its row.
+  if (entry.event === "storage-stalled") {
+    const index = rows.findIndex(
+      ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
+    );
+    if (index !== -1) return rows.with(index, entry);
+  }
   if (entry.event === "lease-renew") {
     const renew = rows.find(
       ({ event, attempt }) => event === entry.event && attempt === entry.attempt,

@@ -127,6 +127,27 @@ function journalSettled(entry: StallJournalEntry): void {
   save(entries);
 }
 
+async function importEntry(
+  diagnostics: WorkerDiagnostics,
+  entry: StallJournalEntry,
+): Promise<void> {
+  const acknowledged = await diagnostics.localAcknowledged("storage-stalled", {
+    attempt: entry.id,
+    at: entry.startedAt,
+    ...stallRow(entry),
+    ...(entry.count !== undefined && { count: entry.count }),
+  });
+  if (acknowledged) markCopied(entry.id);
+}
+
+function markCopied(id: string): void {
+  const entries = readStallJournal();
+  const entry = entries.find((saved) => saved.id === id);
+  if (entry === undefined) return;
+  entry.copied = true;
+  save(entries);
+}
+
 /** One ring row for a journal entry. */
 export function stallRow(entry: StallJournalEntry) {
   const { doc, op, stores, mode, startedAt, abortAt, settledAt, result } = entry;
@@ -148,14 +169,9 @@ export function stallRow(entry: StallJournalEntry) {
 export function startStallJournal(doc: string, diagnostics: WorkerDiagnostics): () => void {
   const entries = readStallJournal();
   const earlier = entries.filter((entry) => entry.doc !== doc && entry.copied !== true);
-  for (const entry of earlier)
-    diagnostics.local("storage-stalled", {
-      at: entry.startedAt,
-      ...stallRow(entry),
-      ...(entry.count !== undefined && { count: entry.count }),
-    });
-  for (const entry of earlier) entry.copied = true;
-  if (earlier.length > 0) save(entries);
+  // The entry's ID is the row's `attempt`: a retried import replaces its row instead of adding one. An entry is
+  // marked copied only after the ring acknowledged its row, so a start during a stall retries next time.
+  for (const entry of earlier) void importEntry(diagnostics, entry);
   watchStalls({
     unsettled(record) {
       journalUnsettled({ ...record, doc });

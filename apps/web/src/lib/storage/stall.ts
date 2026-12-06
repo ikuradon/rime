@@ -20,7 +20,11 @@
  */
 import { STORES, type StoreName } from "./schema.ts";
 
-/** The interactive calls that settle on their timeout, with the scope of their transactions. */
+/**
+ * The interactive calls that settle on their timeout, with the widest scope their transactions use. A call can be
+ * stuck in an earlier, narrower transaction: the submit first reads the current device (readonly) and only then
+ * opens its readwrite. The journal records this static scope, not the transaction that was actually waiting.
+ */
 const STALL_SCOPES = {
   "mailbox-submit": {
     mode: "readwrite",
@@ -135,10 +139,14 @@ export interface StallRecord {
   /** Random ID of this record. */
   id: string;
   op: StallOp;
+  /** The call's static scope (see `STALL_SCOPES`), not proof of which transaction was waiting. */
   stores: StoreName[];
   mode: "readonly" | "readwrite";
   startedAt: number;
-  /** When the timeout (or the owner) asked the call to stop. */
+  /**
+   * When the wrapper's timeout (or the owner) aborted the call's signal. It does not prove that a transaction existed
+   * or that `tx.abort()` ran (the call may still have been opening the database).
+   */
   abortAt?: number;
   /** When the call finally settled. */
   settledAt?: number;

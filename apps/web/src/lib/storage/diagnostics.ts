@@ -8,8 +8,9 @@ import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
 import {
   readDiagnosticFailureDetails,
   readDiagnosticFailures,
-  recordDiagnosticFailure,
+  trackRingWrite,
   type DiagnosticFailureDetails,
+  type RingWriteResult,
 } from "./diagnostic-failures.ts";
 import { settleOnStall, type StallOp } from "./stall.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
@@ -201,8 +202,18 @@ function workerRealm(): boolean {
   );
 }
 
+type LocalDetails = DiagnosticFields & {
+  attempt?: string;
+  instance?: string;
+  job?: string;
+  count?: number;
+  at?: number;
+  probeVariant?: DiagnosticProbeVariant;
+  probeLanding?: "load" | "hashchange";
+};
+
 export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
-  private readonly writes = new Set<Promise<void>>();
+  private readonly writes = new Set<Promise<unknown>>();
   constructor(
     private readonly db: Connection,
     private readonly mode?: Mode,
@@ -214,7 +225,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string, run?: string): void {
     if (!events.includes(event) || typeof attempt !== "string" || !diagnosticUuid.test(attempt))
       return;
-    this.enqueue({
+    void this.enqueue({
       at: Date.now(),
       event,
       attempt,
@@ -223,18 +234,24 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
-  local(
+  local(event: DiagnosticEventFor<Mode>, details: LocalDetails = {}): void {
+    const entry = this.entryFor(event, details);
+    if (entry !== undefined) void this.enqueue(entry);
+  }
+
+  /**
+   * Like `local`, and resolves `true` once the ring acknowledged the row (B1: the journal import marks an entry
+   * copied only then). `false` when the row was refused, failed or timed out.
+   */
+  async localAcknowledged(
     event: DiagnosticEventFor<Mode>,
-    details: DiagnosticFields & {
-      attempt?: string;
-      instance?: string;
-      job?: string;
-      count?: number;
-      at?: number;
-      probeVariant?: DiagnosticProbeVariant;
-      probeLanding?: "load" | "hashchange";
-    } = {},
-  ): void {
+    details: LocalDetails = {},
+  ): Promise<boolean> {
+    const entry = this.entryFor(event, details);
+    return entry !== undefined && (await this.enqueue(entry)) === "ok";
+  }
+
+  private entryFor(event: DiagnosticEventFor<Mode>, details: LocalDetails): Diagnostic | undefined {
     const { attempt = crypto.randomUUID(), at = Date.now(), instance, job, count } = details;
     const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
@@ -244,8 +261,8 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       typeof attempt !== "string" ||
       !diagnosticUuid.test(attempt)
     )
-      return;
-    this.enqueue({
+      return undefined;
+    return {
       ...diagnosticFields(details),
       at,
       event,
@@ -266,24 +283,28 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
         (details.probeLanding === "load" || details.probeLanding === "hashchange") && {
           probeLanding: details.probeLanding,
         }),
-    });
+    };
   }
 
-  private enqueue(entry: Diagnostic): void {
+  private enqueue(entry: Diagnostic): Promise<RingWriteResult | "refused"> {
     // Inline like `probeEvents` so the default build drops both lists.
     const pageProbe =
       RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
     const workerAllowed = this.mode === "worker" && workerRealm();
-    if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
-    const pending = this.write(entry).catch((error: unknown) =>
-      recordDiagnosticFailure(this.db, { event: entry.event, error }, (work) =>
-        this.bounded("diagnostics-write", work),
-      ),
+    if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe)
+      return Promise.resolve("refused");
+    const pending = trackRingWrite(
+      this.db,
+      `${entry.event}:${entry.attempt}:${entry.at}`,
+      entry.event,
+      (work) => this.bounded("diagnostics-write", work),
+      (signal) => this.write(entry, signal),
     );
     this.writes.add(pending);
     void pending.finally(() => {
       this.writes.delete(pending);
     });
+    return pending;
   }
 
   async flush(): Promise<void> {
@@ -329,20 +350,18 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     return this.mode === "worker" ? work(AbortSignal.timeout(2000)) : settleOnStall(op, work);
   }
 
-  private write(entry: Diagnostic): Promise<void> {
-    return this.bounded("diagnostics-write", (signal) =>
-      write(
-        this.db,
-        "diagnostics",
-        undefined,
-        (tx) => {
-          const store = tx.objectStore(STORES.workerDiagnostics);
-          onSuccess<unknown>(store.get("events"), (value) => {
-            store.put(addDiagnostic(eventsFromStore(value), entry), "events");
-          });
-        },
-        signal,
-      ),
+  private write(entry: Diagnostic, signal: AbortSignal): Promise<void> {
+    return write(
+      this.db,
+      "diagnostics",
+      undefined,
+      (tx) => {
+        const store = tx.objectStore(STORES.workerDiagnostics);
+        onSuccess<unknown>(store.get("events"), (value) => {
+          store.put(addDiagnostic(eventsFromStore(value), entry), "events");
+        });
+      },
+      signal,
     );
   }
 }

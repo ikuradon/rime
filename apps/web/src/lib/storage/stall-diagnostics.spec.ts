@@ -1,7 +1,8 @@
-// oxlint-disable eslint/max-lines-per-function -- each case follows one diagnostic from the write to the panel
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case follows one diagnostic from the write to the panel
 // B1 diagnostics (t420 section 6): failed ring writes keep their first and last time, event and error; the page's
 // journal of unsettled transactions lives in localStorage and is copied into the ring once on the next start.
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { onSuccess, write } from "./db.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { settleOnStall, STALL_JOURNAL_MS, StorageStalledError } from "./stall.ts";
 import { readStallJournal, STALL_JOURNAL_KEY, startStallJournal } from "./stall-journal.ts";
@@ -10,6 +11,7 @@ import { runTransaction } from "./transaction.ts";
 import {
   freshFactory,
   rawDb,
+  rawGet,
   stallTransactions,
   tab,
   type TransactionStall,
@@ -64,24 +66,108 @@ test("a failed ring write keeps its first and last time, the event and the error
   expect(await logger.readFailures()).toBe(2);
 });
 
-test("a write failure that cannot be stored either is kept in memory with its details", async () => {
+test("a ring write that never settles is held as unconfirmed, not as a failure", async () => {
   const db = tab(freshFactory());
   const logger = new WorkerDiagnostics(db);
-  const { unpersisted: start } = await logger.readFailureDetails();
+  const start = await logger.readFailureDetails();
   await rawDb(db);
   stall = stallTransactions("never");
   logger.local("approval-found", { fence: 1 });
-  // The ring write and the failure write each settle on their 2 s timeout.
+  // The ring write settles on its 2 s timeout; nothing is counted as failed.
   await logger.flush();
   stall.restore();
   stall = undefined;
-  const { unpersisted } = await logger.readFailureDetails();
-  expect(unpersisted).toMatchObject({
-    count: start.count + 1,
+  const { persisted, unpersisted, unconfirmed } = await logger.readFailureDetails();
+  expect(unconfirmed).toMatchObject({
+    count: start.unconfirmed.count + 1,
     event: "approval-found",
     error: "StorageStalledError",
   });
+  expect(unpersisted.count).toBe(start.unpersisted.count);
+  expect(persisted?.count).toBe(0);
 }, 10_000);
+
+// Rework 1 (t430 P2-2): the reviewer's probe. One event, a held completion: both writes may still commit.
+test("a timed-out ring write that commits later is counted nowhere, and once only", async () => {
+  const db = tab(freshFactory());
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  await rawDb(db);
+  stall = stallTransactions("late");
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  // Past the timeout of the ring write and of any failure write it might have started.
+  await new Promise((resolve) => {
+    setTimeout(resolve, 4500);
+  });
+  expect((await logger.readFailureDetails()).unconfirmed.count).toBe(start.unconfirmed.count + 1);
+  stall.release();
+  stall.restore();
+  stall = undefined;
+  await expect
+    .poll(async () => (await logger.readFailureDetails()).unconfirmed.count)
+    .toBe(start.unconfirmed.count);
+  const details = await logger.readFailureDetails();
+  expect(details.persisted?.count).toBe(0);
+  expect(details.unpersisted.count).toBe(start.unpersisted.count);
+  expect((await logger.read()).filter((row) => row.event === "approval-found")).toHaveLength(1);
+}, 15_000);
+
+test("a timed-out ring write that fails later is counted once as a failure", async () => {
+  const db = tab(freshFactory());
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  await rawDb(db);
+  // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
+  const put = IDBObjectStore.prototype.put;
+  const fail = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+    key,
+  ) {
+    const result = put.call(this, value, key);
+    abortRingWrite(this.transaction, key);
+    return result;
+  });
+  stall = stallTransactions("late");
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  expect((await logger.readFailureDetails()).unconfirmed.count).toBe(start.unconfirmed.count + 1);
+  fail.mockRestore();
+  stall.release();
+  stall.restore();
+  stall = undefined;
+  await expect.poll(async () => (await logger.readFailureDetails()).persisted?.count).toBe(1);
+  const details = await logger.readFailureDetails();
+  expect(details.unconfirmed.count).toBe(start.unconfirmed.count);
+  expect(details.unpersisted.count).toBe(start.unpersisted.count);
+  expect(details.persisted).toMatchObject({ count: 1, event: "approval-found" });
+}, 10_000);
+
+// Rework 1 (t430 P3-1): an older page or SW sharing the database during an update keeps adding to the count.
+test("the pre-fix failure writer adds to the count and keeps the details", async () => {
+  const db = tab(freshFactory());
+  // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
+  const put = IDBObjectStore.prototype.put;
+  const fail = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+    key,
+  ) {
+    const result = put.call(this, value, key);
+    abortRingWrite(this.transaction, key);
+    return result;
+  });
+  const logger = new WorkerDiagnostics(db);
+  for (const fence of [1, 2, 3]) logger.local("approval-found", { fence });
+  await logger.flush();
+  fail.mockRestore();
+  expect((await logger.readFailureDetails()).persisted?.count).toBe(3);
+  await preFixRecordFailure(db);
+  const { persisted } = await logger.readFailureDetails();
+  expect(persisted).toMatchObject({ count: 4, event: "approval-found", error: "AbortError" });
+  expect(await rawGet(db, STORES.workerDiagnostics, "write-failures")).toBe(4);
+});
 
 test("an existing bare count reads as a count without times", async () => {
   const db = tab(freshFactory());
@@ -180,12 +266,77 @@ test("the next start copies earlier documents' entries into the ring once", asyn
       result: "timeout",
     },
   ]);
-  expect(readStallJournal()).toMatchObject([{ doc: earlier, copied: true }]);
+  await expect.poll(() => readStallJournal()[0]?.copied).toBe(true);
   // A second start (another document) copies nothing again.
   stops.push(startStallJournal(crypto.randomUUID(), diagnostics));
   await diagnostics.flush();
   expect(await diagnostics.read()).toHaveLength(1);
 });
+
+// Rework 1 (t430 P3-2): the import is marked only after the ring acknowledged it, and a retry does not duplicate.
+test(
+  "an import whose ring write is not acknowledged stays uncopied and a later start replaces its row",
+  { timeout: 15_000 },
+  async () => {
+    const db = tab(freshFactory());
+    await rawDb(db);
+    const id = crypto.randomUUID();
+    localStorage.setItem(
+      STALL_JOURNAL_KEY,
+      JSON.stringify([
+        {
+          id,
+          doc: crypto.randomUUID(),
+          op: "mailbox-list",
+          stores: ["approval_mailbox"],
+          mode: "readonly",
+          startedAt: Date.UTC(2026, 11, 6, 1, 21, 30),
+        },
+      ]),
+    );
+    const diagnostics = new WorkerDiagnostics(db);
+    // The import's ring write times out but commits later (held completion).
+    stall = stallTransactions("late");
+    stops.push(startStallJournal(crypto.randomUUID(), diagnostics));
+    await diagnostics.flush();
+    expect(readStallJournal()[0]?.copied).toBeUndefined();
+    stall.release();
+    stall.restore();
+    stall = undefined;
+    await expect
+      .poll(async () => (await diagnostics.read()).filter((row) => row.attempt === id).length)
+      .toBe(1);
+    // Still not marked: the write was never acknowledged. The next start imports again, replacing the row.
+    expect(readStallJournal()[0]?.copied).toBeUndefined();
+    stops.push(startStallJournal(crypto.randomUUID(), diagnostics));
+    await diagnostics.flush();
+    await expect.poll(() => readStallJournal()[0]?.copied).toBe(true);
+    expect((await diagnostics.read()).filter((row) => row.event === "storage-stalled")).toEqual([
+      expect.objectContaining({ attempt: id, op: "mailbox-list" }),
+    ]);
+  },
+);
+
+/** `failureCount` of the pre-fix build (b8109e02), unchanged. */
+function failureCount(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/** The failure writer of the pre-fix build (b8109e02, `recordDiagnosticFailure`), unchanged. */
+async function preFixRecordFailure(db: Parameters<typeof write>[0]): Promise<void> {
+  await write(
+    db,
+    "diagnostics",
+    undefined,
+    (tx) => {
+      const store = tx.objectStore(STORES.workerDiagnostics);
+      onSuccess<unknown>(store.get("write-failures"), (value) => {
+        store.put(failureCount(value) + 1, "write-failures");
+      });
+    },
+    AbortSignal.timeout(2000),
+  );
+}
 
 function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
   if (key === "events") tx.abort();

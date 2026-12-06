@@ -1,6 +1,7 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 確認の部品。判断の入口と、表示の部品・文言の import がある
   import { resolve } from "$app/paths";
+  import type { JobOutcome } from "@rime/api-types";
   import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
   import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
@@ -14,7 +15,13 @@
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   // B1: storage that never answers (docs in storage/stall.ts).
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
-  import { READ_STALLED_NOTICE, SAVE_STALLED_NOTICE, storageWatchdog } from "../storage-stall.ts";
+  import {
+    EXPIRY_CLASSIFY_MS,
+    READ_STALLED_NOTICE,
+    SAVE_STALLED_NOTICE,
+    storageWatchdog,
+    within,
+  } from "../storage-stall.ts";
   import {
     requestExpiredNotice,
     validSelection,
@@ -82,22 +89,20 @@
       running = true;
       try {
         const outcome = await approvalOutcome(account, ids.job, diagnostics);
-        const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
-          settleOnStall("mailbox-read", (read) => mailbox.read(ids, read), signal.signal),
-        );
         signal.signal.throwIfAborted();
-        readStalled = false;
         if (
           outcome.state === "completed" ||
           outcome.state === "expired_with_response" ||
           outcome.state === "closed"
         ) {
-          row = undefined;
-          const expired = await signatureExpired(account, outcome, diagnostics);
-          signal.signal.throwIfAborted();
-          phase = expired ? "signature_expired" : outcome.state;
+          await showEnd(outcome, outcome.state, signal.signal);
           return;
         }
+        const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
+          settleOnStall("mailbox-read", (read) => mailbox.read(ids, read), signal.signal),
+        );
+        signal.signal.throwIfAborted();
+        readStalled = false;
         // A reopened page can still explain an expired form if the same fence is on record.
         const current = saved !== undefined && matchesApproval(saved, outcome) ? saved : undefined;
         if (current?.fence !== row?.fence) {
@@ -138,11 +143,29 @@
     };
   });
 
+  /**
+   * B1: the server-verified end does not need the mailbox, so a storage stall cannot hide it. The expiry
+   * classification reads the local ledger: bounded, and the server's state stands if it cannot finish.
+   */
+  async function showEnd(
+    outcome: JobOutcome,
+    state: "completed" | "expired_with_response" | "closed",
+    signal: AbortSignal,
+  ): Promise<void> {
+    row = undefined;
+    readStalled = false;
+    const expired =
+      state === "completed" &&
+      (await within(signatureExpired(account, outcome, diagnostics), EXPIRY_CLASSIFY_MS, false));
+    signal.throwIfAborted();
+    phase = expired ? "signature_expired" : state;
+  }
+
   async function submit(selection: SharedSelection): Promise<void> {
     const form = row;
     if (form?.phase !== "ready" || submitting) return;
     failure = false;
-    saveStalled = false;
+    // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
     try {
       const observed = await approvalOutcome(account, job, diagnostics);
@@ -152,6 +175,7 @@
         mailbox.submit(form, selection, account.api.now(), save),
       );
       if (await storageWatchdog(saving)) {
+        saveStalled = false;
         row = { ...form, phase: "submitted" };
         await wakeApproval({ type: "approval.resume", account: form.account, job });
       }

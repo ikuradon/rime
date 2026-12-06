@@ -122,7 +122,11 @@
     return `  ${label} ${summary.count} 件 first=${iso(summary.firstAt)} last=${iso(summary.lastAt)} event=${summary.event ?? "-"} error=${summary.error ?? "-"}`;
   }
 
-  function failureLines({ persisted, unpersisted }: DiagnosticFailureDetails): string[] {
+  function failureLines({
+    persisted,
+    unpersisted,
+    unconfirmed,
+  }: DiagnosticFailureDetails): string[] {
     const head =
       persisted === undefined
         ? `診断の書き込み失敗 ${unpersisted.count} 件以上（保存した件数を読めませんでした）`
@@ -133,6 +137,8 @@
         ? [failureLine("保存済み", persisted)]
         : []),
       ...(unpersisted.count > 0 ? [failureLine("未保存", unpersisted)] : []),
+      // B1: timed-out writes whose outcome is not known yet (not counted as failures).
+      ...(unconfirmed.count > 0 ? [failureLine("未確認（時間切れ）", unconfirmed)] : []),
     ];
   }
 

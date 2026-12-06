@@ -31,8 +31,8 @@ beforeEach(async () => {
   localStorage.clear();
   // The database exists already, as on the device; it stops answering afterwards.
   const db = new Connection();
-  await rawPut(db, STORES.workerDiagnostics, "write-failures", {
-    count: 2,
+  await rawPut(db, STORES.workerDiagnostics, "write-failures", 2);
+  await rawPut(db, STORES.workerDiagnostics, "write-failure-details", {
     firstAt: Date.UTC(2026, 11, 6, 1, 21, 0),
     lastAt: Date.UTC(2026, 11, 6, 1, 21, 30),
     event: "approval-found",
