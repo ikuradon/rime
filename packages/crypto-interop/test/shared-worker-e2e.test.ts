@@ -14,6 +14,7 @@ import type { ClientSessionList } from "../../api-types/src/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
+import { connectSecretTag } from "../../../apps/web/src/lib/signer/connect-tag.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
@@ -338,10 +339,14 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       phase: "ready",
     });
     expect(theirs.fence).toBe(mine.fence);
+    // t418: only the device that deferred this connect binds its row to the bunker secret (docs/ui-sheets.md 4.5).
+    expect(mine.connectTag).toBe(connectSecretTag(initialSecret));
+    expect(theirs).not.toHaveProperty("connectTag");
     expect(Object.keys(mine).toSorted()).toEqual([
       "account",
       "approvalNotified",
       "client",
+      "connectTag",
       "deadline",
       "device",
       "digest",

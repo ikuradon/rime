@@ -9,7 +9,10 @@
  * 処理（bunker URI の作成、nostrconnect:// の確認と送信、保存した結果の照会）は、今の `/connect` の画面と同じ。
  * 置き場所と表示だけを変える。
  */
+import type { JobOutcome } from "@rime/api-types";
 import { untrack } from "svelte";
+import { current } from "../signer/ledger.ts";
+import { connectSecretTag } from "../signer/connect-tag.ts";
 import type { Permissions } from "../policy/index.ts";
 import { sharedOutboundEnabled } from "../signer/outbound.ts";
 import type {
@@ -20,6 +23,7 @@ import type {
 import type { PermissionTemplate } from "../signer/templates.ts";
 import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
+import { connectResult, type BoundJob, type ConnectResult } from "./connect-approval.ts";
 import { describeError } from "./messages.ts";
 import { readNostrConnect, templatePermissions, type NostrConnectInfo } from "./permissions.ts";
 import type { SheetGuard } from "./sheet/controller.svelte.ts";
@@ -44,12 +48,21 @@ export interface ConnectEnv {
   /** 版 2 の QR・貼り付けでの接続が、このビルドで使える。 */
   outboundEnabled(): boolean;
   signer(account: Account): ConnectSigner;
+  /** シートの中で出した承認（4.5）が終わったあと、確かめた権限ログから何が起きたかを読む。 */
+  inlineResult?(
+    account: Account,
+    outcome: JobOutcome,
+    bound: BoundJob,
+    secret: string,
+  ): Promise<ConnectResult>;
 }
 
 const pageEnv: ConnectEnv = {
   shared: (account) => account.api.protocol === 2,
   outboundEnabled: () => sharedOutboundEnabled,
   signer: (account) => pageSigner(account),
+  inlineResult: async (account, outcome, bound, secret) =>
+    connectResult(await current(account.log), outcome, bound, secret),
 };
 
 let harnessEnv: ConnectEnv | undefined;
@@ -129,6 +142,8 @@ export const NOT_CONNECTED =
 export class ConnectFlow {
   /** 作った bunker URI。シートを閉じると消す（4.2: 閉じると、この URI はもう表示しない）。 */
   bunker = $state("");
+  /** その URI を作ったアカウント（シートの中の承認は、このアカウントの間だけ出す。4.5）。 */
+  #bunkerAccount = $state.raw<Account>();
   /** シートの中だけの誤り（形式の誤り・読み取りの失敗・bunker URI の作成の失敗）。閉じると消す。 */
   error = $state("");
   /** この部品の中の、bunker URI の作成・接続一覧の照会の間。 */
@@ -191,6 +206,34 @@ export class ConnectFlow {
         this.reviewUnavailable = false;
       });
     });
+  }
+
+  /**
+   * 見せている bunker URI の secret と、その device-local の印（4.5）。URI を見せていない・作ったアカウントが今の
+   * アカウントでない・版 2 でないときは無い。シートの中の承認は、この印と同じ印の承認待ちだけを出す。
+   */
+  readonly bunkerBinding = $derived.by(() => {
+    const account = this.#bunkerAccount;
+    const secret =
+      this.bunker === "" || account === undefined || app.account !== account || !this.shared
+        ? null
+        : new URL(this.bunker).searchParams.get("secret");
+    return account === undefined || secret === null || secret === ""
+      ? undefined
+      : { account, secret, tag: connectSecretTag(secret) };
+  });
+
+  /** シートの中で出した承認の結果を、確かめた権限ログから読む（4.5）。読めない作りなら `unknown`。 */
+  inlineResult(
+    account: Account,
+    outcome: JobOutcome,
+    bound: BoundJob,
+    secret: string,
+  ): Promise<ConnectResult> {
+    return (
+      connectEnv().inlineResult?.(account, outcome, bound, secret) ??
+      Promise.resolve({ kind: "unknown" })
+    );
   }
 
   /** 「つなぐ」を押したあと、送信が終わるまで（4.2 のガード）。同じ文書のどのページの送信でも。 */
@@ -328,7 +371,10 @@ export class ConnectFlow {
     this.bunker = "";
     try {
       const uri = await connectEnv().signer(account).createBunkerUri();
-      if (run === this.#bunkerRun) this.bunker = uri;
+      if (run === this.#bunkerRun) {
+        this.#bunkerAccount = account;
+        this.bunker = uri;
+      }
     } catch (cause) {
       if (run === this.#bunkerRun) this.error = describeError(cause);
     } finally {
@@ -434,6 +480,7 @@ export class ConnectFlow {
   sheetClosed(): void {
     this.#bunkerRun += 1;
     this.bunker = "";
+    this.#bunkerAccount = undefined;
     this.error = "";
     this.scanning = false;
     this.pasted = "";

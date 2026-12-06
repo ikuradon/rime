@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 接続のシートの部品。各段階の部品と、シートの中の承認（4.5）の import がある
   // アプリをつなぐ（docs/ui-sheets.md 1 章、模型 a02・a03）: bunker URI を作る・nostrconnect:// を貼る・QR を読む →
   // テンプレート → つなぐ。`controller` を渡すとシート（`/?sheet=connect`・`/clients?sheet=connect`）で出す。
   // 「つなぐ」は今の画面と同じく、アプリの表示とテンプレートのカードの後に置く（読んでから選ぶ。下の帯に固定しない）。
@@ -7,6 +8,7 @@
   import type { ConnectFlow } from "../connect-flow.svelte.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { SheetController } from "../sheet/controller.svelte.ts";
+  import ConnectApproval from "./ConnectApproval.svelte";
   import ConnectPreview from "./ConnectPreview.svelte";
   import ConnectResults from "./ConnectResults.svelte";
   import CopyBox from "./CopyBox.svelte";
@@ -88,6 +90,18 @@
             閉じると、この URI はもう表示しません。使う前に閉じたときは、作り直してください。
           </p>
         {/if}
+      {/if}
+      <!-- 版 2 のシートだけ: この URI からの接続の要求を、ここで承認する（docs/ui-sheets.md 4.5）。 -->
+      {#if controller !== undefined && flow.bunkerBinding !== undefined}
+        {@const binding = flow.bunkerBinding}
+        {#key binding.tag}
+          <ConnectApproval
+            {flow}
+            account={binding.account}
+            secret={binding.secret}
+            tag={binding.tag}
+          />
+        {/key}
       {/if}
     </section>
 
