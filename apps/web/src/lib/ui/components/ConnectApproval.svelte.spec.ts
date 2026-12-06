@@ -458,6 +458,49 @@ test("B1 (t431): the save notice of request A does not appear on the next reques
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+// Rework 3 (t432 P3): the gate's inverse ordering. A's save is still pending when B is bound; A times out later.
+test("B1 (t432): a late save timeout of request A does not speak on request B", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  const jobB = hex(9);
+  const waitB: JobOutcome = { ...wait, job_id: jobB };
+  open();
+  const denyA = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  const stall = stallTransactions("never");
+  try {
+    denyA.click();
+    await expect.poll(() => stall.stalled).toBe(1);
+  } finally {
+    stall.restore();
+  }
+  mocks.outcome.mockImplementation((_account, id) =>
+    Promise.resolve(outcomeFor(id, { ...wait, approval: { fence: 2, deadline } }, waitB)),
+  );
+  await mailbox.projectTagged(
+    accountId,
+    device,
+    waitB,
+    { ...pending, jobId: jobB, requestId: "request-b" },
+    tag,
+  );
+  wake();
+  await waitFor(() => {
+    expect(approvals.inline).toEqual({ job: jobB, fence: 1 });
+  });
+  const denyB = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  // A's save times out while B is shown.
+  await waitFor(
+    () => {
+      expect(denyB.disabled).toBe(false);
+    },
+    { timeout: 4000 },
+  );
+  expect(stall.aborts).toBe(1);
+  expect(mocks.wake).not.toHaveBeenCalled();
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 const MOVED =
   "この要求は受付の状態が変わったため、ここでは出せなくなりました。承認待ちがあれば、上のリンクから確かめてください。";
 

@@ -13,7 +13,8 @@ import { isStorageStalled } from "./stall.ts";
  *   write it, so after an update it can lag behind the count.
  * - A ring write that hit the page's 2 s timeout has an unknown outcome: it is `unconfirmed`, not failed. It becomes a
  *   failure only if it settles as one later; if it commits it is dropped. The same holds for the failure count's own
- *   write, so one event is counted once.
+ *   write: a count write that timed out stays `unconfirmed` (never `unpersisted`) until it settles, so one event is
+ *   counted once, also while its completion is held or lost.
  */
 export interface DiagnosticFailureSummary {
   count: number;
@@ -30,7 +31,10 @@ export interface DiagnosticFailureDetails {
   persisted: DiagnosticFailureSummary | undefined;
   /** Confirmed failures whose count could not be stored either (this realm only, lost on restart). */
   unpersisted: DiagnosticFailureSummary;
-  /** Ring writes (or failure counts) that timed out and have not settled yet (this realm only). */
+  /**
+   * Writes that timed out and have not settled yet (this realm only): ring rows of unknown outcome, and confirmed
+   * failures whose count write may already be stored. Never added to the failure count.
+   */
   unconfirmed: DiagnosticFailureSummary;
 }
 
@@ -170,9 +174,14 @@ async function recordFailure(
       return underlying;
     });
   } catch (error) {
-    memory.set(key, entry);
-    // A timed-out count that commits later is no longer unpersisted.
-    if (isStorageStalled(error) && underlying !== undefined) void forgetOnCommit(key, underlying);
+    if (!isStorageStalled(error) || underlying === undefined) {
+      memory.set(key, entry);
+      return;
+    }
+    // t432: the count write timed out and may have committed. It is not a definite unpersisted failure (that would
+    // count it twice next to the stored count): it stays unconfirmed until its write settles.
+    memory.set(key, { ...entry, state: "unconfirmed" });
+    void reconcileCount(key, entry, underlying);
   }
 }
 
@@ -193,12 +202,17 @@ async function settleLate(
   }
 }
 
-async function forgetOnCommit(key: string, underlying: Promise<void>): Promise<void> {
+/** A timed-out count write settled: committed → the stored count has it; failed → definitely unpersisted. */
+async function reconcileCount(
+  key: string,
+  entry: Pending,
+  underlying: Promise<void>,
+): Promise<void> {
   try {
     await underlying;
     memory.delete(key);
   } catch {
-    // It stays unpersisted.
+    memory.set(key, entry);
   }
 }
 

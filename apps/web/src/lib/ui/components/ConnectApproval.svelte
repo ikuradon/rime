@@ -306,9 +306,12 @@
         }
       }
     } catch (error) {
-      // The notice stays with the attempted decision until a save is confirmed.
-      if (isStorageStalled(error)) saveStalled = true;
-      else failure = true;
+      // The notice stays with the attempted decision until a save is confirmed, and only while that request is
+      // still the bound one (t432: a late result of request A never speaks on request B).
+      if (bound?.job === form.job && bound.fence === form.fence) {
+        if (isStorageStalled(error)) saveStalled = true;
+        else failure = true;
+      }
     } finally {
       submitting = false;
     }

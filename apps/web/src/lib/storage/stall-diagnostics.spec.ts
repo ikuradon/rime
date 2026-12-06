@@ -144,6 +144,88 @@ test("a timed-out ring write that fails later is counted once as a failure", asy
   expect(details.persisted).toMatchObject({ count: 1, event: "approval-found" });
 }, 10_000);
 
+// Rework 3 (t432 P2): one aborted ring write; the failure count's own write then commits with its completion held.
+/** Abort the ring row write; from then on, hold the completion of every readwrite (`late`) or also fail the count. */
+function failRingThenHold(failCount: boolean): () => TransactionStall | undefined {
+  // Kept in `stall`, so `afterEach` restores it even when a case fails before its own cleanup.
+  // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
+  const put = IDBObjectStore.prototype.put;
+  vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+    key,
+  ) {
+    const result = put.call(this, value, key);
+    abortHeldWrite(this.transaction, key, failCount, () => {
+      stall ??= stallTransactions("late");
+    });
+    return result;
+  });
+  return () => stall;
+}
+
+test("a failure whose count write commits with a held completion is counted once (delayed ack)", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  const held = failRingThenHold(false);
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  vi.restoreAllMocks();
+  const during = await logger.readFailureDetails();
+  // The count is stored; the in-memory side holds it only as unconfirmed, never as unpersisted.
+  expect(during.persisted?.count).toBe(1);
+  expect(during.unpersisted.count).toBe(start.unpersisted.count);
+  expect(during.unconfirmed.count).toBe(start.unconfirmed.count + 1);
+  defined(held()).release();
+  defined(held()).restore();
+  await expect
+    .poll(async () => (await logger.readFailureDetails()).unconfirmed.count)
+    .toBe(start.unconfirmed.count);
+  const after = await logger.readFailureDetails();
+  expect(after.persisted?.count).toBe(1);
+  expect(after.unpersisted.count).toBe(start.unpersisted.count);
+}, 10_000);
+
+test("a failure whose count write commits but never acknowledges stays counted once (lost ack)", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  const held = failRingThenHold(false);
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  vi.restoreAllMocks();
+  try {
+    const { persisted, unpersisted } = await logger.readFailureDetails();
+    // The panel's sum (persisted + unpersisted) is one failure.
+    expect(defined(persisted).count + unpersisted.count - start.unpersisted.count).toBe(1);
+  } finally {
+    defined(held()).restore();
+  }
+}, 10_000);
+
+test("a failure whose timed-out count write fails later becomes unpersisted once", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  const held = failRingThenHold(true);
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  vi.restoreAllMocks();
+  expect((await logger.readFailureDetails()).unconfirmed.count).toBe(start.unconfirmed.count + 1);
+  defined(held()).release();
+  defined(held()).restore();
+  await expect
+    .poll(async () => (await logger.readFailureDetails()).unpersisted.count)
+    .toBe(start.unpersisted.count + 1);
+  const after = await logger.readFailureDetails();
+  expect(after.persisted?.count).toBe(0);
+  expect(after.unconfirmed.count).toBe(start.unconfirmed.count);
+}, 10_000);
+
 // Rework 1 (t430 P3-1): an older page or SW sharing the database during an update keeps adding to the count.
 test("the pre-fix failure writer adds to the count and keeps the details", async () => {
   const db = tab(freshFactory());
@@ -336,6 +418,19 @@ async function preFixRecordFailure(db: Parameters<typeof write>[0]): Promise<voi
     },
     AbortSignal.timeout(2000),
   );
+}
+
+/** The ring row write aborts and starts the hold; with `failCount`, the held count write aborts too. */
+function abortHeldWrite(
+  tx: IDBTransaction,
+  key: IDBValidKey | undefined,
+  failCount: boolean,
+  hold: () => void,
+): void {
+  if (key === "events") {
+    hold();
+    tx.abort();
+  } else if (failCount && key === "write-failures") tx.abort();
 }
 
 function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
