@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Connection } from "../../lib/storage/connection.ts";
 import { localProbeVariant } from "../../lib/worker/notification-probe.ts";
 import { STORES } from "../../lib/storage/schema.ts";
-import { freshFactory, rawPut } from "../../lib/storage/test-support.ts";
+import { diagnosticsDatabase, freshFactory, rawPut } from "../../lib/storage/test-support.ts";
 
 const page = vi.hoisted(() => ({
   url: new URL("https://rime.example/diagnostics?tap=1"),
@@ -179,7 +179,7 @@ test.each([
 test("shows the ring write failure count in the copied diagnostic record", async () => {
   const db = new Connection();
   try {
-    await rawPut(db, STORES.workerDiagnostics, "write-failures", 3);
+    await rawPut(diagnosticsDatabase(db), STORES.workerDiagnostics, "write-failures", 3);
     const { default: Diagnostics } = await import("./+page.svelte");
     render(Diagnostics);
     const record = await screen.findByLabelText("サービスワーカーの記録");

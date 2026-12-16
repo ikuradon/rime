@@ -7,6 +7,9 @@ import { IDBDatabase as FakeDatabase, IDBFactory } from "fake-indexeddb";
 import { Connection, type ConnectionOptions } from "./connection.ts";
 import { DB_NAME, META_KEYS, SCHEMA_VERSION, STORES } from "./schema.ts";
 import { connect, connectionState, installConnection } from "./connection-state.ts";
+import { DIAGNOSTICS_DB_NAME, useDiagnosticsDatabase } from "./diagnostic-ring.ts";
+
+export { diagnosticsDatabase } from "./diagnostic-ring.ts";
 
 /** A fresh, empty IndexedDB; each connection from it is one "tab". */
 export function freshFactory(): IDBFactory {
@@ -28,6 +31,18 @@ export function tab(
     ...connect(() => factory.open(name, version ?? SCHEMA_VERSION), options?.onBlocked),
     lockName,
   });
+  // B1: the diagnostics ring of this tab lives in the diagnostics database of the same factory.
+  if (name === DB_NAME) useDiagnosticsDatabase(connection, diagnosticsTab(factory));
+  return connection;
+}
+
+/** A connection to the diagnostics database (`rime-diagnostics`) of `factory`. */
+export function diagnosticsTab(factory: IDBFactory): Connection {
+  const connection = new Connection({ name: DIAGNOSTICS_DB_NAME });
+  installConnection(
+    connection,
+    connect(() => factory.open(DIAGNOSTICS_DB_NAME, SCHEMA_VERSION)),
+  );
   return connection;
 }
 
@@ -226,11 +241,22 @@ export interface TransactionStall {
  *   `abort()` (WebKit bug 315804's signature).
  * - `late`: the real transaction runs and commits, `abort()` is ignored, and its `complete`/`abort` events are
  *   held until `release()` (a commit that arrives after the caller gave up).
+ *
+ * `matches` gets the transaction's mode and its database's name.
  */
+/**
+ * B1 (t442 3a): WebKit runs one readwrite at a time per database, across every connection and store, and never times
+ * one out. This models a frozen client that holds a readwrite of `database`: every later readwrite there, from any
+ * connection and on any store, waits forever (and ignores `abort()`). Reads, and every other database, still run.
+ */
+export function holdReadwrites(database: string): TransactionStall {
+  return stallTransactions("never", (mode, name) => mode === "readwrite" && name === database);
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- one stub per kind of stall
 export function stallTransactions(
   kind: "never" | "late",
-  matches: (mode: IDBTransactionMode) => boolean = (mode) => mode === "readwrite",
+  matches: (mode: IDBTransactionMode, database: string) => boolean = (mode) => mode === "readwrite",
 ): TransactionStall {
   // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
   const original = FakeDatabase.prototype.transaction;
@@ -302,7 +328,7 @@ export function stallTransactions(
     ) {
       const real = mode ?? "readonly";
       const start = (): IDBTransaction => original.call(this, stores, mode, options);
-      if (!matches(real)) return start();
+      if (!matches(real, this.name)) return start();
       stalled += 1;
       return kind === "never" ? never(real) : late(start());
     },

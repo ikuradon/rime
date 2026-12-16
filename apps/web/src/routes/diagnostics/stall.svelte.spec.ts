@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Connection } from "../../lib/storage/connection.ts";
 import { STALL_JOURNAL_KEY } from "../../lib/storage/stall-journal.ts";
 import {
+  diagnosticsDatabase,
   freshFactory,
   rawPut,
   stallTransactions,
@@ -32,13 +33,15 @@ beforeEach(async () => {
   localStorage.clear();
   // The database exists already, as on the device; it stops answering afterwards.
   const db = new Connection();
-  await rawPut(db, STORES.workerDiagnostics, "write-failures", 2);
-  await rawPut(db, STORES.workerDiagnostics, "write-failure-details", {
+  const ring = diagnosticsDatabase(db);
+  await rawPut(ring, STORES.workerDiagnostics, "write-failures", 2);
+  await rawPut(ring, STORES.workerDiagnostics, "write-failure-details", {
     firstAt: Date.UTC(2026, 11, 6, 1, 21, 0),
     lastAt: Date.UTC(2026, 11, 6, 1, 21, 30),
     event: "approval-found",
     error: "UnknownError",
   });
+  ring.close();
   db.close();
 });
 afterEach(() => {

@@ -27,8 +27,8 @@ test("a page can record its notification events but cannot append worker events"
     workerMode.local("job-fence-rejected", { attempt });
     diagnostics.local("click-page-received", { attempt });
     diagnostics.local("approval-message-ignored", { attempt });
-    await diagnostics.flush();
-    await workerMode.flush();
+    await diagnostics.persist();
+    await workerMode.persist();
     expect((await diagnostics.read()).map(({ event }) => event)).toEqual([
       "click-page-received",
       "approval-message-ignored",
@@ -48,7 +48,7 @@ test("the ring stores only timestamps, fixed event names and random attempt IDs"
     const record = logger.record.bind(logger);
     Reflect.apply(record, logger, [sentinel, crypto.randomUUID()]);
     Reflect.apply(record, logger, ["push", sentinel]);
-    await logger.flush();
+    await logger.persist();
     const viewer = new WorkerDiagnostics(page);
     expect(await viewer.read()).toEqual([]);
     const old = crypto.randomUUID();
@@ -61,7 +61,7 @@ test("the ring stores only timestamps, fixed event names and random attempt IDs"
         { share: sentinel, key: sentinel, decision: sentinel },
       ]);
     }
-    await logger.flush();
+    await logger.persist();
     const rows = await viewer.read();
     expect(rows).toHaveLength(DIAGNOSTIC_LIMIT);
     expect(rows.map(({ event, attempt: id }) => [event, id])).toEqual(
@@ -90,7 +90,7 @@ test("repeated renewals keep the earlier milestones and occupy one row per attem
     logger.record("lease-renew", first);
     logger.record("lease-renew", second);
     for (let i = 0; i < DIAGNOSTIC_LIMIT; i += 1) logger.record("lease-renew", first);
-    await logger.flush();
+    await logger.persist();
     expect(await logger.read()).toMatchObject([
       { event: "push", attempt: first },
       { event: "claim", attempt: first },
@@ -114,7 +114,7 @@ test("local rows preserve the push receipt time and allow a job ID without copyi
     Reflect.apply(record, logger, ["push-received", { at, job, attempt, secret: "omit me" }]);
     Reflect.apply(record, logger, ["unrecognized event", { at, job, attempt }]);
     logger.local("claim", { job: "invalid ID", attempt, at });
-    await logger.flush();
+    await logger.persist();
     expect(await logger.read()).toEqual([
       { event: "push-received", at, job, attempt },
       { event: "claim", at, attempt },
@@ -155,7 +155,7 @@ async function written(probeBuild: boolean, realm: "page" | "worker", attempt: s
     // The page type admits only its own probe events, so the SW-only names are passed untyped.
     for (const event of [...pageProbeEvents, ...workerProbeEvents, "click-page-received"])
       Reflect.apply(local, diagnostics, [event, { at: 7, attempt, probeVariant: "v0" }]);
-    await diagnostics.flush();
+    await diagnostics.persist();
     return await diagnostics.read();
   } finally {
     db.close();
@@ -216,7 +216,7 @@ test("a probe-build page still cannot record worker or SW-only probe events", as
     // @ts-expect-error Page writers cannot record worker notification events.
     diagnostics.local("notice-approval", { attempt });
     diagnostics.local("probe-landed", { attempt, probeVariant: "v6" });
-    await diagnostics.flush();
+    await diagnostics.persist();
     expect(await diagnostics.read()).toMatchObject([
       { event: "probe-landed", attempt, probeVariant: "v6" },
     ]);
@@ -238,7 +238,7 @@ test("rows with an unsafe or negative time are dropped in either build", async (
       logger.local("probe-received", { attempt, at: -1 });
       logger.local("push-received", { attempt, at: 7 });
       // oxlint-disable-next-line eslint/no-await-in-loop -- each build state is checked in turn
-      await logger.flush();
+      await logger.persist();
       // oxlint-disable-next-line eslint/no-await-in-loop -- each build state is checked in turn
       expect(await logger.read()).toEqual([{ event: "push-received", attempt, at: 7 }]);
     } finally {

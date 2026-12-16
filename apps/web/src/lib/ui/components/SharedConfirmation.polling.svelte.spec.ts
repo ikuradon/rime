@@ -2,7 +2,7 @@ import type { JobOutcome } from "@rime/api-types";
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { STORES } from "../../storage/schema.ts";
-import { freshFactory, hex, rawPut, tab } from "../../storage/test-support.ts";
+import { diagnosticsDatabase, freshFactory, hex, rawPut, tab } from "../../storage/test-support.ts";
 import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
 import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
 import type { Account } from "../account-flow.ts";
@@ -59,7 +59,7 @@ test("ten minutes of visible polling retain the SW rows and the initial stage ch
 
   const { default: SharedConfirmation } = await import("./SharedConfirmation.svelte");
   await rawPut(
-    db,
+    diagnosticsDatabase(db),
     STORES.workerDiagnostics,
     "events",
     swEvents.map((event) => ({

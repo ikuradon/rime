@@ -7,6 +7,7 @@ import {
   seedCurrentAccount,
 } from "../storage/test-job-support.ts";
 import { freshFactory, hex, mockConnection, rawDb, tab } from "../storage/test-support.ts";
+import { diagnosticsDatabase, useDiagnosticsDatabase } from "../storage/diagnostic-ring.ts";
 import type { Account } from "./account-flow.ts";
 import { AppState } from "./app.svelte.ts";
 
@@ -37,6 +38,8 @@ async function waiting(failures: Error[] = []) {
       return Promise.reject(failures.shift() ?? new Error("no failure queued"));
     return rawDb(real);
   });
+  // The rows the app writes through `db` land in the diagnostics database that the test reads through `real`.
+  useDiagnosticsDatabase(db, diagnosticsDatabase(real));
   const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json(roster)));
   const app = new AppState();
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only settleKit's dependencies are needed

@@ -104,7 +104,7 @@ export function start(): void {
   );
   const collect = async () => {
     await notifier.collect().catch(() => {});
-    if (jobProtocol === 2) await diagnostics.flush();
+    if (jobProtocol === 2) await diagnostics.persist();
   };
 
   // 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。
@@ -222,7 +222,7 @@ export function start(): void {
     try {
       await work;
     } finally {
-      await Promise.all([sweep(), diagnostics.flush()]);
+      await Promise.all([sweep(), diagnostics.persist()]);
     }
   }
 
@@ -259,7 +259,7 @@ export function start(): void {
     try {
       await work;
     } finally {
-      await diagnostics.flush();
+      await diagnostics.persist();
     }
   }
 
@@ -294,7 +294,7 @@ export function start(): void {
             durationMs: Math.max(0, Date.now() - at),
             run,
           });
-          await diagnostics.flush();
+          await diagnostics.persist();
         })(),
       );
     };
@@ -444,7 +444,7 @@ export function start(): void {
     if (RIME_NOTIFICATION_PROBE && probe !== null)
       diagnostics.local("click", { attempt, probeVariant: probe.variant, run });
     else diagnostics.record("click", attempt, run);
-    event.waitUntil(diagnostics.flush());
+    event.waitUntil(diagnostics.persist());
     if (RIME_NOTIFICATION_PROBE && probe !== null) {
       const trace = probeTrace(diagnostics, probe);
       event.waitUntil(
@@ -479,7 +479,7 @@ export function start(): void {
     event.waitUntil(
       notifier.dismiss(event.notification).catch(() => {
         if (local) diagnostics.local("click-dismiss-failed", { attempt });
-        return diagnostics.flush();
+        return diagnostics.persist();
       }),
     );
     event.waitUntil(collect());
@@ -548,7 +548,7 @@ export function start(): void {
           .catch(() => {
             diagnostics.record("click-failed", attempt);
           })
-          .then(() => diagnostics.flush()),
+          .then(() => diagnostics.persist()),
       ),
     );
     if (shared !== undefined && query !== null)

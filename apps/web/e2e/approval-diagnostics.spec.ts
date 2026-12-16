@@ -30,31 +30,32 @@ interface Row {
 }
 
 function rows(page: Page): Promise<Row[]> {
-  return page.evaluate(
-    () =>
-      new Promise<Row[]>((resolve, reject) => {
-        const failed = () => {
-          reject(new Error("diagnostics unavailable"));
-        };
-        const open = indexedDB.open("rime");
-        open.addEventListener("error", failed);
-        open.addEventListener("success", () => {
-          const db = open.result;
-          const request = db
-            .transaction("worker_diagnostics", "readonly")
-            .objectStore("worker_diagnostics")
-            .get("events");
-          request.addEventListener("success", () => {
-            db.close();
-            resolve((request.result as Row[] | undefined) ?? []);
-          });
-          request.addEventListener("error", () => {
-            db.close();
-            failed();
-          });
+  return page.evaluate(async () => {
+    // B1: the ring lives in its own database. Do not create it before the app does.
+    if (!(await indexedDB.databases()).some(({ name }) => name === "rime-diagnostics")) return [];
+    return new Promise<Row[]>((resolve, reject) => {
+      const failed = () => {
+        reject(new Error("diagnostics unavailable"));
+      };
+      const open = indexedDB.open("rime-diagnostics");
+      open.addEventListener("error", failed);
+      open.addEventListener("success", () => {
+        const db = open.result;
+        const request = db
+          .transaction("worker_diagnostics", "readonly")
+          .objectStore("worker_diagnostics")
+          .get("events");
+        request.addEventListener("success", () => {
+          db.close();
+          resolve((request.result as Row[] | undefined) ?? []);
         });
-      }),
-  );
+        request.addEventListener("error", () => {
+          db.close();
+          failed();
+        });
+      });
+    });
+  });
 }
 
 async function only(page: Page, event: string): Promise<Row[]> {

@@ -121,10 +121,10 @@ const outcomeRequests = async (page: Page) => (await hookCall(page, "outcomeRequ
 
 function rows(page: Page): Promise<Row[]> {
   return page.evaluate(async () => {
-    // まだ無い DB を開いて作らない（アプリの版の更新を妨げない）。
-    if (!(await indexedDB.databases()).some(({ name }) => name === "rime")) return [];
+    // まだ無い DB を開いて作らない（アプリの版の更新を妨げない）。B1: 診断の記録は専用の DB にある。
+    if (!(await indexedDB.databases()).some(({ name }) => name === "rime-diagnostics")) return [];
     return new Promise<Row[]>((resolve, reject) => {
-      const open = indexedDB.open("rime");
+      const open = indexedDB.open("rime-diagnostics");
       open.addEventListener("error", () => {
         reject(new Error("diagnostics unavailable"));
       });
