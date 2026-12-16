@@ -195,6 +195,26 @@ test("B1 (t443 rework 2): the backoff starts again from 2 s when the page become
   expect(holder.probes).toBe(reached + 2);
 });
 
+// t450 (t449 M13): a hide shorter than the running pause restarts the schedule too.
+test("B1 (t443 rework 2): a page hidden only for a moment probes at once and starts the backoff again from 2 s", async () => {
+  const { holder, guard, doc, stop } = await setup();
+  cleanups.push(stop, () => {
+    holder.restore();
+  });
+  // The probe of 60 s has timed out; the pause before the next one runs until 90 s.
+  await vi.advanceTimersByTimeAsync(63_000);
+  const reached = holder.probes;
+  expect(guard.state).toBe("stalled");
+
+  doc.set("hidden");
+  await vi.advanceTimersByTimeAsync(1000);
+  doc.set("visible");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(holder.probes).toBe(reached + 1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(holder.probes).toBe(reached + 2);
+});
+
 test("B1 (t443 rework 2): no probe starts after the stop", async () => {
   const { holder, guard, stop } = await setup();
   cleanups.push(() => {

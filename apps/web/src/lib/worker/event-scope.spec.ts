@@ -327,3 +327,47 @@ test("events that open while an earlier one is held write one held row, and the 
     stall.restore();
   }
 }, 10_000);
+
+/** A main-database readwrite kept busy (one request after another) until `release()`. */
+function busyMainWrite(raw: IDBDatabase): { transaction: IDBTransaction; release: () => void } {
+  const transaction = raw.transaction(STORES.workerDiagnostics, "readwrite");
+  let held = true;
+  const next = (): void => {
+    if (held)
+      transaction.objectStore(STORES.workerDiagnostics).get("x").addEventListener("success", next);
+  };
+  next();
+  return {
+    transaction,
+    release: () => {
+      held = false;
+    },
+  };
+}
+
+// t450 (t449 M8): the census is read again after every wait, not only once.
+test("a main-database transaction started as the first one settles still keeps the event", async () => {
+  const db = tab(freshFactory());
+  const raw = await rawDb(db);
+  const census = transactionCensus();
+  const diagnostics = new WorkerDiagnostics(db, "worker");
+  const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME });
+  const first = busyMainWrite(raw);
+  const next = Promise.withResolvers<ReturnType<typeof busyMainWrite>>();
+  // Like a journal whose second transaction starts from the first one's `complete`.
+  first.transaction.addEventListener("complete", () => {
+    next.resolve(busyMainWrite(raw));
+  });
+  const fake = extendable();
+  scopes.open(fake.event, "push").close();
+  const ending = fake.end();
+  await sleep(100);
+  first.release();
+  const second = await next.promise;
+  await sleep(100);
+  expect(census?.open(DB_NAME)).toBe(1);
+  expect(fake.ended).toBe(false);
+  second.release();
+  await ending;
+  expect(census?.open(DB_NAME)).toBe(0);
+});

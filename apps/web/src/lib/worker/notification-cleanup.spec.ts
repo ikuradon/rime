@@ -506,3 +506,30 @@ it.each([false, true])(
     expect(env.closed).toMatchObject([{ instance: "old" }]);
   },
 );
+
+// t450 (t449 M11): a revocation close resumes the job too, so the sweep timer leaves it to the next event.
+it("B1 (t443): the sweep timer leaves an account revocation, whose closes resume jobs, to the next event", async () => {
+  const env = fixture(true);
+  const slot = vi.fn<(jobTag: string) => Promise<void>>(() => Promise.resolve());
+  const worker = new NotificationCleanup(
+    env.registration,
+    { has: () => Promise.resolve(env.journal.size > 0), open: () => Promise.resolve(env.cache) },
+    "https://rime.example",
+    true,
+    undefined,
+    slot,
+  );
+  await worker.show(jobNotice("a".repeat(64), "b".repeat(64), 2000, true), "revoked");
+  expect(await worker.observeJob(tag, await env.registration.getNotifications({ tag }))).toBe(true);
+  // The lookup fails: the revocation is left as a mark, and the 31 s sweep is scheduled.
+  env.registration.getNotifications.mockRejectedValueOnce(new Error("lookup unavailable"));
+  await worker.closeAccount("a".repeat(64));
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(slot).not.toHaveBeenCalled();
+  expect(env.closed).toEqual([]);
+
+  // The next event's sweep does it (inside the event).
+  await worker.collect();
+  expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual([tag]);
+  expect(env.closed).toMatchObject([{ instance: "revoked" }]);
+});

@@ -315,3 +315,38 @@ test("the page's mailbox reports each read that succeeded, also one with no repl
     db.close();
   }
 });
+
+// t450 (t449 M15): only a read that succeeded counts, or the guard would enable decisions on a failed one.
+test("the page's mailbox does not report a read that failed", async () => {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, hex(7), ids.accountId);
+  const onRead = vi.fn<() => void>();
+  const read = vi
+    .spyOn(ApprovalMailbox.prototype, "readForPage")
+    .mockRejectedValueOnce(new Error("read failed"));
+  const channel = openApprovalMailbox(db, ids, onRead);
+  try {
+    channel.addEventListener(
+      "message",
+      () => {},
+      () => {},
+    );
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's mailbox channel, not a window
+    channel.postMessage({ type: "approval.get", ...ids });
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledOnce();
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(onRead).not.toHaveBeenCalled();
+    channel.poll?.();
+    await vi.waitFor(() => {
+      expect(onRead).toHaveBeenCalledOnce();
+    });
+  } finally {
+    channel.close();
+    read.mockRestore();
+    db.close();
+  }
+});
