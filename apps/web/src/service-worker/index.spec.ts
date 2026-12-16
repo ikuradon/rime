@@ -741,6 +741,7 @@ describe("SW event lifetime (B1, t442 option 2)", () => {
     // The push gave up on the call after 100 ms and showed the common notice, but kept the call in its event.
     expect(slow.started).toBeDefined();
     expect(shown.at(-1)?.options.tag).toBe(UPDATE_TAG);
+    expect(slow.settled).toBeDefined();
     expect(ended).toBeGreaterThanOrEqual(Number(slow.settled));
   });
 
