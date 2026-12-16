@@ -192,3 +192,4 @@ export {
   type StallJournalEntry,
 } from "./stall-journal.ts";
 export { transactionCensus, type TransactionCensus } from "./transaction-census.ts";
+export { MAIN_DB_PROBE_KEY, probeMainDatabase, type MainDbProbe } from "./main-db-probe.ts";

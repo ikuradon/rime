@@ -12,6 +12,7 @@ import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-supp
 import {
   freshFactory,
   hex,
+  holdReadwrites,
   stallTransactions,
   tab,
   type TransactionStall,
@@ -64,7 +65,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function setup() {
+async function setup(beforeRender?: () => void) {
   const db = tab(freshFactory());
   await seedCurrentAccount(db, device, accountId);
   const mailbox = approvalFixture(db);
@@ -94,6 +95,7 @@ async function setup() {
     api: { now: () => 1000 },
     log: {},
   } as unknown as Account;
+  beforeRender?.();
   render(SharedConfirmation, { account, job });
   return { mailbox };
 }
@@ -200,4 +202,33 @@ test("the save notice stays when a retry declines to write", async () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
   expect(screen.getByRole("alert").textContent).toBe(SAVE_STALLED_NOTICE);
+});
+
+// B1 (t442 option 5): a frozen client holds the main database (WebKit runs one readwrite at a time per database).
+// Reads still work, so the request renders; the probe at load must keep the decision buttons from pretending to save.
+test("when the main database's readwrites stall at load, the page says so within 3 s and enables no decision", async () => {
+  const started = performance.now();
+  await setup(() => {
+    stall = holdReadwrites("rime");
+  });
+  const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+  expect(performance.now() - started).toBeLessThan(3000);
+  expect(alert.textContent).toBe(READ_STALLED_NOTICE);
+  const decisions = [
+    screen.getByRole<HTMLButtonElement>("button", { name: /つなぐ/u }),
+    screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }),
+  ];
+  expect(decisions.map((button) => button.disabled)).toEqual([true, true]);
+  await userEvent.setup().click(decisions[1] as HTMLButtonElement);
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+});
+
+test("with healthy storage the probe changes nothing: the decisions stay enabled and no notice shows", async () => {
+  await setup();
+  const reject = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  expect(reject.disabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
 });

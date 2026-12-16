@@ -3,7 +3,12 @@
  * installed iOS PWA). Restarting the app cleared it on the device; reloading the page is not enough, because a
  * new connection behaves the same until the process that holds the stuck transaction ends.
  */
-import { StorageStalledError } from "../storage/index.ts";
+import {
+  probeMainDatabase,
+  StorageStalledError,
+  type Connection,
+  type WorkerDiagnostics,
+} from "../storage/index.ts";
 
 /**
  * The UI watchdog over the confirmation's mailbox submit. The submit is two transactions (the current-device read
@@ -58,3 +63,34 @@ export function storageWatchdog<T>(work: Promise<T>, ms = SUBMIT_WATCHDOG_MS): P
     });
   });
 }
+
+/**
+ * B1 (t442 option 5): whether a readwrite of the main database stalls now (`probeMainDatabase`, at most about 2 s).
+ * A probe that failed outright is not a stall: the save itself then reports its failure. Each probe leaves a
+ * `main-db-probe` row with its result and time; a stalled probe leaves a second row with the same `attempt` when it
+ * finally settles, and `late` hears whether it committed.
+ */
+export async function mainDatabaseStalls(
+  db: Connection,
+  diagnostics?: Pick<WorkerDiagnostics, "local">,
+  late?: (committed: boolean) => void,
+): Promise<boolean> {
+  const attempt = crypto.randomUUID();
+  const probe = await probeMainDatabase(db);
+  diagnostics?.local("main-db-probe", {
+    attempt,
+    op: "main-db-probe",
+    result: probe.result,
+    durationMs: probe.durationMs,
+  });
+  if (probe.result === "timeout")
+    void (async () => {
+      const { result, durationMs } = await probe.settled;
+      diagnostics?.local("main-db-probe", { attempt, op: "main-db-probe", result, durationMs });
+      late?.(result === "ok");
+    })();
+  return probe.result === "timeout";
+}
+
+/** How long 「URI を作る」 waits for the bunker URI before it asks whether the main database still answers. */
+export const BUNKER_URI_MS = 4000;

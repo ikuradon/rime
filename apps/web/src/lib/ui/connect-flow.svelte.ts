@@ -25,6 +25,8 @@ import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
 import { connectResult, type BoundJob, type ConnectResult } from "./connect-approval.ts";
 import { describeError } from "./messages.ts";
+import { approvalPageDiagnostics } from "./approval-diagnostics.ts";
+import { BUNKER_URI_MS, mainDatabaseStalls, READ_STALLED_NOTICE, within } from "./storage-stall.ts";
 import { readNostrConnect, templatePermissions, type NostrConnectInfo } from "./permissions.ts";
 import type { SheetGuard } from "./sheet/controller.svelte.ts";
 import { pageSigner } from "./signer.ts";
@@ -362,6 +364,12 @@ export class ConnectFlow {
     }
   }
 
+  /**
+   * B1 (t442 option 5): the bunker secret is a Writer-owned readwrite of the permission log, which waits forever behind
+   * a stuck transaction of another client. After `BUNKER_URI_MS` the flow asks whether the main database still runs a
+   * readwrite: if not, it stops waiting (it does not cancel the Writer call) and says that saving does not answer.
+   * A URI that arrives later still shows while this attempt is the latest.
+   */
   async makeBunker(): Promise<void> {
     const account = app.account;
     if (account === undefined || this.busy) return;
@@ -369,14 +377,32 @@ export class ConnectFlow {
     this.#busy = true;
     this.#clearErrors();
     this.bunker = "";
-    try {
-      const uri = await connectEnv().signer(account).createBunkerUri();
-      if (run === this.#bunkerRun) {
+    const show = (outcome: { uri: string } | { cause: unknown }): void => {
+      if (run !== this.#bunkerRun) return;
+      if ("uri" in outcome) {
         this.#bunkerAccount = account;
-        this.bunker = uri;
+        this.bunker = outcome.uri;
+        this.error = "";
+      } else this.error = describeError(outcome.cause);
+    };
+    try {
+      const settled = (async () => {
+        try {
+          return { uri: await connectEnv().signer(account).createBunkerUri() };
+        } catch (cause) {
+          return { cause };
+        }
+      })();
+      const first = await within<Awaited<typeof settled> | null>(settled, BUNKER_URI_MS, null);
+      if (first === null && (await mainDatabaseStalls(account.rt.db, approvalPageDiagnostics()))) {
+        if (run === this.#bunkerRun) this.error = READ_STALLED_NOTICE;
+        void (async () => {
+          const late = await settled;
+          if ("uri" in late) show(late);
+        })();
+        return;
       }
-    } catch (cause) {
-      if (run === this.#bunkerRun) this.error = describeError(cause);
+      show(first ?? (await settled));
     } finally {
       this.#busy = false;
     }

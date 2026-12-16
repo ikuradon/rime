@@ -16,6 +16,7 @@
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
   import {
     EXPIRY_CLASSIFY_MS,
+    mainDatabaseStalls,
     READ_STALLED_NOTICE,
     SAVE_STALLED_NOTICE,
     within,
@@ -49,11 +50,27 @@
   // B1: the saving of a decision could not be confirmed / the mailbox could not be read in time.
   let saveStalled = $state(false);
   let readStalled = $state(false);
+  // B1 (t442 option 5): a readwrite of the main database stalls (another client holds the database), so no
+  // decision can be saved. Probed once when the page opens; a late commit of the probe clears it.
+  let storageStalled = $state(false);
   let now = $state(0);
   const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
   const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
   $effect(() => {
     diagnostics.local("confirmation-stage", { job, result: displayedStage });
+  });
+
+  $effect(() => {
+    let active = true;
+    void (async () => {
+      const stalled = await mainDatabaseStalls(account.rt.db, diagnostics, (committed) => {
+        if (active && committed) storageStalled = false;
+      });
+      if (active) storageStalled = stalled;
+    })();
+    return () => {
+      active = false;
+    };
   });
 
   const deadline = $derived(row?.deadline);
@@ -161,7 +178,7 @@
 
   async function submit(selection: SharedSelection): Promise<void> {
     const form = row;
-    if (form?.phase !== "ready" || submitting) return;
+    if (form?.phase !== "ready" || submitting || storageStalled) return;
     failure = false;
     // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
@@ -396,21 +413,25 @@
           <button
             type="button"
             class="two"
-            disabled={submitting}
+            disabled={submitting || storageStalled}
             onclick={() => submit({ action: "once", template })}
           >
             <span>つなぐ（{chosen?.label}）</span>
             <small>{chosen?.grants}</small>
           </button>
         {:else}
-          <button type="button" disabled={submitting} onclick={() => submit({ action: "once" })}>
+          <button
+            type="button"
+            disabled={submitting || storageStalled}
+            onclick={() => submit({ action: "once" })}
+          >
             今回だけ
           </button>
           {#if alwaysOffered}
             <button
               type="button"
               class="violet two"
-              disabled={submitting || !alwaysAllowed}
+              disabled={submitting || storageStalled || !alwaysAllowed}
               onclick={() => submit(always)}
             >
               <span>今後自動</span>
@@ -425,7 +446,7 @@
         <button
           type="button"
           class="danger"
-          disabled={submitting}
+          disabled={submitting || storageStalled}
           onclick={() => submit({ action: "deny" })}
         >
           拒否
@@ -437,7 +458,7 @@
 {#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
 {/if}
-{#if (saveStalled && row === undefined) || (readStalled && !saveStalled)}
+{#if (saveStalled && row === undefined) || ((readStalled || storageStalled) && !saveStalled)}
   <p class="error" role="alert">{saveStalled ? SAVE_STALLED_NOTICE : READ_STALLED_NOTICE}</p>
 {/if}
 <p><a href={resolve("/")}>ホームへ</a></p>

@@ -28,6 +28,9 @@ vi.mock("../signer.ts", () => ({
 }));
 
 import { createConnectFlow, SENDING_GUARD, type ConnectFlow } from "../connect-flow.svelte.ts";
+import { app } from "../app.svelte.ts";
+import { READ_STALLED_NOTICE } from "../storage-stall.ts";
+import { freshFactory, holdReadwrites, tab } from "../../storage/test-support.ts";
 import ConnectPanel from "./ConnectPanel.svelte";
 import ConnectResults from "./ConnectResults.svelte";
 
@@ -172,3 +175,29 @@ test("同じ文書のホームと一覧の状態は、送信と結果を分け�
     stopOther();
   }
 });
+
+// B1 (t442 option 5): the bunker secret is a Writer-owned log write that waits forever behind a frozen holder of the
+// main database. The button must come back with the notice, without cancelling the write.
+test("「URI を作る」 under a stalled log write comes back within its bound with the storage notice", async () => {
+  const db = tab(freshFactory());
+  const account = app.account as unknown as { rt?: unknown };
+  account.rt = { db };
+  const stall = holdReadwrites("rime");
+  mocks.createBunkerUri.mockReturnValue(new Promise<string>(() => {}));
+  try {
+    render(ConnectPanel, { flow, controller });
+    const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+    const started = performance.now();
+    await fireEvent.click(make);
+    expect(flow.busy).toBe(true);
+    const alert = await screen.findByRole("alert", {}, { timeout: 8000 });
+    expect(alert.textContent).toBe(READ_STALLED_NOTICE);
+    expect(performance.now() - started).toBeLessThan(7000);
+    expect(flow.busy).toBe(false);
+    expect(make.disabled).toBe(false);
+    expect(flow.bunker).toBe("");
+  } finally {
+    stall.restore();
+    delete account.rt;
+  }
+}, 12_000);
