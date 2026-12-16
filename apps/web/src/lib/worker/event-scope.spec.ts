@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines-per-function -- each case follows one SW event from its start to its rows
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case follows one SW event from its start to its rows
 // B1 (t442 option 2): no storage work of the SW outlives its event, and rows are written once, at the end.
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { DB_NAME, STORES, transactionCensus } from "../storage/index.ts";
@@ -226,3 +226,96 @@ test("a message event writes its rows only when it was slow or left work behind"
     ["sw-event-end", "message", "timeout"],
   ]);
 });
+
+/** A main-database readwrite and a promise of its commit (held by a "late" stall until `release()`). */
+function queueMainWrite(raw: IDBDatabase, key: string): Promise<void> {
+  const queued = raw.transaction(STORES.workerDiagnostics, "readwrite");
+  queued.objectStore(STORES.workerDiagnostics).put(1, key);
+  return new Promise((resolve) => {
+    queued.addEventListener("complete", () => {
+      resolve();
+    });
+  });
+}
+
+// t443 rework 2 (t446 P2-1, t447 P2-1): the bound covers adopted work only, never the event's own work.
+test("own work past the bound that then queues a main-database write keeps the event until it settles, and live() stays true", async () => {
+  const db = tab(freshFactory());
+  const raw = await rawDb(db);
+  const stall = stallTransactions("late", mainReadwrite);
+  try {
+    const census = transactionCensus();
+    const diagnostics = new WorkerDiagnostics(db, "worker");
+    const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME, drainMs: 100 });
+    const fake = extendable();
+    const scope = scopes.open(fake.event, "push");
+    const liveDuringOwnWork: boolean[] = [];
+    scope.waitUntil(
+      (async () => {
+        await sleep(300);
+        liveDuringOwnWork.push(scopes.live());
+        // Like a fence release the job gave up on after 2.5 s: adopted, its transaction queued behind a holder.
+        scopes.adopt(queueMainWrite(raw, "late-release"));
+        liveDuringOwnWork.push(scopes.live());
+      })(),
+    );
+    scope.close();
+    const ending = fake.end();
+    await sleep(600);
+    expect(liveDuringOwnWork).toEqual([true, true]);
+    expect(fake.ended).toBe(false);
+    expect(census?.open(DB_NAME)).toBe(1);
+    stall.release();
+    await ending;
+    expect(census?.open(DB_NAME)).toBe(0);
+    const rows = await diagnostics.read();
+    expect(rows.find(({ event }) => event === "sw-event-end")).toMatchObject({
+      result: "timeout",
+      pending: 1,
+    });
+    expect(rows.at(-1)).toMatchObject({ event: "sw-event-released", swEvent: "push" });
+  } finally {
+    stall.restore();
+  }
+});
+
+// t443 rework 2 (t447 device note): a held global keeps getting events (a page's tick every 5 s). Their rows are
+// folded into one row, so the rows of the event that started the hold stay in the 128-row ring.
+test("events that open while an earlier one is held write one held row, and the released row counts them", async () => {
+  const db = tab(freshFactory());
+  const raw = await rawDb(db);
+  const stall = stallTransactions("late", mainReadwrite);
+  try {
+    const census = transactionCensus();
+    const diagnostics = new WorkerDiagnostics(db, "worker");
+    const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME, drainMs: 100 });
+    const first = extendable();
+    const push = scopes.open(first.event, "push");
+    // The push's own work queues a main-database write and ends; the write stays queued behind the holder.
+    void queueMainWrite(raw, "held");
+    push.waitUntil(Promise.resolve());
+    push.close();
+    const ending = [first.end()];
+    await sleep(200);
+    for (const type of ["message", "message", "notificationclick"] as const) {
+      const next = extendable();
+      const scope = scopes.open(next.event, type);
+      scope.waitUntil(sleep(2_100));
+      scope.close();
+      ending.push(next.end());
+    }
+    await sleep(2_400);
+    stall.release();
+    await Promise.all(ending);
+    const rows = (await diagnostics.read()).filter(({ event }) => event.startsWith("sw-event"));
+    expect(rows.map(({ event, swEvent }) => [event, swEvent])).toEqual([
+      ["sw-event-start", "push"],
+      ["sw-event-end", "push"],
+      ["sw-event-held", "message"],
+      ["sw-event-released", "push"],
+    ]);
+    expect(rows.at(-1)?.count).toBe(3);
+  } finally {
+    stall.restore();
+  }
+}, 10_000);

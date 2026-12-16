@@ -123,11 +123,6 @@ export class NotificationCleanup {
       tag: string,
       kind: NonNullable<DiagnosticFields["notice"]>,
     ) => void,
-    /**
-     * B1 (t443): whether an SW event is in flight. The sweep timer runs outside any event, so while none is it leaves
-     * job notices whose close would resume the job (a main-database write) to the next event's `collect()`.
-     */
-    private readonly live?: () => boolean,
   ) {}
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- keep the display reservation and its cleanup in the same scope
@@ -489,10 +484,10 @@ export class NotificationCleanup {
   /** `timer`: the sweep timer runs it, outside any SW event. */
   // oxlint-disable-next-line eslint/max-lines-per-function -- one sweep over the shown notices and the cleanup marks
   async collect(timer = false): Promise<void> {
-    // B1 (t443): closing a job notice here can resume its job, and the resume writes the main database. With no
-    // event in flight nothing would hold that write, so the timer leaves those notices (and revocations, which close
-    // job notices) to the next event's sweep. The older notice stays visible meanwhile.
-    const deferJobs = timer && this.slotAvailable !== undefined && this.live?.() === false;
+    // B1 (t443): closing a job notice here can resume its job, and the resume writes the main database. No event holds
+    // the timer's work (also not one that happens to be in flight: it may end first), so the timer leaves those
+    // notices (and revocations, which close job notices) to the next event's sweep. The older notice stays meanwhile.
+    const deferJobs = timer && this.slotAvailable !== undefined;
     const exists = await this.storage.has(CACHE);
     if (!exists && !this.scheduleCleanup) return;
     const listed = await this.lookup();

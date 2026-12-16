@@ -135,6 +135,7 @@ const localEvents = [
   "sw-event-start",
   "sw-event-end",
   "sw-event-released",
+  "sw-event-held",
   "job-lock-busy",
   "job-release-pending",
   "main-db-probe",

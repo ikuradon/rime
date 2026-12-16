@@ -1,5 +1,6 @@
 /* oxlint-disable eslint/max-lines -- the notification and rollback fixtures share one Cache and OS */
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { EventScopes } from "./event-scope.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
 import { jobNotice, updateNotice, UPDATE_TAG } from "./notice.ts";
 
@@ -461,15 +462,17 @@ it.each(["timeout", "rejection"] as const)(
   },
 );
 
-it.each([
-  { live: false, resumed: [], closed: [] },
-  { live: true, resumed: [tag], closed: [{ instance: "old" }] },
-])(
-  "B1 (t443): the sweep timer outside any SW event leaves a job notice whose close would resume the job (live $live)",
-  async ({ live, resumed, closed }) => {
+/** An unrelated short SW event in flight while the timer fires (`open`), or none. */
+function shortEvent(scopes: EventScopes, open: boolean): { close(): void } {
+  if (!open) return { close: () => {} };
+  return scopes.open({ waitUntil: () => {} }, "message");
+}
+
+it.each([false, true])(
+  "B1 (t443): the sweep timer never closes a job notice whose close would resume the job (a short event in flight: %s)",
+  async (eventInFlight) => {
     const env = fixture();
     const slot = vi.fn<(jobTag: string) => Promise<void>>(() => Promise.resolve());
-    let inEvent = live;
     const worker = new NotificationCleanup(
       env.registration,
       { has: () => Promise.resolve(env.journal.size > 0), open: () => Promise.resolve(env.cache) },
@@ -477,8 +480,6 @@ it.each([
       true,
       undefined,
       slot,
-      undefined,
-      () => inEvent,
     );
     await worker.show(spec, "old");
     const shown = await env.registration.getNotifications({ tag });
@@ -486,13 +487,20 @@ it.each([
     // Too young to close: the close leaves a cleanup mark and schedules the 31 s sweep.
     await worker.close(tag, "old");
     expect(env.closed).toEqual([]);
-    // The real sweep timer fires (no event in flight unless `live`).
+    // The real sweep timer fires, possibly while an unrelated short event (a page's tick) is in flight: that event
+    // may end before the timer's work, so it never holds a resume.
+    const scopes = new EventScopes({
+      run: "run",
+      diagnostics: { local: () => {}, persist: () => Promise.resolve() },
+      database: "rime",
+    });
+    const tick = shortEvent(scopes, eventInFlight);
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual(resumed);
-    expect(env.closed).toMatchObject(closed);
+    tick.close();
+    expect(slot).not.toHaveBeenCalled();
+    expect(env.closed).toEqual([]);
 
     // The next event's sweep does it (inside the event).
-    inEvent = true;
     await worker.collect();
     expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual([tag]);
     expect(env.closed).toMatchObject([{ instance: "old" }]);
