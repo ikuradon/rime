@@ -16,6 +16,8 @@
   import { nextBound, isBound, type BoundJob, type ConnectResult } from "../connect-approval.ts";
   import { CONNECTED, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { submitSharedChoice } from "../shared-choice.ts";
+  import { approvalPageDiagnostics } from "../approval-diagnostics.ts";
+  import { DecisionGuard } from "../decision-guard.svelte.ts";
   // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts). The sheet's own mailbox
   // reads settle on the same timeout, so a stalled read neither verifies anything nor leaves the sheet waiting.
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
@@ -65,6 +67,10 @@
   let saveStalled = $state(false);
   /** B1: the last read of this device's mailbox did not settle. A verified display is kept; nothing new is verified. */
   let readStalled = $state(false);
+  /** B1 (t442 option 5): no decision before a readwrite of the main database is known to run (decision-guard). */
+  let guard = $state<DecisionGuard>();
+  const decisionsBlocked = $derived(guard?.blocked ?? true);
+  const storageStalled = $derived(guard?.stalled ?? false);
   let now = $state(0);
   /** このシートで終わりまで出した要求。もう一度は出さない。 */
   const settled = new SvelteSet<string>();
@@ -172,6 +178,11 @@
     let again = false;
     let delay = 2000;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // After the main database recovers, a read that starts from then on must succeed before a decision is offered.
+    const decisions = new DecisionGuard(account.rt.db, approvalPageDiagnostics(), () => {
+      void refresh();
+    });
+    guard = decisions;
 
     async function end(target: BoundJob, outcome: JobOutcome): Promise<boolean> {
       if (outcome.state === "completed") {
@@ -263,8 +274,10 @@
       }
       if (stop.signal.aborted || document.visibilityState !== "visible") return;
       running = true;
+      const token = decisions.read();
       try {
         await read();
+        decisions.confirmed(token);
         delay = bound === undefined ? 2000 : 5000;
       } catch (error) {
         // Only the notice changes: the last verified display (if any) stays, and the next refresh reads again.
@@ -291,7 +304,9 @@
     window.addEventListener("pageshow", wake);
     // The read uses this component's state (`bound`); it must not become a dependency of this lifecycle.
     untrack(wake);
+    const stopGuard = decisions.start();
     return () => {
+      stopGuard();
       stop.abort();
       clearTimeout(timer);
       stopChanges();
@@ -304,7 +319,7 @@
 
   async function submit(selection: SharedSelection): Promise<void> {
     const form = shown;
-    if (form?.phase !== "ready" || submitting) return;
+    if (form?.phase !== "ready" || submitting || decisionsBlocked) return;
     failure = false;
     lost = false;
     submitting = true;
@@ -411,7 +426,7 @@
         先に判断が保存されていたため、この操作は保存されませんでした。
       </p>
     {/if}
-    {#if readStalled && !saveNoticeShown}
+    {#if (readStalled || storageStalled) && !saveNoticeShown}
       <!-- B1: the display below is the last verified one; the newer state could not be read. -->
       <p class="error" role="alert">{READ_STALLED_NOTICE}</p>
     {/if}
@@ -450,7 +465,7 @@
         <button
           type="button"
           class="two"
-          disabled={submitting}
+          disabled={submitting || decisionsBlocked}
           onclick={() => submit({ action: "once", template })}
         >
           <span>つなぐ（{chosen?.label}）</span>
@@ -459,7 +474,7 @@
         <button
           type="button"
           class="danger"
-          disabled={submitting}
+          disabled={submitting || decisionsBlocked}
           onclick={() => submit({ action: "deny" })}
         >
           拒否

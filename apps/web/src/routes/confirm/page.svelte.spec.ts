@@ -2,6 +2,8 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/svelt
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { FakeChannel, ids, pending } from "../../lib/ui/confirm-support.ts";
+import { freshFactory, stallTransactions, tab } from "../../lib/storage/test-support.ts";
+import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const accountId = "aa".repeat(32);
 const jobId = "bb".repeat(32);
@@ -39,6 +41,9 @@ vi.mock("../../lib/ui/confirm-mailbox.ts", () => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
+const mainReadwrite = (mode: IDBTransactionMode, name: string): boolean =>
+  mode === "readwrite" && name === "rime";
 
 function channel(): FakeChannel {
   const current = mocks.channel.current;
@@ -153,4 +158,50 @@ test("the remaining time is a bar plus 'あと N 秒' on the waiting and the dec
   channel().emit(pending("a1"));
   await screen.findByText("App");
   expect(within(screen.getByRole("timer")).getByText("あと 90 秒")).toBeTruthy();
+});
+
+// B1 (t443 rework, C): the API 1 confirmation offers no decision before a readwrite of the main database is known to
+// run, says so when it does not, and reads the form again once it does.
+test("API 1: decisions stay disabled while the main database does not answer, and come back after a fresh read", async () => {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the mocked account's storage field
+  const account = app.account as unknown as { rt: { db: unknown } };
+  const before = account.rt.db;
+  account.rt.db = tab(freshFactory());
+  const stall = stallTransactions("late", mainReadwrite);
+  try {
+    render(Page);
+    await waitFor(() => {
+      expect(channel().count("approval.get")).toBeGreaterThan(0);
+    });
+    channel().emit(pending("a1"));
+    await screen.findByText("App");
+    const approve = screen.getByRole<HTMLButtonElement>("button", { name: "承認する" });
+    const deny = screen.getByRole<HTMLButtonElement>("button", { name: "拒否する" });
+    expect([approve.disabled, deny.disabled]).toEqual([true, true]);
+    await userEvent.setup().click(deny);
+    expect(channel().count("approval.decide")).toBe(0);
+    expect((await screen.findByRole("alert", {}, { timeout: 3000 })).textContent).toBe(
+      READ_STALLED_NOTICE,
+    );
+
+    const gets = channel().count("approval.get");
+    stall.release();
+    // The form is read again from the start before a decision is offered.
+    await waitFor(
+      () => {
+        expect(channel().count("approval.get")).toBeGreaterThan(gets);
+      },
+      { timeout: 3000 },
+    );
+    channel().emit(pending("a2"));
+    await waitFor(() => {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否する" }).disabled).toBe(
+        false,
+      );
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    stall.restore();
+    account.rt.db = before;
+  }
 });

@@ -66,6 +66,8 @@ const LOST = "先に判断が保存されていたため、この操作は保存
 /** The timeout plus the time the page needs to show it; well inside the 5 s retry. */
 const WITHIN = { timeout: INTERACTIVE_STORAGE_MS + 1500 };
 const readonly = (mode: IDBTransactionMode): boolean => mode === "readonly";
+const mainReadwrite = (mode: IDBTransactionMode, name: string): boolean =>
+  mode === "readwrite" && name === "rime";
 
 let restore: (() => void) | undefined;
 beforeEach(() => {
@@ -261,3 +263,27 @@ test(
     expect(approvals.inline).toBeUndefined();
   },
 );
+
+// B1 (t443 rework, C): the inline approval offers no decision before a readwrite of the main database is known to run.
+test("the inline decisions stay disabled while the probe has not answered, and come back when the holder releases", async () => {
+  const { open } = await setup();
+  const stall = stallTransactions("late", mainReadwrite);
+  restore = () => {
+    stall.restore();
+  };
+  open();
+  const deny = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  expect(deny.disabled).toBe(true);
+  await userEvent.setup().click(deny);
+  // Only the probe's readwrite: the press started no save.
+  expect(stall.stalled).toBe(1);
+  expect((await screen.findByRole("alert", {}, WITHIN)).textContent).toBe(READ_STALLED_NOTICE);
+  stall.release();
+  await waitFor(
+    () => {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
+    },
+    { timeout: 3000 },
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
+});

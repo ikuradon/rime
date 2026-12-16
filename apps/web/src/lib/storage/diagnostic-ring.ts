@@ -14,9 +14,7 @@
  *   frozen. Rows of those moments wait in memory and are written once the page is visible and idle again.
  *
  * Existing rows in the main database are not migrated (diagnostics only): the ring starts fresh, and nothing reads or
- * writes the old ring, so the main database gets no diagnostics traffic at all.
- *
- * Outside the sync-rules validation closure.
+ * writes the old ring. Outside the sync-rules validation closure.
  */
 import { Connection } from "./connection.ts";
 import { onSuccess, transact, write } from "./db.ts";
@@ -104,16 +102,26 @@ export class RingQueue {
 
   /**
    * Write the buffered rows now in one transaction (after any write in progress), and wait for it. A page that may
-   * not write keeps them for later.
+   * not write keeps them for later: checked when the batch actually starts (the page may hide while an earlier batch
+   * is still being written).
    */
   persist(): Promise<void> {
-    if (this.lifecycle?.hiding() === true) {
-      this.wakeLater();
-      return this.chain;
-    }
-    this.chain = this.chain.then(() => this.writeBuffered());
+    this.chain = this.chain.then(() => this.nextBatch());
     return this.chain;
   }
+
+  /**
+   * The page's bound, which also starts no transaction while the page is hiding: the failure count's write (also one
+   * that follows a late ring write) waits until the page is visible again.
+   */
+  private readonly writable: Bounded = async (work) => {
+    const { lifecycle } = this;
+    if (lifecycle?.hiding() === true)
+      await new Promise<void>((resolve) => {
+        lifecycle.onWake(resolve);
+      });
+    return this.bounded(work);
+  };
 
   private schedule(): void {
     if (this.scheduled) return;
@@ -122,6 +130,12 @@ export class RingQueue {
       this.scheduled = false;
       void this.persist();
     });
+  }
+
+  /** The next batch, unless the page is hiding by now (it may have hidden while an earlier batch was written). */
+  private async nextBatch(): Promise<void> {
+    if (this.lifecycle?.hiding() === true) this.wakeLater();
+    else await this.writeBuffered();
   }
 
   private readonly wake = (): void => {
@@ -143,7 +157,7 @@ export class RingQueue {
         this.ring,
         `${last?.entry.event}:${last?.entry.attempt}:${last?.entry.at}:${crypto.randomUUID()}`,
         last?.entry.event ?? "",
-        this.bounded,
+        this.writable,
         (signal) => this.write(batch, signal),
         batch.length,
       );

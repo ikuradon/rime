@@ -109,6 +109,14 @@ function wake(): void {
 const ids = { account: accountId, device, job };
 const form = () => screen.queryByRole("region", { name: FORM });
 
+/** B1 (t443): decision buttons are enabled once the sheet's probe of the main database has committed. */
+async function ready<T extends HTMLElement>(button: T): Promise<T> {
+  await waitFor(() => {
+    expect(button.hasAttribute("disabled")).toBe(false);
+  });
+  return button;
+}
+
 test("a row this device deferred with this sheet's secret is shown inline once the outcome matches", async () => {
   const { mailbox, open } = await setup();
   open();
@@ -189,7 +197,7 @@ test("L113: a double press saves one choice; the later press changes nothing", a
   const { mailbox, open } = await setup();
   await mailbox.projectTagged(accountId, device, wait, pending, tag);
   open();
-  const connect = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
+  const connect = await ready(await screen.findByRole("button", { name: /^つなぐ（最小）/u }));
   const deny = screen.getByRole("button", { name: "拒否" });
   connect.click();
   connect.click();
@@ -244,6 +252,7 @@ test("L113: two tabs press at the same time: exactly one choice is saved", async
   await waitFor(() => {
     expect(screen.getAllByRole("button", { name: /^つなぐ（最小）/u })).toHaveLength(2);
   });
+  await Promise.all(screen.getAllByRole("button").map((button) => ready(button)));
   const a = screen.getAllByRole("button", { name: /^つなぐ（最小）/u });
   const b = within(second.container).getByRole("button", { name: "拒否" });
   a[0]?.click();
@@ -465,7 +474,7 @@ test("B1 (t432): a late save timeout of request A does not speak on request B", 
   const jobB = hex(9);
   const waitB: JobOutcome = { ...wait, job_id: jobB };
   open();
-  const denyA = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  const denyA = await ready(await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" }));
   const stall = stallTransactions("never");
   try {
     denyA.click();

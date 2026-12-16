@@ -6,6 +6,9 @@
   import { parseConfirmQuery } from "../../lib/ui/confirm-contract.ts";
   import { ConfirmController, type ConfirmState, type OutcomeState } from "../../lib/ui/confirm.ts";
   import { openApprovalMailbox } from "../../lib/ui/confirm-mailbox.ts";
+  import { approvalPageDiagnostics } from "../../lib/ui/approval-diagnostics.ts";
+  import { DecisionGuard } from "../../lib/ui/decision-guard.svelte.ts";
+  import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import Countdown from "../../lib/ui/components/Countdown.svelte";
   import SharedConfirmation from "../../lib/ui/components/SharedConfirmation.svelte";
@@ -32,9 +35,16 @@
   let now = $state(0);
   let deadline = $state(0);
   let controller: ConfirmController | undefined;
+  // B1 (t442 option 5): no decision before a readwrite of the main database is known to run (decision-guard).
+  let guard = $state<DecisionGuard>();
+  const decisionsBlocked = $derived(guard?.blocked ?? true);
+  const storageStalled = $derived(
+    (guard?.stalled ?? false) && (view.phase === "waiting" || view.phase === "ready"),
+  );
 
   const left = $derived(Math.max(0, deadline - now));
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- one lifecycle owns the controller and its decision guard
   $effect(() => {
     const account = app.account;
     const target = query;
@@ -48,30 +58,46 @@
       return;
     now = account.api.now();
     deadline = target.deadline;
-    view = { phase: "waiting" };
-    const opened = new ConfirmController(
-      target,
-      {
-        channel: openApprovalMailbox(account.rt.db, target),
-        now: () => account.api.now(),
-        // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
-        outcome: async () => {
-          const reply = await account.api.request<{ state: OutcomeState }>(
-            "GET",
-            `/v1/jobs/${target.jobId}/outcome`,
-          );
-          return reply.state;
+    let opened: ConfirmController | undefined;
+    // After the main database recovers, the form is read again from the start before a decision is offered.
+    const decisions = new DecisionGuard(account.rt.db, approvalPageDiagnostics(), () => {
+      open();
+    });
+    const open = (): void => {
+      opened?.stop();
+      const token = decisions.read();
+      view = { phase: "waiting" };
+      const next = new ConfirmController(
+        target,
+        {
+          channel: openApprovalMailbox(account.rt.db, target),
+          now: () => account.api.now(),
+          // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
+          outcome: async () => {
+            const reply = await account.api.request<{ state: OutcomeState }>(
+              "GET",
+              `/v1/jobs/${target.jobId}/outcome`,
+            );
+            return reply.state;
+          },
         },
-      },
-      (next) => {
-        view = next;
-      },
-    );
-    controller = opened;
-    opened.start();
+        (state) => {
+          view = state;
+          if (state.phase !== "waiting") decisions.confirmed(token);
+        },
+      );
+      opened = next;
+      controller = next;
+      next.start();
+    };
+    guard = decisions;
+    open();
+    const stopGuard = decisions.start();
     return () => {
-      opened.stop();
+      stopGuard();
+      opened?.stop();
       controller = undefined;
+      guard = undefined;
     };
   });
 
@@ -85,7 +111,13 @@
   });
 
   function allow(permissions: typeof MINIMAL_PERMISSIONS): void {
+    if (decisionsBlocked) return;
     controller?.decide({ kind: "allow", permissions });
+  }
+
+  function deny(): void {
+    if (decisionsBlocked) return;
+    controller?.decide({ kind: "deny" });
   }
 </script>
 
@@ -159,9 +191,14 @@
       </p>
     {:else if left > 0}
       {#key view.attempt}
-        <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
+        <PermissionEditor
+          initial={MINIMAL_PERMISSIONS}
+          submitLabel="承認する"
+          busy={decisionsBlocked}
+          onsubmit={allow}
+        />
         <div class="actions">
-          <button type="button" class="danger" onclick={() => controller?.decide({ kind: "deny" })}>
+          <button type="button" class="danger" disabled={decisionsBlocked} onclick={deny}>
             拒否する
           </button>
         </div>
@@ -175,6 +212,9 @@
       この確認の受付は終わりました（時間切れか、別の端末が先に処理しました）。
     </p>
     <a class="button" href={resolve("/")}>ホームへ</a>
+  {/if}
+  {#if app.account?.api.protocol !== 2 && storageStalled}
+    <p class="error" role="alert">{READ_STALLED_NOTICE}</p>
   {/if}
   <p class="muted"><a href={resolve("/diagnostics")}>通知の診断</a></p>
 </main>

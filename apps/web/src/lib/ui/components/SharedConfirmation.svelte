@@ -14,9 +14,9 @@
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   // B1: storage that never answers (docs in storage/stall.ts).
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
+  import { DecisionGuard } from "../decision-guard.svelte.ts";
   import {
     EXPIRY_CLASSIFY_MS,
-    mainDatabaseStalls,
     READ_STALLED_NOTICE,
     SAVE_STALLED_NOTICE,
     within,
@@ -50,27 +50,15 @@
   // B1: the saving of a decision could not be confirmed / the mailbox could not be read in time.
   let saveStalled = $state(false);
   let readStalled = $state(false);
-  // B1 (t442 option 5): a readwrite of the main database stalls (another client holds the database), so no
-  // decision can be saved. Probed once when the page opens; a late commit of the probe clears it.
-  let storageStalled = $state(false);
+  // B1 (t442 option 5): no decision before a readwrite of the main database is known to run (decision-guard).
+  let guard = $state<DecisionGuard>();
+  const decisionsBlocked = $derived(guard?.blocked ?? true);
+  const storageStalled = $derived(guard?.stalled ?? false);
   let now = $state(0);
   const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
   const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
   $effect(() => {
     diagnostics.local("confirmation-stage", { job, result: displayedStage });
-  });
-
-  $effect(() => {
-    let active = true;
-    void (async () => {
-      const stalled = await mainDatabaseStalls(account.rt.db, diagnostics, (committed) => {
-        if (active && committed) storageStalled = false;
-      });
-      if (active) storageStalled = stalled;
-    })();
-    return () => {
-      active = false;
-    };
   });
 
   const deadline = $derived(row?.deadline);
@@ -90,9 +78,17 @@
     const mailbox = new SharedMailbox(account.rt.db);
     const signal = new AbortController();
     let running = false;
+    let again = false;
     let suppressed = 0;
     let delay = 5000;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // After the main database recovers, a read that starts from then on must succeed before a decision is offered.
+    const decisions = new DecisionGuard(account.rt.db, diagnostics, () => {
+      if (running) again = true;
+      else void refresh();
+    });
+    guard = decisions;
+    // oxlint-disable-next-line eslint/max-lines-per-function -- one read of the server and the mailbox, with its guard token
     async function refresh(): Promise<void> {
       clearTimeout(timer);
       if (running) {
@@ -102,6 +98,7 @@
       if (signal.signal.aborted || document.visibilityState !== "visible") return;
       suppressed = 0;
       running = true;
+      const token = decisions.read();
       try {
         const outcome = await approvalOutcome(account, ids.job, diagnostics);
         signal.signal.throwIfAborted();
@@ -111,6 +108,8 @@
           outcome.state === "closed"
         ) {
           await showEnd(outcome, outcome.state, signal.signal);
+          // The server's end is the current state: no form is left to enable.
+          decisions.confirmed(token);
           return;
         }
         const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
@@ -128,6 +127,7 @@
         row = current;
         // A late commit of a stalled save shows as submitted: the notice is answered.
         if (current !== undefined && current.phase !== "ready") saveStalled = false;
+        decisions.confirmed(token);
         delay = 5000;
       } catch (error) {
         if (isStorageStalled(error) && !signal.signal.aborted) readStalled = true;
@@ -135,10 +135,15 @@
         if (!signal.signal.aborted) row = undefined;
       } finally {
         running = false;
+        const rerun = again;
+        again = false;
         if (!signal.signal.aborted && phase === "waiting" && document.visibilityState === "visible")
-          timer = setTimeout(() => {
-            void refresh();
-          }, delay);
+          timer = setTimeout(
+            () => {
+              void refresh();
+            },
+            rerun ? 0 : delay,
+          );
       }
     }
     const wake = () => {
@@ -149,7 +154,9 @@
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("pageshow", wake);
     wake();
+    const stopGuard = decisions.start();
     return () => {
+      stopGuard();
       signal.abort();
       clearTimeout(timer);
       stopChanges();
@@ -178,7 +185,7 @@
 
   async function submit(selection: SharedSelection): Promise<void> {
     const form = row;
-    if (form?.phase !== "ready" || submitting || storageStalled) return;
+    if (form?.phase !== "ready" || submitting || decisionsBlocked) return;
     failure = false;
     // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
@@ -413,7 +420,7 @@
           <button
             type="button"
             class="two"
-            disabled={submitting || storageStalled}
+            disabled={submitting || decisionsBlocked}
             onclick={() => submit({ action: "once", template })}
           >
             <span>つなぐ（{chosen?.label}）</span>
@@ -422,7 +429,7 @@
         {:else}
           <button
             type="button"
-            disabled={submitting || storageStalled}
+            disabled={submitting || decisionsBlocked}
             onclick={() => submit({ action: "once" })}
           >
             今回だけ
@@ -431,7 +438,7 @@
             <button
               type="button"
               class="violet two"
-              disabled={submitting || storageStalled || !alwaysAllowed}
+              disabled={submitting || decisionsBlocked || !alwaysAllowed}
               onclick={() => submit(always)}
             >
               <span>今後自動</span>
@@ -446,7 +453,7 @@
         <button
           type="button"
           class="danger"
-          disabled={submitting || storageStalled}
+          disabled={submitting || decisionsBlocked}
           onclick={() => submit({ action: "deny" })}
         >
           拒否

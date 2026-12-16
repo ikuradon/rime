@@ -105,7 +105,13 @@ const crypto = (method: string, recipient: "self" | "other"): ApprovalDisplay =>
   recipient,
 });
 
-const button = (name: string | RegExp) => screen.findByRole<HTMLButtonElement>("button", { name });
+/** A decision button, once the page's probe of the main database has committed (B1, t443: until then disabled). */
+const button = async (name: string | RegExp) => {
+  await vi.waitFor(() => {
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
+  });
+  return screen.findByRole<HTMLButtonElement>("button", { name });
+};
 
 // ───── 接続（テンプレートのカード） ─────
 

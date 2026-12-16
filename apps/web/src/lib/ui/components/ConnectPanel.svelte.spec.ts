@@ -27,10 +27,14 @@ vi.mock("../signer.ts", () => ({
   }),
 }));
 
-import { createConnectFlow, SENDING_GUARD, type ConnectFlow } from "../connect-flow.svelte.ts";
+import {
+  BUNKER_PENDING_NOTICE,
+  createConnectFlow,
+  SENDING_GUARD,
+  type ConnectFlow,
+} from "../connect-flow.svelte.ts";
 import { app } from "../app.svelte.ts";
-import { READ_STALLED_NOTICE } from "../storage-stall.ts";
-import { freshFactory, holdReadwrites, tab } from "../../storage/test-support.ts";
+import { BUNKER_URI_MS } from "../storage-stall.ts";
 import ConnectPanel from "./ConnectPanel.svelte";
 import ConnectResults from "./ConnectResults.svelte";
 
@@ -176,28 +180,56 @@ test("同じ文書のホームと一覧の状態は、送信と結果を分け�
   }
 });
 
-// B1 (t442 option 5): the bunker secret is a Writer-owned log write that waits forever behind a frozen holder of the
-// main database. The button must come back with the notice, without cancelling the write.
-test("「URI を作る」 under a stalled log write comes back within its bound with the storage notice", async () => {
-  const db = tab(freshFactory());
-  const account = app.account as unknown as { rt?: unknown };
-  account.rt = { db };
-  const stall = holdReadwrites("rime");
-  mocks.createBunkerUri.mockReturnValue(new Promise<string>(() => {}));
+// B1 (t442 option 5, t443): the bunker secret is a Writer-owned log write that can wait for ever (behind a frozen
+// holder of the main database, the Writer lock or the network). The button's busy wait ends at its own bound; no
+// second issuance starts while the first is outstanding, and its late URI speaks only where it was asked for.
+test("「URI を作る」 that does not finish: busy ends at 4 s, no second issuance, and a late URI keeps a later error", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  render(ConnectPanel, { flow, controller });
+  const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+  const started = performance.now();
+  await fireEvent.click(make);
+  expect(flow.busy).toBe(true);
+  const notice = await screen.findByTestId("bunker-pending", {}, { timeout: 6000 });
+  const waited = performance.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(BUNKER_URI_MS - 100);
+  expect(waited).toBeLessThan(BUNKER_URI_MS + 1500);
+  expect(notice.textContent).toBe(BUNKER_PENDING_NOTICE);
+  expect(flow.busy).toBe(false);
+  expect(make.disabled).toBe(true);
+  await flow.makeBunker();
+  expect(mocks.createBunkerUri).toHaveBeenCalledOnce();
+
+  // A later action's error is not cleared by the late URI.
+  flow.pasted = "not a uri";
+  flow.inspect();
+  const later = flow.error;
+  expect(later).not.toBe("");
+  pending.resolve("bunker://late?secret=late");
+  await waitFor(() => {
+    expect(flow.bunker).toBe("bunker://late?secret=late");
+  });
+  expect(flow.error).toBe(later);
+  expect(screen.queryByTestId("bunker-pending")).toBeNull();
+  expect(make.disabled).toBe(false);
+}, 12_000);
+
+test("a late bunker URI is not shown once the account has changed", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  render(ConnectPanel, { flow, controller });
+  await fireEvent.click(screen.getByRole("button", { name: "bunker URI を作る" }));
+  await screen.findByTestId("bunker-pending", {}, { timeout: 6000 });
+  const before = app.account;
+  app.account = { ...before } as typeof app.account;
   try {
-    render(ConnectPanel, { flow, controller });
-    const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
-    const started = performance.now();
-    await fireEvent.click(make);
-    expect(flow.busy).toBe(true);
-    const alert = await screen.findByRole("alert", {}, { timeout: 8000 });
-    expect(alert.textContent).toBe(READ_STALLED_NOTICE);
-    expect(performance.now() - started).toBeLessThan(7000);
-    expect(flow.busy).toBe(false);
-    expect(make.disabled).toBe(false);
+    pending.resolve("bunker://other?secret=other");
+    await waitFor(() => {
+      expect(flow.bunkerPending).toBe(false);
+    });
     expect(flow.bunker).toBe("");
   } finally {
-    stall.restore();
-    delete account.rt;
+    app.account = before;
   }
 }, 12_000);

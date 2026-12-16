@@ -7,6 +7,7 @@ import {
   probeMainDatabase,
   StorageStalledError,
   type Connection,
+  type MainDbProbe,
   type WorkerDiagnostics,
 } from "../storage/index.ts";
 
@@ -65,16 +66,14 @@ export function storageWatchdog<T>(work: Promise<T>, ms = SUBMIT_WATCHDOG_MS): P
 }
 
 /**
- * B1 (t442 option 5): whether a readwrite of the main database stalls now (`probeMainDatabase`, at most about 2 s).
- * A probe that failed outright is not a stall: the save itself then reports its failure. Each probe leaves a
- * `main-db-probe` row with its result and time; a stalled probe leaves a second row with the same `attempt` when it
- * finally settles, and `late` hears whether it committed.
+ * B1 (t442 option 5): one probe of the main database's readwrite (`probeMainDatabase`, at most about 2 s). It leaves a
+ * `main-db-probe` row with its result and time; a probe that timed out leaves a second row with the same `attempt`
+ * when it finally settles (`settled`, which never rejects).
  */
-export async function mainDatabaseStalls(
+export async function probeWithRows(
   db: Connection,
   diagnostics?: Pick<WorkerDiagnostics, "local">,
-  late?: (committed: boolean) => void,
-): Promise<boolean> {
+): Promise<MainDbProbe> {
   const attempt = crypto.randomUUID();
   const probe = await probeMainDatabase(db);
   diagnostics?.local("main-db-probe", {
@@ -83,13 +82,13 @@ export async function mainDatabaseStalls(
     result: probe.result,
     durationMs: probe.durationMs,
   });
-  if (probe.result === "timeout")
-    void (async () => {
-      const { result, durationMs } = await probe.settled;
-      diagnostics?.local("main-db-probe", { attempt, op: "main-db-probe", result, durationMs });
-      late?.(result === "ok");
-    })();
-  return probe.result === "timeout";
+  if (probe.result !== "timeout") return probe;
+  const settled = (async () => {
+    const late = await probe.settled;
+    diagnostics?.local("main-db-probe", { attempt, op: "main-db-probe", ...late });
+    return late;
+  })();
+  return { ...probe, settled };
 }
 
 /** How long 「URI を作る」 waits for the bunker URI before it asks whether the main database still answers. */
