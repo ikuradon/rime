@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   request: vi.fn<(method: string, path: string) => Promise<{ state: string }>>(),
   channel: { current: undefined as FakeChannel | undefined },
   list: [] as { device_key: string; kind: string; state: string }[],
+  onRead: undefined as (() => void) | undefined,
 }));
 
 vi.mock("$app/state", () => ({
@@ -37,13 +38,22 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   },
 }));
 vi.mock("../../lib/ui/confirm-mailbox.ts", () => ({
-  openApprovalMailbox: () => mocks.channel.current,
+  openApprovalMailbox: (_db: unknown, _ids: unknown, onRead?: () => void) => {
+    mocks.onRead = onRead;
+    return mocks.channel.current;
+  },
 }));
 
 const { default: Page } = await import("./+page.svelte");
 const { app } = await import("../../lib/ui/app.svelte.ts");
 const mainReadwrite = (mode: IDBTransactionMode, name: string): boolean =>
   mode === "readwrite" && name === "rime";
+
+/** The latest mailbox's successful read, with no reply from the SW. */
+function mailboxRead(): void {
+  if (mocks.onRead === undefined) throw new Error("no mailbox read callback");
+  mocks.onRead();
+}
 
 function channel(): FakeChannel {
   const current = mocks.channel.current;
@@ -200,6 +210,39 @@ test("API 1: decisions stay disabled while the main database does not answer, an
       );
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    stall.restore();
+    account.rt.db = before;
+  }
+});
+
+// B1 (t443 rework 2): after the recovery, a mailbox read that succeeded removes the notice even when the SW sends no
+// reply; the screen then claims nothing it has not read.
+test("API 1: after the recovery a successful mailbox read with no reply removes the stalled notice", async () => {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the mocked account's storage field
+  const account = app.account as unknown as { rt: { db: unknown } };
+  const before = account.rt.db;
+  account.rt.db = tab(freshFactory());
+  const stall = stallTransactions("late", mainReadwrite);
+  try {
+    render(Page);
+    await screen.findByRole("alert", {}, { timeout: 3000 });
+    const gets = channel().count("approval.get");
+    stall.release();
+    await waitFor(
+      () => {
+        expect(channel().count("approval.get")).toBeGreaterThan(gets);
+      },
+      { timeout: 3000 },
+    );
+    // The recovery's fresh read has not answered yet: the notice stays.
+    expect(screen.getByRole("alert").textContent).toBe(READ_STALLED_NOTICE);
+    mailboxRead();
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: "承認する" })).toBeNull();
+    expect(await screen.findByText(/この端末で確認が始まるのを待っています/u)).toBeTruthy();
   } finally {
     stall.restore();
     account.rt.db = before;

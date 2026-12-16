@@ -70,7 +70,10 @@
       const next = new ConfirmController(
         target,
         {
-          channel: openApprovalMailbox(account.rt.db, target),
+          // A mailbox read that succeeded also counts when the SW has no reply yet.
+          channel: openApprovalMailbox(account.rt.db, target, () => {
+            decisions.confirmed(token);
+          }),
           now: () => account.api.now(),
           // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
           outcome: async () => {

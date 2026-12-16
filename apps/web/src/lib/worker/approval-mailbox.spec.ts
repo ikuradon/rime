@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test -- exercise real worker, page controller and saved mailbox together
+// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test, eslint/max-lines -- exercise real worker, page controller and saved mailbox together
 import { expect, test, vi } from "vite-plus/test";
 import { legacyApprovalFixture, seedCurrentAccount } from "../storage/test-job-support.ts";
 import { freshFactory, hex, rawCommit, tab } from "../storage/test-support.ts";
@@ -284,6 +284,34 @@ test("the expired mailbox refuses decisions and the next get removes the row", a
     expect(keys).toEqual([[ids.accountId, "cc".repeat(32)]]);
   } finally {
     now.mockRestore();
+    db.close();
+  }
+});
+
+// B1 (t443 rework 2): the API 1 confirmation's decision guard counts a mailbox read that found nothing to show.
+test("the page's mailbox reports each read that succeeded, also one with no reply, and none after close", async () => {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, hex(7), ids.accountId);
+  const onRead = vi.fn<() => void>();
+  const channel = openApprovalMailbox(db, ids, onRead);
+  try {
+    channel.addEventListener(
+      "message",
+      () => {},
+      () => {},
+    );
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's mailbox channel, not a window
+    channel.postMessage({ type: "approval.get", ...ids });
+    await vi.waitFor(() => {
+      expect(onRead).toHaveBeenCalledOnce();
+    });
+    channel.close();
+    channel.poll?.();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    expect(onRead).toHaveBeenCalledOnce();
+  } finally {
     db.close();
   }
 });
