@@ -19,21 +19,30 @@
  *   scan recovers it, as `cleanup()` does). The notification sweep timer never closes a job notice (whose close
  *   resumes the job): the next event's sweep does. Diagnostics rows are kept in memory and written by the next event.
  * - The scope writes the event's diagnostics rows in one transaction of the diagnostics database
- *   (`WorkerDiagnostics.persist`), with the `sw-event-start`/`sw-event-end` rows of the device check. The end row
- *   carries the main database's open transactions; if the event then has to wait for them, `sw-event-released`
- *   follows once they have settled. Events that open while an earlier one is held write no start/end rows: the first
- *   of them writes one `sw-event-held` row, and the released row counts them, so a long hold does not push the rows
- *   that started it out of the ring.
+ *   (`WorkerDiagnostics.persist`), with the `sw-event-start`/`sw-event-end` rows of the device check. While an event is
+ *   not over after `PERSIST_MS`, the rows so far are also written every `PERSIST_MS` (the diagnostics database only),
+ *   so an SW that iOS ends while it holds an event leaves them (a message event's start row is then due as well).
+ * - The end row carries the main database's open transactions; if the event then has to wait for them,
+ *   `sw-event-released` follows once they have settled.
+ * - A hold is a main-database transaction of this realm that has been stuck for `HOLD_MS` (see
+ *   `TransactionCensus.heldSince`); a momentary wait is not one. Each hold has one `sw-event-held` row, rewritten
+ *   while it lasts (`pending` > 0, `durationMs` = age of the hold) and when it ends (`pending` 0). Events that open
+ *   during a hold write no start/end rows (a push writes both once it is released), and a row that repeats an event
+ *   and job already written during the hold is only counted (`count` of the held row), so a long hold does not push
+ *   the rows that started it out of the ring. The released row counts the events that opened during the hold.
  */
 import type { TransactionCensus } from "../storage/index.ts";
 import type { WorkerDiagnostics } from "./diagnostics.ts";
+import { HoldTracker, type Hold, type SwEventType } from "./event-hold.ts";
+
+export type { SwEventType } from "./event-hold.ts";
 
 /** How long a scope waits for adopted work after the event's own promises have settled. */
 export const DRAIN_MS = 20_000;
+/** While an event is not over, its rows so far are written this often. */
+export const PERSIST_MS = 3_000;
 /** A message event gets `sw-event` rows only when it was this slow or left something open. */
 const SLOW_MESSAGE_MS = 2_000;
-
-export type SwEventType = "push" | "notificationclick" | "message" | "activate";
 
 export interface EventScope {
   /** Like `event.waitUntil`, and the scope waits for it before it ends. */
@@ -44,11 +53,14 @@ export interface EventScope {
 
 interface EventScopesOptions {
   run: string;
-  diagnostics: Pick<WorkerDiagnostics<"worker">, "local" | "persist">;
+  diagnostics: Pick<WorkerDiagnostics<"worker">, "local" | "persist"> &
+    Partial<Pick<WorkerDiagnostics<"worker">, "keepWhen">>;
   census?: TransactionCensus | undefined;
   /** The main database (the one whose open transactions the rows report). */
   database: string;
   drainMs?: number;
+  persistMs?: number;
+  holdMs?: number;
 }
 
 const ignore = (): void => {};
@@ -59,19 +71,32 @@ interface Closing {
   at: number;
   /** Settled transactions of the realm when the event opened. */
   before: number;
-  /** Opened while an earlier event of this global was held for the main database: no start/end rows. */
+  /** Opened during a hold: no start/end rows while it lasts. */
   quiet: boolean;
+  /** Its start row is written. */
+  started: boolean;
+  /** The latest hold seen while the event was ending (its released row counts that hold's events). */
+  hold?: Hold | undefined;
 }
 
 export class EventScopes {
   private active = 0;
   private readonly adopted = new Set<Promise<void>>();
-  /** Events now waiting for the main database's open transactions (after their end row). */
-  private holding = 0;
-  /** Events opened during the current hold (their rows are folded into one `sw-event-held` row). */
-  private folded = 0;
+  /** Events whose end is not over, oldest first. */
+  private readonly ending = new Set<Closing>();
+  /** Writes the rows periodically while an event is ending. */
+  private ticker: ReturnType<typeof setInterval> | undefined;
+  private readonly holds: HoldTracker;
 
-  constructor(private readonly options: EventScopesOptions) {}
+  constructor(private readonly options: EventScopesOptions) {
+    this.holds = new HoldTracker(options, {
+      oldest: () => this.ending.values().next().value?.type,
+      started: (hold) => {
+        for (const closing of this.ending) closing.hold = hold;
+      },
+    });
+    options.diagnostics.keepWhen?.((row) => this.holds.keeps(row));
+  }
 
   /** Whether an event of this SW global is in flight (new storage work may start). */
   readonly live = (): boolean => this.active > 0;
@@ -90,32 +115,29 @@ export class EventScopes {
 
   open(event: Pick<ExtendableEvent, "waitUntil">, type: SwEventType): EventScope {
     const { run, diagnostics, census } = this.options;
+    const hold = this.holds.observe(type);
     const closing: Closing = {
       type,
       attempt: crypto.randomUUID(),
       at: Date.now(),
       before: census?.settled() ?? 0,
-      quiet: this.holding > 0,
+      quiet: hold !== undefined,
+      started: false,
     };
     this.active += 1;
-    if (closing.quiet) {
-      // A held global keeps getting events (a page's tick every 5 s): one row for all of them, so the ring keeps the
-      // rows of the event that started the hold.
-      if (this.folded === 0)
-        diagnostics.local("sw-event-held", {
-          attempt: closing.attempt,
-          at: closing.at,
-          run,
-          swEvent: type,
-        });
-      this.folded += 1;
-    } else if (type !== "message")
+    if (hold !== undefined) {
+      hold.folded += 1;
+      // At once: the SW may be ended at any time during a hold.
+      void diagnostics.persist();
+    } else if (type !== "message") {
       diagnostics.local("sw-event-start", {
         attempt: closing.attempt,
         at: closing.at,
         run,
         swEvent: type,
       });
+      closing.started = true;
+    }
     const pending: Promise<unknown>[] = [];
     let closed = false;
     return {
@@ -134,53 +156,100 @@ export class EventScopes {
   /**
    * The end of an event: its own work (no bound: `event.waitUntil` holds the event for it anyway, and `live()` stays
    * true meanwhile), then the adopted work (at most `DRAIN_MS`), the end row and the write of the rows, and last the
-   * main database: the event is not released while a transaction of this realm is open or queued there.
+   * main database: the event is not released while a transaction of this realm is open or queued there. Meanwhile the
+   * rows so far are written periodically.
    */
   private async finish(pending: Promise<unknown>[], closing: Closing): Promise<void> {
-    const { run, diagnostics, census, database } = this.options;
-    const { type, attempt, at, before, quiet } = closing;
+    this.ending.add(closing);
+    closing.hold = this.holds.current;
+    this.ticker ??= setInterval(() => {
+      this.tick();
+    }, this.options.persistMs ?? PERSIST_MS);
+    try {
+      await this.end(pending, closing);
+    } finally {
+      this.ending.delete(closing);
+      if (this.ending.size === 0) {
+        clearInterval(this.ticker);
+        this.ticker = undefined;
+      }
+    }
+  }
+
+  private async end(pending: Promise<unknown>[], closing: Closing): Promise<void> {
+    const { diagnostics, census, database } = this.options;
+    const { type, quiet, at } = closing;
     await settleAll(pending);
     const drained = await this.drainAdopted();
     const open = census?.open(database) ?? 0;
-    const durationMs = Math.max(0, Date.now() - at);
-    const notable = !drained || open > 0 || durationMs >= SLOW_MESSAGE_MS;
-    if (!quiet && (type !== "message" || notable)) {
-      if (type === "message")
-        diagnostics.local("sw-event-start", { attempt, at, run, swEvent: type });
-      diagnostics.local("sw-event-end", {
-        attempt,
-        run,
-        swEvent: type,
-        durationMs,
-        count: Math.max(0, (census?.settled() ?? 0) - before),
-        pending: open,
-        result: drained ? "ok" : "timeout",
-      });
-    }
+    this.holds.observe(type);
+    const notable = !drained || open > 0 || Date.now() - at >= SLOW_MESSAGE_MS;
+    if (!quiet && (type !== "message" || notable || closing.started))
+      this.endRows(closing, drained, open);
     // From here on this event starts no storage work but its own rows.
     this.active -= 1;
     await diagnostics.persist();
-    if (census === undefined || census.open(database) === 0) return;
-    // No bound (t443 rework 2): read the census again after every wait, also after the write of the rows.
-    this.holding += 1;
-    try {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- a new transaction may open while we wait
-      while (census.open(database) > 0) await census.idle(database);
-    } finally {
-      this.holding -= 1;
+    let waited = open > 0;
+    if (census !== undefined) {
+      // No bound (t443 rework 2): read the census again after every wait, also after the write of the rows.
+      while (census.open(database) > 0) {
+        waited = true;
+        // oxlint-disable-next-line eslint/no-await-in-loop -- a new transaction may open while we wait
+        await census.idle(database);
+      }
     }
-    // The events folded into the `sw-event-held` row during this hold; the last held event ends the hold.
-    const folded = this.folded;
-    if (this.holding === 0) this.folded = 0;
-    if (quiet) return;
-    diagnostics.local("sw-event-released", {
+    this.holds.observe(type);
+    if (quiet) {
+      // The ticks of a hold leave nothing; a push that arrived during it is accounted for once it is released.
+      if (type === "push") this.endRows(closing, drained, census?.open(database) ?? 0);
+    } else if (waited) {
+      diagnostics.local("sw-event-released", {
+        attempt: closing.attempt,
+        run: this.options.run,
+        swEvent: type,
+        durationMs: Math.max(0, Date.now() - at),
+        count: closing.hold?.folded ?? 0,
+      });
+    }
+    await diagnostics.persist();
+  }
+
+  /** The end row, after the start row if it is not written yet. */
+  private endRows(closing: Closing, drained: boolean, open: number): void {
+    const { run, diagnostics, census } = this.options;
+    const { type, attempt, at, before } = closing;
+    this.startRow(closing);
+    diagnostics.local("sw-event-end", {
       attempt,
       run,
       swEvent: type,
       durationMs: Math.max(0, Date.now() - at),
-      count: folded,
+      count: Math.max(0, (census?.settled() ?? 0) - before),
+      pending: open,
+      result: drained ? "ok" : "timeout",
     });
-    await diagnostics.persist();
+  }
+
+  private startRow(closing: Closing): void {
+    if (closing.started) return;
+    closing.started = true;
+    const { attempt, at, type } = closing;
+    this.options.diagnostics.local("sw-event-start", {
+      attempt,
+      at,
+      run: this.options.run,
+      swEvent: type,
+    });
+  }
+
+  /** Some event is not over after a while: put what is known so far on disk (the diagnostics database only). */
+  private tick(): void {
+    for (const closing of this.ending) {
+      this.holds.observe(closing.type);
+      if (!closing.quiet && Date.now() - closing.at >= SLOW_MESSAGE_MS) this.startRow(closing);
+    }
+    this.holds.refresh();
+    void this.options.diagnostics.persist();
   }
 
   /**

@@ -10,7 +10,8 @@ export function eventsFromStore(value: unknown): Diagnostic[] {
 
 export function addDiagnostic(rows: Diagnostic[], entry: Diagnostic): Diagnostic[] {
   // B1: a journal import keeps the journal entry's ID as `attempt`, so a retried import replaces its row.
-  if (entry.event === "storage-stalled") {
+  // t450: the SW rewrites its one row of a hold (same `attempt`) while the hold lasts and when it ends.
+  if (entry.event === "storage-stalled" || entry.event === "sw-event-held") {
     const index = rows.findIndex(
       ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
     );

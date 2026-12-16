@@ -274,3 +274,25 @@ test("a second flow (another page) starts no bunker URI while the first flow's c
     stopOther();
   }
 });
+
+// t450 (t449 M14): a call that failed is over, so nothing about it stays pending.
+test("a bunker URI that fails after the wait leaves no 「まだ終わっていません」 and can be asked again", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValueOnce(pending.promise);
+  render(ConnectPanel, { flow, controller });
+  const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+  await fireEvent.click(make);
+  await screen.findByTestId("bunker-pending", {}, { timeout: 6000 });
+  pending.reject(new Error("failed"));
+  await waitFor(() => {
+    expect(flow.error).not.toBe("");
+  });
+  expect(flow.bunkerPending).toBe(false);
+  expect(screen.queryByTestId("bunker-pending")).toBeNull();
+  expect(make.disabled).toBe(false);
+  mocks.createBunkerUri.mockResolvedValueOnce("bunker://again?secret=again");
+  await fireEvent.click(make);
+  await waitFor(() => {
+    expect(flow.bunker).toBe("bunker://again?secret=again");
+  });
+}, 12_000);
