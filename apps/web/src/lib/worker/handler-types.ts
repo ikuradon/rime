@@ -67,4 +67,9 @@ export interface WorkerDeps {
   syncClock(): Promise<boolean>;
   /** 想定外の例外の記録。秘密を含めない（名前だけ）。 */
   report?(where: string, error: unknown): void;
+  /**
+   * B1 (t443): keep work this handler stopped waiting for (a race loser, a mailbox write it does not await) inside the
+   * SW event in flight (`EventScopes.adopt`), so no transaction of it is left queued when the event ends.
+   */
+  adopt?(pending: Promise<unknown>): void;
 }

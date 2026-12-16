@@ -58,3 +58,6 @@ export function storageWatchdog<T>(work: Promise<T>, ms = SUBMIT_WATCHDOG_MS): P
     });
   });
 }
+
+/** How long 「URI を作る」 waits for the bunker URI before it asks whether the main database still answers. */
+export const BUNKER_URI_MS = 4000;

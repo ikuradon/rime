@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import type { PushMessage } from "@rime/api-types";
+import type { PushResult } from "../signer/index.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
 import { NOTICE_JOB, jobTag } from "./notice.ts";
 import { accountId, job, jobId, setup } from "./handler-support.ts";
@@ -117,4 +118,36 @@ describe("job push", () => {
     await env.handler.handle(job);
     expect(env.shown).toHaveLength(1);
   });
+});
+
+describe("B1 (t443): API 1 work the handler stops waiting for stays in the SW event", () => {
+  it("hands the signer's work that lost the deadline race to the event, which keeps it until it settles", async () => {
+    const adopted: Promise<unknown>[] = [];
+    const gate = Promise.withResolvers<PushResult>();
+    const env = setup({
+      now: 1999.9,
+      adopt: (pending) => void adopted.push(pending),
+      session: () => ({ handlePush: () => gate.promise }),
+    });
+    // The push gives up on the signer at the deadline, and on the release after its own bound.
+    await env.handler.handle(job);
+    const states = adopted.map((pending) => {
+      const state = { settled: false };
+      void pending
+        .catch(() => {})
+        .finally(() => {
+          state.settled = true;
+        });
+      return state;
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    // The signer's work is still running after the push returned, and the event holds it.
+    expect(states.some(({ settled }) => !settled)).toBe(true);
+    gate.resolve({ kind: "handled" });
+    await vi.waitFor(() => {
+      expect(states.every(({ settled }) => settled)).toBe(true);
+    });
+  }, 15_000);
 });

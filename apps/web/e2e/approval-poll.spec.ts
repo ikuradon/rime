@@ -121,10 +121,10 @@ const outcomeRequests = async (page: Page) => (await hookCall(page, "outcomeRequ
 
 function rows(page: Page): Promise<Row[]> {
   return page.evaluate(async () => {
-    // まだ無い DB を開いて作らない（アプリの版の更新を妨げない）。
-    if (!(await indexedDB.databases()).some(({ name }) => name === "rime")) return [];
+    // まだ無い DB を開いて作らない（アプリの版の更新を妨げない）。B1: 診断の記録は専用の DB にある。
+    if (!(await indexedDB.databases()).some(({ name }) => name === "rime-diagnostics")) return [];
     return new Promise<Row[]>((resolve, reject) => {
-      const open = indexedDB.open("rime");
+      const open = indexedDB.open("rime-diagnostics");
       open.addEventListener("error", () => {
         reject(new Error("diagnostics unavailable"));
       });
@@ -247,10 +247,14 @@ for (const [label, device] of [
       // 照合はこのジョブの発見で一度（空の読みでは一度も無い）。
       expect(before).toBe(0);
       expect(await outcomeRequests(page)).toBeGreaterThanOrEqual(1);
-      const found = (await rows(page)).filter((row) => row.event === "approval-found");
-      expect(found.map(({ job, trigger }) => ({ job, trigger }))).toEqual([
-        { job: JOB, trigger: "timer" },
-      ]);
+      // B1 (t443): the page writes its rows on the next idle tick, so they are polled.
+      await expect
+        .poll(async () =>
+          (await rows(page))
+            .filter((row) => row.event === "approval-found")
+            .map(({ job, trigger }) => ({ job, trigger })),
+        )
+        .toEqual([{ job: JOB, trigger: "timer" }]);
       // 着いた確認ページは、箱の行と照合から判断のフォームを出す（ready）。
       await expect
         .poll(async () =>
@@ -280,10 +284,11 @@ for (const [label, device] of [
       await noHints(page);
       await banner.click();
       await expect(page).toHaveURL(confirmPage);
-      const requested = (await rows(page)).filter(
-        (row) => row.event === "confirmation-route-requested",
-      );
-      expect(requested.at(-1)).toMatchObject({ source: "banner", surface: "banner", job: JOB });
+      await expect
+        .poll(async () =>
+          (await rows(page)).findLast((row) => row.event === "confirmation-route-requested"),
+        )
+        .toMatchObject({ source: "banner", surface: "banner", job: JOB });
     });
 
     test("空の安定状態では照合（HTTP）も見張りの行も増えない", async ({ page }) => {
@@ -535,8 +540,9 @@ test.describe("背面と復帰（iPhone の幅）", () => {
       timeout: 1000,
     });
     test.info().annotations.push({ type: "visible-ms", description: String(Date.now() - back) });
-    const found = (await rows(page)).filter((row) => row.event === "approval-found");
-    expect(found.at(-1)).toMatchObject({ job: JOB, trigger: "visible" });
+    await expect
+      .poll(async () => (await rows(page)).findLast((row) => row.event === "approval-found"))
+      .toMatchObject({ job: JOB, trigger: "visible" });
   });
 
   test("(c) 凍結（freeze）の間に置き、resume で直ちに読む。ホームは確認ページへ", async ({
@@ -551,7 +557,8 @@ test.describe("背面と復帰（iPhone の幅）", () => {
     expect(await outcomeRequests(page)).toBe(0);
     await page.evaluate(() => document.dispatchEvent(new Event("resume")));
     await expect(page).toHaveURL(confirmPage, { timeout: ROUTE_MS });
-    const found = (await rows(page)).filter((row) => row.event === "approval-found");
-    expect(found.at(-1)).toMatchObject({ job: JOB, trigger: "resume" });
+    await expect
+      .poll(async () => (await rows(page)).findLast((row) => row.event === "approval-found"))
+      .toMatchObject({ job: JOB, trigger: "resume" });
   });
 });

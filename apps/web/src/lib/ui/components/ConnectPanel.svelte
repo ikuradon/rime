@@ -5,7 +5,7 @@
   // 「つなぐ」は今の画面と同じく、アプリの表示とテンプレートのカードの後に置く（読んでから選ぶ。下の帯に固定しない）。
   // 状態と送信は、ページが持つ `ConnectFlow`（シートを閉じても残る）。
   import { app } from "../app.svelte.ts";
-  import type { ConnectFlow } from "../connect-flow.svelte.ts";
+  import { BUNKER_PENDING_NOTICE, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import ConnectApproval from "./ConnectApproval.svelte";
@@ -77,11 +77,14 @@
           onclick={() => {
             void flow.makeBunker();
           }}
-          disabled={flow.busy}
+          disabled={flow.busy || flow.bunkerPending}
         >
           bunker URI を作る
         </button>
       </div>
+      {#if flow.bunkerPending && !flow.busy}
+        <p class="notice" role="status" data-testid="bunker-pending">{BUNKER_PENDING_NOTICE}</p>
+      {/if}
       {#if flow.bunker !== ""}
         <CopyBox label="bunker URI" value={flow.bunker} />
         <p class="warning">この URI を人に見せたり、公開の場に貼ったりしないでください。</p>

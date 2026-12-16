@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { onSuccess, write } from "./db.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
+import { diagnosticsDatabase } from "./diagnostic-ring.ts";
 import { settleOnStall, STALL_JOURNAL_MS, StorageStalledError } from "./stall.ts";
 import { readStallJournal, STALL_JOURNAL_KEY, startStallJournal } from "./stall-journal.ts";
 import { STORES } from "./schema.ts";
@@ -226,7 +227,8 @@ test("a failure whose timed-out count write fails later becomes unpersisted once
   expect(after.unconfirmed.count).toBe(start.unconfirmed.count);
 }, 10_000);
 
-// Rework 1 (t430 P3-1): an older page or SW sharing the database during an update keeps adding to the count.
+// Rework 1 (t430 P3-1): an older writer of the bare count keeps adding to it (B1: in the diagnostics database, the
+// count keeps the format every version reads).
 test("the pre-fix failure writer adds to the count and keeps the details", async () => {
   const db = tab(freshFactory());
   // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
@@ -245,16 +247,16 @@ test("the pre-fix failure writer adds to the count and keeps the details", async
   await logger.flush();
   fail.mockRestore();
   expect((await logger.readFailureDetails()).persisted?.count).toBe(3);
-  await preFixRecordFailure(db);
+  await preFixRecordFailure(diagnosticsDatabase(db));
   const { persisted } = await logger.readFailureDetails();
   expect(persisted).toMatchObject({ count: 4, event: "approval-found", error: "AbortError" });
-  expect(await rawGet(db, STORES.workerDiagnostics, "write-failures")).toBe(4);
+  expect(await rawGet(diagnosticsDatabase(db), STORES.workerDiagnostics, "write-failures")).toBe(4);
 });
 
 test("an existing bare count reads as a count without times", async () => {
   const db = tab(freshFactory());
   const { rawPut } = await import("./test-support.ts");
-  await rawPut(db, STORES.workerDiagnostics, "write-failures", 3);
+  await rawPut(diagnosticsDatabase(db), STORES.workerDiagnostics, "write-failures", 3);
   expect((await new WorkerDiagnostics(db).readFailureDetails()).persisted).toEqual({ count: 3 });
 });
 

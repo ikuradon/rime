@@ -232,3 +232,40 @@ it("the live owner refuses a stored decision delivered at the ask deadline", asy
     db.close();
   }
 });
+
+it("hands the mailbox writes it does not await to the SW event (B1, t443)", async () => {
+  const adopted: Promise<unknown>[] = [];
+  const gate = Promise.withResolvers<void>();
+  const publish = vi.fn<ApprovalMailbox["publish"]>(() => gate.promise);
+  const mailbox = {
+    publish,
+    end: vi.fn<ApprovalMailbox["end"]>(() => Promise.resolve()),
+    take: vi.fn<ApprovalMailbox["take"]>(() => Promise.resolve(null)),
+  } as unknown as ApprovalMailbox;
+  const instance = new ApprovalHub(
+    { postMessage: () => {} },
+    () => 1000,
+    mailbox,
+    undefined,
+    (pending) => void adopted.push(pending),
+  );
+  instance.begin(accountId, jobId);
+  void instance.approve(request, new AbortController().signal);
+  await vi.waitFor(() => {
+    expect(publish).toHaveBeenCalled();
+  });
+  expect(adopted).toHaveLength(1);
+  const state = { settled: false };
+  void adopted[0]?.finally(() => {
+    state.settled = true;
+  });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
+  expect(state.settled).toBe(false);
+  gate.resolve();
+  await vi.waitFor(() => {
+    expect(state.settled).toBe(true);
+  });
+  void instance.finish(accountId, jobId, "released");
+});

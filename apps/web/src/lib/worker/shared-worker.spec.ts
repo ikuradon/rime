@@ -12,7 +12,15 @@ import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
 import { STORES, observeCurrentDevice, saveNotificationSetting } from "../storage/index.ts";
-import { rawCommit, rawPut, freshFactory, hex, must, tab } from "../storage/test-support.ts";
+import {
+  rawCommit,
+  rawPut,
+  freshFactory,
+  hex,
+  must,
+  stallTransactions,
+  tab,
+} from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import {
   approvalFixture,
@@ -21,6 +29,7 @@ import {
 } from "../storage/test-job-support.ts";
 import { clearSharedMailboxIn } from "../storage/shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
+import { EventScopes } from "./event-scope.ts";
 import { approvalDelivery } from "./approval-delivery.ts";
 import { notificationStamp, NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox } from "./notification-mailbox.ts";
@@ -2670,3 +2679,191 @@ describe("t418: the connect secret tag (docs/ui-sheets.md 4.5)", () => {
     expect(again).not.toHaveProperty("connectTag");
   });
 });
+
+describe("B1: SW event lifetime and the job lock (t442 options 2 and 6)", () => {
+  type Diagnostic = NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>;
+
+  test("a display that outlives its common-notice attempt (the loser of `within`) stays in the event", async () => {
+    const r = await rig();
+    const { scopes, event, state, ending } = eventRig();
+    const sw = r.make(undefined, undefined, undefined, undefined, {
+      adopt: scopes.adopt,
+      live: scopes.live,
+    });
+    r.current.mockRejectedValue(new Error("lookup failed"));
+    let open = 0;
+    r.show.mockImplementation(async () => {
+      open += 1;
+      await sleep(400);
+      open -= 1;
+    });
+    const scope = scopes.open(event, "push");
+    scope.waitUntil(sw.push(push));
+    scope.close();
+    await ending();
+    expect(state.ended).toBe(true);
+    expect(r.show).toHaveBeenCalled();
+    expect(open).toBe(0);
+  });
+
+  test("work past the 12 s cutoff stays in the event until it settles", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const r = await rig();
+      const { scopes, event, state, ending } = eventRig();
+      const sw = r.make(undefined, undefined, undefined, undefined, {
+        adopt: scopes.adopt,
+        live: scopes.live,
+      });
+      const gate = Promise.withResolvers<void>();
+      let reached = false;
+      r.afterOpen(async () => {
+        reached = true;
+        await gate.promise;
+      });
+      const scope = scopes.open(event, "message");
+      let ticked = false;
+      scope.waitUntil(
+        (async () => {
+          await sw.tick(account);
+          ticked = true;
+        })(),
+      );
+      scope.close();
+      const ended = ending();
+      await vi.waitFor(() => {
+        expect(reached).toBe(true);
+      });
+      // The cutoff, then the release reserve of the Tenure: the tick gives up on the session.
+      await vi.advanceTimersByTimeAsync(12_000 + 5_000);
+      expect(ticked).toBe(true);
+      expect(state.ended).toBe(false);
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await ended;
+      expect(state.ended).toBe(true);
+      expect(scopes.outstanding()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a display reservation that settles after the event still finishes (Cache Storage is not gated by live)", async () => {
+    const r = await rig();
+    let live = true;
+    const finished = vi.fn<(tag: string, instance: string, shown: boolean) => Promise<void>>(noOp);
+    const began = vi.fn<(tag: string, instance: string) => Promise<boolean>>(async () => {
+      await sleep(300);
+      return true;
+    });
+    const notifier = {
+      current: r.current,
+      show: r.show,
+      reserve: r.reserve,
+      observeJob: () => Promise.resolve(true),
+      beginJobDisplay: began,
+      finishJobDisplay: finished,
+    } as unknown as NotificationCleanup;
+    const sw = r.make(notifier, undefined, undefined, undefined, {
+      adopt: () => {},
+      live: () => live,
+    });
+    await sw.push(push);
+    expect(began).toHaveBeenCalled();
+    // The push gave up on each reservation after 100 ms, and its event has ended.
+    live = false;
+    const reservations = began.mock.calls.map(([tag, instance]) => [tag, instance, false]);
+    await vi.waitFor(() => {
+      expect(finished.mock.calls).toEqual(reservations);
+    });
+  });
+
+  test("a resume or tick that finds the job's lock held logs job-lock-busy", async () => {
+    const r = await rig();
+    const diagnostic = vi.fn<Diagnostic>();
+    const gate = Promise.withResolvers<void>();
+    r.afterOpen(holdFirst(gate.promise));
+    const holder = r.make().resume(account, job);
+    await vi.waitFor(() => {
+      expect(r.locks.free).toBe(false);
+    });
+    const other = r.make(undefined, undefined, diagnostic);
+    await other.resume(account, job);
+    await other.tick(account);
+    expect(diagnostic.mock.calls.filter(([event]) => event === "job-lock-busy")).toEqual([
+      ["job-lock-busy", job, {}],
+      ["job-lock-busy", job, {}],
+    ]);
+    gate.resolve();
+    await holder;
+  });
+
+  test("a fence release that never settles is waited for at most 2.5 s, and the job's failure still counts", async () => {
+    const r = await rig();
+    const diagnostic = vi.fn<Diagnostic>();
+    const { scopes } = eventRig();
+    let stall: ReturnType<typeof stallTransactions> | undefined;
+    r.inspect.mockImplementation(() => {
+      // From here on every readwrite (the fence release included) never settles, as behind a frozen holder.
+      stall = stallTransactions("never");
+      return Promise.reject(new Error("outcome failed"));
+    });
+    const sw = r.make(undefined, undefined, diagnostic, undefined, { adopt: scopes.adopt });
+    try {
+      const started = Date.now();
+      const settled = await Promise.race([
+        sw.resume(account, job).then(() => true),
+        sleep(5_000).then(() => false),
+      ]);
+      expect(settled).toBe(true);
+      expect(Date.now() - started).toBeLessThan(4_000);
+      const events = diagnostic.mock.calls.map(([event]) => event);
+      expect(events).toContain("job-release-pending");
+      expect(events).toContain("job-failed");
+      expect(scopes.outstanding()).toBe(1);
+    } finally {
+      stall?.restore();
+    }
+  }, 10_000);
+});
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** Hold only the first session open at `gate` (the holder of the lock); later ones open at once. */
+function holdFirst(gate: Promise<void>): () => Promise<void> {
+  let held = false;
+  return () => {
+    if (held) return Promise.resolve();
+    held = true;
+    return gate;
+  };
+}
+
+/** A SW global's scopes and one fake event: `ended` once every promise it was given has settled. */
+function eventRig() {
+  const waits: Promise<unknown>[] = [];
+  const scopes = new EventScopes({
+    run: crypto.randomUUID(),
+    diagnostics: { local: () => {}, persist: () => Promise.resolve() },
+    database: "rime",
+  });
+  const state = { ended: false };
+  const event = {
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise);
+    },
+  };
+  const ending = async (): Promise<void> => {
+    for (let seen = -1; seen !== waits.length;) {
+      seen = waits.length;
+      // oxlint-disable-next-line eslint/no-await-in-loop -- wait for what the settled work registered
+      await Promise.allSettled(waits);
+    }
+    state.ended = true;
+  };
+  return { scopes, event, state, ending };
+}

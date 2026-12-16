@@ -1,17 +1,19 @@
 // oxlint-disable eslint/max-lines -- one allowlist of event names per writer (SW, page, probe build) and the ring
 import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
-import { onSuccess, transact, write } from "./db.ts";
 import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
-import { STORES } from "./schema.ts";
-import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
 import {
   readDiagnosticFailureDetails,
   readDiagnosticFailures,
-  trackRingWrite,
   type DiagnosticFailureDetails,
-  type RingWriteResult,
 } from "./diagnostic-failures.ts";
+import {
+  diagnosticsDatabase,
+  readRing,
+  ringQueue,
+  type QueuedResult,
+  type RingQueue,
+} from "./diagnostic-ring.ts";
 import { settleOnStall, type StallOp } from "./stall.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
 import { isF2ProbeVariant, type F2ProbeVariant } from "./notification-probe.ts";
@@ -127,6 +129,16 @@ const localEvents = [
   "storage-stalled",
   "push-done",
   "storage-lost",
+  // B1 (t442 options 2, 5, 6 and the section 8 device check): each SW event's start and end (with its settled and
+  // still-open transactions), a job whose lock another SW global holds, a job whose fence release did not settle in
+  // time, and the page's probe of the main database on the confirmation page.
+  "sw-event-start",
+  "sw-event-end",
+  "sw-event-released",
+  "sw-event-held",
+  "job-lock-busy",
+  "job-release-pending",
+  "main-db-probe",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -161,6 +173,7 @@ const pageEvents = [
   "rules-mismatch",
   "storage-stalled",
   "storage-lost",
+  "main-db-probe",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
@@ -216,13 +229,22 @@ type LocalDetails = DiagnosticFields & {
   probeLanding?: "load" | "hashchange";
 };
 
+/**
+ * The diagnostics ring (B1: in its own database, `diagnostic-ring.ts`). `db` is the main connection; the ring is read
+ * and written through the diagnostics database next to it, never through `db`.
+ */
 export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
-  private readonly writes = new Set<Promise<unknown>>();
+  private readonly ring: Connection;
+  private readonly queue: RingQueue;
   constructor(
-    private readonly db: Connection,
+    db: Connection,
     private readonly mode?: Mode,
   ) {
     connectionState(db);
+    this.ring = diagnosticsDatabase(db);
+    this.queue = ringQueue(this.ring, mode === "worker" ? "worker" : "page", (work) =>
+      this.bounded("diagnostics-write", work),
+    );
   }
 
   /** `run` is the random ID of the SW global that writes the row (R1d-2). */
@@ -290,60 +312,50 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     };
   }
 
-  private enqueue(entry: Diagnostic): Promise<RingWriteResult | "refused"> {
+  private enqueue(entry: Diagnostic): Promise<QueuedResult | "refused"> {
     // Inline like `probeEvents` so the default build drops both lists.
     const pageProbe =
       RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe)
       return Promise.resolve("refused");
-    const pending = trackRingWrite(
-      this.db,
-      `${entry.event}:${entry.attempt}:${entry.at}`,
-      entry.event,
-      (work) => this.bounded("diagnostics-write", work),
-      (signal) => this.write(entry, signal),
-    );
-    this.writes.add(pending);
-    void pending.finally(() => {
-      this.writes.delete(pending);
-    });
-    return pending;
+    return this.queue.add(entry);
   }
 
+  /**
+   * Page: write the buffered rows now (unless the document is hidden or being hidden) and wait for them.
+   * SW: wait only for the ring writes already started. A SW writes its rows at the end of each event
+   * (`persist`, called by the event scope), never in between.
+   */
   async flush(): Promise<void> {
-    await Promise.allSettled(this.writes);
+    await (this.mode === "worker" ? this.queue.settled() : this.queue.persist());
   }
 
-  read(): Promise<Diagnostic[]> {
-    return this.bounded("diagnostics-read", (signal) =>
-      transact<Diagnostic[]>(
-        this.db,
-        [STORES.workerDiagnostics],
-        "readonly",
-        [],
-        (tx, done) => {
-          onSuccess<unknown>(tx.objectStore(STORES.workerDiagnostics).get("events"), (value) => {
-            done(eventsFromStore(value));
-          });
-        },
-        signal,
-      ),
-    );
+  /** Write the buffered rows now, in one transaction, and wait for it (the SW's event scope calls it last). */
+  async persist(): Promise<void> {
+    await this.queue.persist();
+  }
+
+  /** The ring. A page writes its own buffered rows first (it reads what it wrote). */
+  async read(): Promise<Diagnostic[]> {
+    if (this.mode !== "worker") await this.queue.persist();
+    return this.bounded("diagnostics-read", (signal) => readRing(this.ring, signal));
   }
 
   readFailures(): Promise<number> {
-    return readDiagnosticFailures(this.db);
+    return readDiagnosticFailures(this.ring);
   }
 
   /** The failed ring writes with their first and last time and the last event and error (B1). */
   readFailureDetails(): Promise<DiagnosticFailureDetails> {
-    return readDiagnosticFailureDetails(this.db, (work) => this.bounded("diagnostics-read", work));
+    return readDiagnosticFailureDetails(this.ring, (work) =>
+      this.bounded("diagnostics-read", work),
+    );
   }
 
-  /** Ring writes that have not settled yet (the SW reports them in `push-done`). */
+  /** Rows buffered or being written. */
   pendingWrites(): number {
-    return this.writes.size;
+    return this.queue.pending();
   }
 
   /**
@@ -352,20 +364,5 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
    */
   private bounded<T>(op: StallOp, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     return this.mode === "worker" ? work(AbortSignal.timeout(2000)) : settleOnStall(op, work);
-  }
-
-  private write(entry: Diagnostic, signal: AbortSignal): Promise<void> {
-    return write(
-      this.db,
-      "diagnostics",
-      undefined,
-      (tx) => {
-        const store = tx.objectStore(STORES.workerDiagnostics);
-        onSuccess<unknown>(store.get("events"), (value) => {
-          store.put(addDiagnostic(eventsFromStore(value), entry), "events");
-        });
-      },
-      signal,
-    );
   }
 }

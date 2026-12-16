@@ -5,7 +5,8 @@ import { STORES } from "./schema.ts";
 import { isStorageStalled } from "./stall.ts";
 
 /**
- * Failed ring writes (B1 diagnostics).
+ * Failed ring writes (B1 diagnostics). The count is in rows: one ring write carries a batch of rows
+ * (`diagnostic-ring.ts`), and a failed write adds each of them.
  *
  * - `write-failures` keeps the bare count that every version reads and increments (an older page or SW sharing the
  *   database during an update still adds to it and never resets it).
@@ -59,11 +60,13 @@ const eventName = /^[a-z0-9-]{1,48}$/u;
 
 interface Pending {
   state: "unconfirmed" | "unpersisted";
+  /** The rows the failed write carried (B1: one ring write carries a batch of rows). */
+  rows: number;
   at: number;
   event: string | undefined;
   error: string;
 }
-/** Per ring row (its identity), so one event is never counted twice. */
+/** Per ring write (its identity), so one write is never counted twice. */
 const memory = new Map<string, Pending>();
 
 /** How a storage call is bounded: the page settles on its timeout (`settleOnStall`), the SW does not. */
@@ -114,6 +117,7 @@ export async function trackRingWrite(
   event: string,
   bounded: Bounded,
   run: (signal: AbortSignal) => Promise<void>,
+  rows = 1,
 ): Promise<RingWriteResult> {
   let underlying: Promise<void> | undefined;
   try {
@@ -124,25 +128,29 @@ export async function trackRingWrite(
     return "ok";
   } catch (error) {
     if (!isStorageStalled(error) || underlying === undefined) {
-      await recordFailure(db, key, event, error, bounded);
+      await recordFailure(db, key, event, error, bounded, rows);
       return "failed";
     }
     // The row may still land: not a failure yet.
-    memory.set(key, pending("unconfirmed", event, error));
-    void settleLate(db, key, event, underlying, bounded);
+    memory.set(key, pending("unconfirmed", event, error, rows));
+    void settleLate(db, key, event, underlying, bounded, rows);
     return "unconfirmed";
   }
 }
 
-/** Count a confirmed failure of row `key` once, in a separate transaction (the failed write cannot roll it back). */
+/**
+ * Count a confirmed failure of write `key` once (each of its `rows`), in a separate transaction (the failed write
+ * cannot roll it back).
+ */
 async function recordFailure(
   db: Connection,
   key: string,
   event: string,
   failure: unknown,
   bounded: Bounded,
+  rows: number,
 ): Promise<void> {
-  const entry = pending("unpersisted", event, failure);
+  const entry = pending("unpersisted", event, failure, rows);
   let underlying: Promise<void> | undefined;
   try {
     await bounded((signal) => {
@@ -154,7 +162,7 @@ async function recordFailure(
           const store = tx.objectStore(STORES.workerDiagnostics);
           onSuccess<unknown>(store.get(COUNT_KEY), (count) => {
             // A number, as every version reads it.
-            store.put(countFrom(count) + 1, COUNT_KEY);
+            store.put(countFrom(count) + entry.rows, COUNT_KEY);
             onSuccess<unknown>(store.get(DETAILS_KEY), (details) => {
               const previous = detailsFrom(details);
               store.put(
@@ -192,13 +200,14 @@ async function settleLate(
   event: string,
   underlying: Promise<void>,
   bounded: Bounded,
+  rows: number,
 ): Promise<void> {
   try {
     await underlying;
     memory.delete(key);
   } catch (late) {
     memory.delete(key);
-    await recordFailure(db, key, event, late, bounded);
+    await recordFailure(db, key, event, late, bounded, rows);
   }
 }
 
@@ -216,9 +225,10 @@ async function reconcileCount(
   }
 }
 
-function pending(state: Pending["state"], event: string, error: unknown): Pending {
+function pending(state: Pending["state"], event: string, error: unknown, rows: number): Pending {
   return {
     state,
+    rows,
     at: Date.now(),
     event: eventName.test(event) ? event : undefined,
     error: errorName(error),
@@ -230,7 +240,7 @@ function summary(state: Pending["state"]): DiagnosticFailureSummary {
   for (const entry of memory.values()) {
     if (entry.state !== state) continue;
     result = {
-      count: result.count + 1,
+      count: result.count + entry.rows,
       firstAt: Math.min(result.firstAt ?? entry.at, entry.at),
       lastAt: Math.max(result.lastAt ?? entry.at, entry.at),
       ...(entry.event !== undefined && { event: entry.event }),

@@ -1,0 +1,210 @@
+// B1 (t443 rework 2): the decision guard never stops probing for good while the page is open, backs off between
+// probes, and leaves diagnostics rows only when its state changes.
+import { IDBDatabase as FakeDatabase } from "fake-indexeddb";
+import { afterEach, expect, test, vi } from "vite-plus/test";
+import { probeMainDatabase } from "../storage/main-db-probe.ts";
+import { DB_NAME } from "../storage/schema.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { DecisionGuard } from "./decision-guard.svelte.ts";
+
+interface Holder {
+  /** Readwrites of the main database that the holder made wait. */
+  readonly probes: number;
+  release(): void;
+  restore(): void;
+}
+
+/**
+ * Chromium's behaviour behind a frozen holder: a readwrite of the main database waits for the holder, but `abort()`
+ * ends it at once (WebKit defers the abort until the holder releases). After `release()` a readwrite commits.
+ */
+// oxlint-disable-next-line eslint/max-lines-per-function -- one stub of the database for the whole holder
+function chromiumHolder(): Holder {
+  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
+  const original = FakeDatabase.prototype.transaction;
+  let held = true;
+  let probes = 0;
+  const request: object = new Proxy(
+    {},
+    {
+      get(_target, property) {
+        if (property === "then") return null;
+        if (property === "addEventListener") return () => {};
+        return () => request;
+      },
+    },
+  );
+  // A readwrite whose `complete` (once released) or `abort` (on `abort()`) fires on a microtask: the fake timers
+  // never wait for the fake database's own scheduling.
+  function stub(mode: IDBTransactionMode): object {
+    const listeners = new Map<string, ((event: Event) => void)[]>();
+    const fire = (type: string): void => {
+      queueMicrotask(() => {
+        for (const listener of listeners.get(type) ?? []) listener(new Event(type));
+      });
+    };
+    if (!held) fire("complete");
+    return {
+      mode,
+      error: null,
+      objectStore: () => request,
+      addEventListener: (type: string, listener: (event: Event) => void) => {
+        listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+      },
+      abort: () => {
+        fire("abort");
+      },
+    };
+  }
+  Object.defineProperty(FakeDatabase.prototype, "transaction", {
+    configurable: true,
+    writable: true,
+    value(
+      this: IDBDatabase,
+      stores: string | string[],
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) {
+      if (mode !== "readwrite" || this.name !== DB_NAME)
+        return original.call(this, stores, mode, options);
+      if (held) probes += 1;
+      return stub(mode);
+    },
+  });
+  return {
+    get probes() {
+      return probes;
+    },
+    release() {
+      held = false;
+    },
+    restore() {
+      Object.defineProperty(FakeDatabase.prototype, "transaction", {
+        configurable: true,
+        writable: true,
+        value: original,
+      });
+    },
+  };
+}
+
+function page() {
+  const listeners = new Set<() => void>();
+  return {
+    visibilityState: "visible" as DocumentVisibilityState,
+    addEventListener(_type: "visibilitychange", listener: () => void) {
+      listeners.add(listener);
+    },
+    removeEventListener(_type: "visibilitychange", listener: () => void) {
+      listeners.delete(listener);
+    },
+    set(next: DocumentVisibilityState) {
+      this.visibilityState = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+async function setup() {
+  // Open the database first (with the real timers): only the guard's probes meet the holder.
+  const db = tab(freshFactory());
+  await probeMainDatabase(db);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const holder = chromiumHolder();
+  const diagnostics = { local: vi.fn<(event: string, details: object) => void>() };
+  const reread = vi.fn<() => void>();
+  const guard = new DecisionGuard(db, diagnostics, reread);
+  const doc = page();
+  const stop = guard.start(doc);
+  return { holder, diagnostics, reread, guard, doc, stop };
+}
+
+let cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const clean of cleanups.splice(0)) clean();
+  cleanups = [];
+  vi.useRealTimers();
+});
+
+test("B1 (t443 rework 2): a holder that outlasts 30 s and then releases still enables the decisions after a fresh read (Chromium abort)", async () => {
+  const { holder, diagnostics, reread, guard, stop } = await setup();
+  cleanups.push(stop, () => {
+    holder.restore();
+  });
+
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(guard.state).toBe("stalled");
+  await vi.advanceTimersByTimeAsync(45_000);
+  expect(guard.state).toBe("stalled");
+  // The backoff: about 2, 4, 8, 16, 30 s between the starts, not one probe every 2 s.
+  expect(holder.probes).toBeGreaterThanOrEqual(4);
+  expect(holder.probes).toBeLessThanOrEqual(6);
+
+  holder.release();
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(guard.state).toBe("rechecking");
+  expect(guard.blocked).toBe(true);
+  expect(reread).toHaveBeenCalledOnce();
+  guard.confirmed(guard.read());
+  expect(guard.state).toBe("ok");
+  expect(guard.blocked).toBe(false);
+
+  // Rows only on the changes of state: the first probe's timeout and its late outcome, then the recovery.
+  expect(diagnostics.local.mock.calls.map(([, details]) => details)).toEqual([
+    expect.objectContaining({ result: "timeout" }),
+    expect.objectContaining({ result: "failed" }),
+    expect.objectContaining({ result: "ok", count: holder.probes + 1 }),
+  ]);
+});
+
+test("B1 (t443 rework 2): a read already in flight when the recovery probe commits does not enable the decisions", async () => {
+  const { holder, guard, stop } = await setup();
+  cleanups.push(stop, () => {
+    holder.restore();
+  });
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(guard.state).toBe("stalled");
+
+  const before = guard.read();
+  holder.release();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(guard.state).toBe("rechecking");
+  guard.confirmed(before);
+  expect(guard.blocked).toBe(true);
+  guard.confirmed(guard.read());
+  expect(guard.blocked).toBe(false);
+});
+
+test("B1 (t443 rework 2): the backoff starts again from 2 s when the page becomes visible again", async () => {
+  const { holder, guard, doc, stop } = await setup();
+  cleanups.push(stop, () => {
+    holder.restore();
+  });
+  // Probes start at 0, 2, 6, 14, 30 and 60 s: the pause after that one is 30 s.
+  await vi.advanceTimersByTimeAsync(63_000);
+  const reached = holder.probes;
+  expect(guard.state).toBe("stalled");
+
+  doc.set("hidden");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(holder.probes).toBe(reached);
+  doc.set("visible");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(holder.probes).toBe(reached + 1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(holder.probes).toBe(reached + 2);
+});
+
+test("B1 (t443 rework 2): no probe starts after the stop", async () => {
+  const { holder, guard, stop } = await setup();
+  cleanups.push(() => {
+    holder.restore();
+  });
+  await vi.advanceTimersByTimeAsync(2500);
+  stop();
+  const reached = holder.probes;
+  holder.release();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(holder.probes).toBe(reached);
+  expect(guard.state).toBe("stalled");
+});

@@ -3,8 +3,16 @@ import { ApprovalMailbox, type ApprovalIds } from "../worker/approval-mailbox.ts
 import type { ApprovalMessage } from "./confirm-contract.ts";
 import type { ConfirmDeps, SavedApproval } from "./confirm-types.ts";
 
-/** The page reads the mailbox directly, even when its SW has no in-memory ask. */
-export function openApprovalMailbox(db: DbSource, ids: ApprovalIds): ConfirmDeps["channel"] {
+/**
+ * The page reads the mailbox directly, even when its SW has no in-memory ask. `onRead` follows every read of the
+ * mailbox that succeeded, also one that found nothing to show (B1: the decision guard's fresh read after a recovery).
+ */
+// oxlint-disable-next-line eslint/max-lines-per-function -- one channel owns the mailbox reads and their listeners
+export function openApprovalMailbox(
+  db: DbSource,
+  ids: ApprovalIds,
+  onRead?: () => void,
+): ConfirmDeps["channel"] {
   const mailbox = new ApprovalMailbox(db);
   let ticket: number | undefined;
   let listener: ((event: MessageEvent<unknown>) => void) | undefined;
@@ -21,6 +29,7 @@ export function openApprovalMailbox(db: DbSource, ids: ApprovalIds): ConfirmDeps
         shown = false;
       }
       const reply = await mailbox.readForPage(ids, ticket);
+      if (listener !== undefined) onRead?.();
       if (reply === null) return;
       if ("phase" in reply) {
         restore?.(reply);

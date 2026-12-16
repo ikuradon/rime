@@ -481,7 +481,13 @@ export class NotificationCleanup {
     return work;
   }
 
-  async collect(): Promise<void> {
+  /** `timer`: the sweep timer runs it, outside any SW event. */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- one sweep over the shown notices and the cleanup marks
+  async collect(timer = false): Promise<void> {
+    // B1 (t443): closing a job notice here can resume its job, and the resume writes the main database. No event holds
+    // the timer's work (also not one that happens to be in flight: it may end first), so the timer leaves those
+    // notices (and revocations, which close job notices) to the next event's sweep. The older notice stays meanwhile.
+    const deferJobs = timer && this.slotAvailable !== undefined;
     const exists = await this.storage.has(CACHE);
     if (!exists && !this.scheduleCleanup) return;
     const listed = await this.lookup();
@@ -512,8 +518,9 @@ export class NotificationCleanup {
           entry.shownAt + MINIMUM_AGE_MS,
           Number(marker.headers.get("x-rime-close-after")),
         );
-        if (now >= due) await this.collectInstance(notification, entry.instance);
-        else this.schedule(due);
+        if (now < due) this.schedule(due);
+        else if (!deferJobs || !JOB_TAG.test(notification.tag))
+          await this.collectInstance(notification, entry.instance);
       }),
     );
     await Promise.all(
@@ -523,7 +530,7 @@ export class NotificationCleanup {
         const expires = Number(marker?.headers.get("x-rime-keep-until"));
         if (expires <= now) await cache.delete(url);
         else if (url.startsWith(this.revocationPrefix())) {
-          await this.collectRevocation(cache, url, listed);
+          if (!deferJobs) await this.collectRevocation(cache, url, listed);
         } else if (!url.startsWith(this.jobKey(""))) {
           const due = expires - KEEP_UNDISPLAYED_MS + MINIMUM_AGE_MS;
           if (due > now) this.schedule(due);
@@ -582,7 +589,7 @@ export class NotificationCleanup {
     const timer = setTimeout(
       () => {
         this.sweep = undefined;
-        void this.collect().catch(() => {});
+        void this.collect(true).catch(() => {});
       },
       Math.max(0, at - Date.now()),
     );

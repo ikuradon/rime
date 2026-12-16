@@ -2,7 +2,7 @@ import type { JobOutcome } from "@rime/api-types";
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { STORES } from "../../storage/schema.ts";
-import { freshFactory, hex, rawPut, tab } from "../../storage/test-support.ts";
+import { diagnosticsDatabase, freshFactory, hex, rawPut, tab } from "../../storage/test-support.ts";
 import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
 import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
 import type { Account } from "../account-flow.ts";
@@ -59,7 +59,7 @@ test("ten minutes of visible polling retain the SW rows and the initial stage ch
 
   const { default: SharedConfirmation } = await import("./SharedConfirmation.svelte");
   await rawPut(
-    db,
+    diagnosticsDatabase(db),
     STORES.workerDiagnostics,
     "events",
     swEvents.map((event) => ({
@@ -75,6 +75,17 @@ test("ten minutes of visible polling retain the SW rows and the initial stage ch
   });
   const view = render(SharedConfirmation, { account, job });
   try {
+    // B1 (t443): the page probes the main database once when it opens (decision-guard). Wait for that probe's row
+    // before any fake time passes, so the probe always commits before its 2 s bound and leaves exactly one row.
+    await vi.waitFor(
+      async () => {
+        const rows = await diagnostics.read();
+        expect(rows.filter(({ event }) => event === "main-db-probe")).toEqual([
+          expect.objectContaining({ result: "ok" }),
+        ]);
+      },
+      { interval: 1 },
+    );
     const sampleReady = (sample: number) =>
       vi.waitFor(
         async () => {
@@ -102,7 +113,10 @@ test("ten minutes of visible polling retain the SW rows and the initial stage ch
     const completed = rows.filter(({ event }) =>
       ["confirmation-outcome", "confirmation-mailbox"].includes(event),
     );
-    expect(rows).toHaveLength(7);
+    expect(rows.filter(({ event }) => event === "main-db-probe")).toEqual([
+      expect.objectContaining({ op: "main-db-probe", result: "ok" }),
+    ]);
+    expect(rows).toHaveLength(8);
     expect(completed.map(({ count }) => count)).toEqual([121, 121]);
     for (const { at, lastAt } of completed) expect(lastAt).toBeGreaterThanOrEqual(at + 600_000);
     expect(JSON.stringify(rows)).not.toContain(sensitiveUrl);

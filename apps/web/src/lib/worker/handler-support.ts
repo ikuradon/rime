@@ -30,6 +30,7 @@ export function setup(
     mailbox?: WorkerDeps["approvalMailbox"];
     bindMailbox?: true;
     reserveUpdate?: WorkerDeps["reserveUpdate"];
+    adopt?: WorkerDeps["adopt"];
   } = {},
 ) {
   const log: string[] = [];
@@ -45,6 +46,7 @@ export function setup(
   const deps: WorkerDeps = {
     ...(options.mailbox === undefined ? {} : { approvalMailbox: options.mailbox }),
     ...(options.reserveUpdate === undefined ? {} : { reserveUpdate: options.reserveUpdate }),
+    ...(options.adopt === undefined ? {} : { adopt: options.adopt }),
     open: async (given) => {
       hooks = given;
       log.push("open");

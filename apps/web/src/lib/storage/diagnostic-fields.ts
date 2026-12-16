@@ -67,6 +67,8 @@ const surfaces = ["banner", "sheet"] as const;
 const ops = STALL_OPS;
 const modes = ["readonly", "readwrite"] as const;
 const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
+/** B1: the SW event an `sw-event-start`/`sw-event-end` row belongs to. */
+const swEvents = ["push", "notificationclick", "message", "activate"] as const;
 
 export interface DiagnosticFields {
   source?: (typeof sources)[number];
@@ -93,6 +95,9 @@ export interface DiagnosticFields {
   /** Milliseconds from the start of the transaction to the abort its signal asked for. */
   abortMs?: number;
   errorName?: (typeof errorNames)[number];
+  swEvent?: (typeof swEvents)[number];
+  /** B1: transactions of this SW global still open in the main database when the row was written. */
+  pending?: number;
 }
 
 function nonNegativeInteger(value: number | undefined): value is number {
@@ -104,7 +109,7 @@ function nonNegativeInteger(value: number | undefined): value is number {
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
   const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
-  const { errorName } = fields;
+  const { errorName, swEvent, pending } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -126,5 +131,7 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
       stores.split("+").every((name) => storeNames.has(name)) && { stores }),
     ...(nonNegativeInteger(abortMs) && { abortMs }),
     ...(errorName !== undefined && errorNames.includes(errorName) && { errorName }),
+    ...(swEvent !== undefined && swEvents.includes(swEvent) && { swEvent }),
+    ...(nonNegativeInteger(pending) && { pending }),
   };
 }

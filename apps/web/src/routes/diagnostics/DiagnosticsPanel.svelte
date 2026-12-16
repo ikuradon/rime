@@ -109,6 +109,9 @@
       ["mode", row.mode],
       ["stores", row.stores],
       ["abortMs", row.abortMs],
+      // B1: a SW event's start and end, and the transactions it left open in the main database.
+      ["swEvent", row.swEvent],
+      ["pending", row.pending],
     ]
       .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
       .join("");

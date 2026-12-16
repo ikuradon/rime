@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../app.svelte.ts", () => ({
-  app: { phase: "ready", account: { api: { now: () => 200, protocol: 1 } } },
+  app: { phase: "ready", account: { accountId: "aa", api: { now: () => 200, protocol: 1 } } },
 }));
 vi.mock("../signer.ts", () => ({
   pageSigner: () => ({
@@ -27,7 +27,14 @@ vi.mock("../signer.ts", () => ({
   }),
 }));
 
-import { createConnectFlow, SENDING_GUARD, type ConnectFlow } from "../connect-flow.svelte.ts";
+import {
+  BUNKER_PENDING_NOTICE,
+  createConnectFlow,
+  SENDING_GUARD,
+  type ConnectFlow,
+} from "../connect-flow.svelte.ts";
+import { app } from "../app.svelte.ts";
+import { BUNKER_URI_MS } from "../storage-stall.ts";
 import ConnectPanel from "./ConnectPanel.svelte";
 import ConnectResults from "./ConnectResults.svelte";
 
@@ -168,6 +175,101 @@ test("同じ文書のホームと一覧の状態は、送信と結果を分け�
       expect(other?.outcome?.text).toBe("つながりました。クライアントの画面で確かめてください。");
     });
     expect(other?.busy).toBe(false);
+  } finally {
+    stopOther();
+  }
+});
+
+// B1 (t442 option 5, t443): the bunker secret is a Writer-owned log write that can wait for ever (behind a frozen
+// holder of the main database, the Writer lock or the network). The button's busy wait ends at its own bound; no
+// second issuance starts while the first is outstanding, and its late URI speaks only where it was asked for.
+test("「URI を作る」 that does not finish: busy ends at 4 s, no second issuance, and a late URI keeps a later error", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  render(ConnectPanel, { flow, controller });
+  const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+  const started = performance.now();
+  await fireEvent.click(make);
+  expect(flow.busy).toBe(true);
+  const notice = await screen.findByTestId("bunker-pending", {}, { timeout: 6000 });
+  const waited = performance.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(BUNKER_URI_MS - 100);
+  expect(waited).toBeLessThan(BUNKER_URI_MS + 1500);
+  expect(notice.textContent).toBe(BUNKER_PENDING_NOTICE);
+  expect(flow.busy).toBe(false);
+  expect(make.disabled).toBe(true);
+  await flow.makeBunker();
+  expect(mocks.createBunkerUri).toHaveBeenCalledOnce();
+
+  // A later action's error is not cleared by the late URI.
+  flow.pasted = "not a uri";
+  flow.inspect();
+  const later = flow.error;
+  expect(later).not.toBe("");
+  pending.resolve("bunker://late?secret=late");
+  await waitFor(() => {
+    expect(flow.bunker).toBe("bunker://late?secret=late");
+  });
+  expect(flow.error).toBe(later);
+  expect(screen.queryByTestId("bunker-pending")).toBeNull();
+  expect(make.disabled).toBe(false);
+}, 12_000);
+
+test("a late bunker URI is not shown once the account has changed", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  render(ConnectPanel, { flow, controller });
+  await fireEvent.click(screen.getByRole("button", { name: "bunker URI を作る" }));
+  await screen.findByTestId("bunker-pending", {}, { timeout: 6000 });
+  const before = app.account;
+  app.account = { ...before } as typeof app.account;
+  try {
+    pending.resolve("bunker://other?secret=other");
+    await waitFor(() => {
+      expect(flow.bunkerPending).toBe(false);
+    });
+    expect(flow.bunker).toBe("");
+  } finally {
+    app.account = before;
+  }
+}, 12_000);
+
+/** Another page's flow in the same document (the home and the connected-app list each make one). */
+function secondFlow(): { other: ConnectFlow; stop: () => void } {
+  const made: ConnectFlow[] = [];
+  const stop = $effect.root(() => {
+    made.push(createConnectFlow());
+  });
+  const [other] = made;
+  if (other === undefined) throw new Error("no second flow");
+  return { other, stop };
+}
+
+// B1 (t443 rework 2): the outstanding issuance belongs to the account, not to one flow: the home and the connected-app
+// list each make a flow, and the second never starts a second bunker secret while the first call is unsettled.
+test("a second flow (another page) starts no bunker URI while the first flow's call is unsettled", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  const { other, stop: stopOther } = secondFlow();
+  try {
+    const first = flow.makeBunker();
+    render(ConnectPanel, { flow: other, controller });
+    const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+    expect(other.bunkerPending).toBe(true);
+    expect(make.disabled).toBe(true);
+    expect(screen.getByTestId("bunker-pending").textContent).toBe(BUNKER_PENDING_NOTICE);
+    await other.makeBunker();
+    await fireEvent.click(make);
+    expect(mocks.createBunkerUri).toHaveBeenCalledOnce();
+
+    pending.resolve("bunker://first?secret=first");
+    await first;
+    await waitFor(() => {
+      expect(make.disabled).toBe(false);
+    });
+    expect(screen.queryByTestId("bunker-pending")).toBeNull();
+    expect(flow.bunker).toBe("bunker://first?secret=first");
+    expect(other.bunker).toBe("");
   } finally {
     stopOther();
   }

@@ -11,6 +11,7 @@
  */
 import type { JobOutcome } from "@rime/api-types";
 import { untrack } from "svelte";
+import { SvelteSet } from "svelte/reactivity";
 import { current } from "../signer/ledger.ts";
 import { connectSecretTag } from "../signer/connect-tag.ts";
 import type { Permissions } from "../policy/index.ts";
@@ -25,6 +26,7 @@ import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
 import { connectResult, type BoundJob, type ConnectResult } from "./connect-approval.ts";
 import { describeError } from "./messages.ts";
+import { BUNKER_URI_MS, within } from "./storage-stall.ts";
 import { readNostrConnect, templatePermissions, type NostrConnectInfo } from "./permissions.ts";
 import type { SheetGuard } from "./sheet/controller.svelte.ts";
 import { pageSigner } from "./signer.ts";
@@ -114,6 +116,12 @@ const session = $state<{
   outcome: ConnectOutcome | undefined;
   results: Record<string, OutboundStatus>;
 }>({ sending: false, outcome: undefined, results: {} });
+/**
+ * B1 (t443 rework 2): the accounts whose bunker URI Writer call has not settled. Shared by every `ConnectFlow` of the
+ * document (the home and the connected-app list each make one), so a second flow never starts a second call while
+ * the first is unsettled. The call is never cancelled; reloading the page clears this with it.
+ */
+const issuing = new SvelteSet<string>();
 /** 結果の持ち主のアカウント（同じものかを `===` で比べるので、proxy にしない）。 */
 let owner = $state.raw<Account>();
 /** 生きている `ConnectFlow` の数（ホーム・一覧のページ）。 */
@@ -135,6 +143,10 @@ function released(): void {
 }
 
 export const CONNECTED = "つながりました。クライアントの画面で確かめてください。";
+/** B1 (t443): the bunker URI's Writer call has not settled within `BUNKER_URI_MS`. Only what is known. */
+export const BUNKER_PENDING_NOTICE =
+  "bunker URI の作成がまだ終わっていません。終わるまで、新しく作ることはできません。";
+
 export const NOT_CONNECTED =
   "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試す場合は、内容を確かめ直してから承認してください。";
 
@@ -244,6 +256,12 @@ export class ConnectFlow {
   /** 何かの処理の間（ボタンを押せない）。送信中は、どのページの送信でも。 */
   get busy(): boolean {
     return this.#busy || session.sending;
+  }
+
+  /** B1 (t443): an earlier 「URI を作る」 of this account (from any flow) has not finished; none starts until it has. */
+  get bunkerPending(): boolean {
+    const account = app.account;
+    return account !== undefined && issuing.has(account.accountId);
   }
 
   /** 送信の結果（版 1）。閉じたあとはページに出る。 */
@@ -362,21 +380,51 @@ export class ConnectFlow {
     }
   }
 
+  /**
+   * B1 (t442 option 5, t443): the bunker secret is a Writer-owned readwrite of the permission log, which can wait
+   * forever (behind a stuck transaction of another client, the Writer lock or the network). The button stays busy at
+   * most `BUNKER_URI_MS`; then the flow stops waiting (it never cancels the Writer call) and the sheet says only that
+   * the URI has not been made yet (`bunkerPending`). Until that call settles no second one starts for the account, from
+   * this flow or any other (`issuing`), so two secrets are never issued at once. A late result is shown only for the same attempt, the same open sheet (closing it starts a
+   * new attempt) and the same account; it never clears or replaces an error of a later action.
+   */
   async makeBunker(): Promise<void> {
     const account = app.account;
-    if (account === undefined || this.busy) return;
+    if (account === undefined || this.busy || issuing.has(account.accountId)) return;
     const run = (this.#bunkerRun += 1);
     this.#busy = true;
+    issuing.add(account.accountId);
     this.#clearErrors();
     this.bunker = "";
-    try {
-      const uri = await connectEnv().signer(account).createBunkerUri();
-      if (run === this.#bunkerRun) {
+    const stillAsked = (): boolean => run === this.#bunkerRun && app.account === account;
+    const show = (outcome: { uri: string } | { cause: unknown }, late: boolean): void => {
+      if (!stillAsked()) return;
+      if ("uri" in outcome) {
         this.#bunkerAccount = account;
-        this.bunker = uri;
+        this.bunker = outcome.uri;
+        // A late URI never clears an error of a later action.
+        if (!late) this.error = "";
+      } else if (!late || this.error === "") this.error = describeError(outcome.cause);
+    };
+    const settled = (async (): Promise<{ uri: string } | { cause: unknown }> => {
+      try {
+        return { uri: await connectEnv().signer(account).createBunkerUri() };
+      } catch (cause) {
+        return { cause };
+      } finally {
+        issuing.delete(account.accountId);
       }
-    } catch (cause) {
-      if (run === this.#bunkerRun) this.error = describeError(cause);
+    })();
+    try {
+      const first = await within<Awaited<typeof settled> | null>(settled, BUNKER_URI_MS, null);
+      if (first !== null) {
+        show(first, false);
+        return;
+      }
+      // The sheet says so while `bunkerPending` (BUNKER_PENDING_NOTICE).
+      void (async () => {
+        show(await settled, true);
+      })();
     } finally {
       this.#busy = false;
     }

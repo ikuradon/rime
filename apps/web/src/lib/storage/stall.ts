@@ -7,7 +7,7 @@
  * (so the transaction is still asked to abort, as before), and the returned promise rejects at once with
  * `StorageStalledError` when the timeout fires, whether or not the engine ever answers. It is used only at the
  * page's interactive call sites (the confirmation's mailbox submit and read, the approval watcher's reads, the
- * connect sheet's mailbox reads, the page's diagnostics). Writer-owned writes and everything else keep settling only on their transaction's events.
+ * connect sheet's mailbox reads, the page's diagnostics, the probe of the main database). Writer-owned writes and everything else keep settling only on their transaction's events.
  *
  * This module and its callers stay outside the sync-rules validation closure (the storage files reachable from
  * `lib/sync`): the transaction layer itself is unchanged.
@@ -40,6 +40,8 @@ const STALL_SCOPES = {
   "mailbox-list": { mode: "readonly", stores: [STORES.approvalMailbox] },
   "diagnostics-read": { mode: "readonly", stores: [STORES.workerDiagnostics] },
   "diagnostics-write": { mode: "readwrite", stores: [STORES.workerDiagnostics] },
+  // B1 (t442 option 5): a tiny readwrite of the main database before decisions are offered (`main-db-probe.ts`).
+  "main-db-probe": { mode: "readwrite", stores: [STORES.workerDiagnostics] },
 } as const satisfies Record<
   string,
   { mode: "readonly" | "readwrite"; stores: readonly StoreName[] }
@@ -52,6 +54,7 @@ export const STALL_OPS = [
   "mailbox-list",
   "diagnostics-read",
   "diagnostics-write",
+  "main-db-probe",
 ] as const satisfies readonly StallOp[];
 
 /** The timeout of one interactive storage call (unchanged from the timeouts these paths used before). */

@@ -1,5 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- only the account fields used by the component */
-/* oxlint-disable import/max-dependencies -- the real component over a stalled fake database */
+/* oxlint-disable import/max-dependencies, eslint/max-lines -- the real component over a stalled fake database */
 // oxlint-disable eslint/max-lines-per-function -- each case walks one stalled decision on the real component
 // B1 (t420 section 5 items 1 and 5): the installed iOS PWA's IndexedDB can stop answering: a readwrite never fires
 // complete, error or abort. Pressing a decision must not leave every button disabled without a word.
@@ -12,6 +12,7 @@ import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-supp
 import {
   freshFactory,
   hex,
+  holdReadwrites,
   stallTransactions,
   tab,
   type TransactionStall,
@@ -64,7 +65,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function setup() {
+async function setup(beforeRender?: () => void) {
   const db = tab(freshFactory());
   await seedCurrentAccount(db, device, accountId);
   const mailbox = approvalFixture(db);
@@ -94,8 +95,69 @@ async function setup() {
     api: { now: () => 1000 },
     log: {},
   } as unknown as Account;
+  beforeRender?.();
   render(SharedConfirmation, { account, job });
   return { mailbox };
+}
+
+/** A decision button once the page's probe of the main database has committed (B1, t443: disabled until then). */
+async function decision(name: string | RegExp): Promise<HTMLButtonElement> {
+  const button = await screen.findByRole<HTMLButtonElement>("button", { name });
+  await vi.waitFor(() => {
+    expect(button.disabled).toBe(false);
+  });
+  return button;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+const mainReadwrite = (mode: IDBTransactionMode, name: string): boolean =>
+  mode === "readwrite" && name === "rime";
+
+/** The main database's readwrites run, but their commit events wait for `release()` (WebKit, behind a holder). */
+function holdMainCommits(): TransactionStall {
+  return stallTransactions("late", mainReadwrite);
+}
+
+/** Count the main database's readwrites from now on (none is stalled). */
+function countMainReadwrites(): { readonly count: number; stall: TransactionStall } {
+  let count = 0;
+  const counting = stallTransactions("never", (mode, name) => {
+    if (mainReadwrite(mode, name)) count += 1;
+    return false;
+  });
+  return {
+    get count() {
+      return count;
+    },
+    stall: counting,
+  };
+}
+
+/** Whether a decision button was ever enabled from now on. */
+function watchDecisions(): { enabled: boolean; stop(): void } {
+  const seen = { enabled: false };
+  const check = (): void => {
+    seen.enabled ||= screen
+      .queryAllByRole<HTMLButtonElement>("button")
+      .some(
+        (button) => /拒否|つなぐ|今回だけ|今後自動/u.test(button.textContent) && !button.disabled,
+      );
+  };
+  const observer = new MutationObserver(check);
+  observer.observe(document.body, { attributes: true, childList: true, subtree: true });
+  return {
+    get enabled() {
+      return seen.enabled;
+    },
+    stop: () => {
+      observer.disconnect();
+    },
+  };
 }
 
 function buttons(): HTMLButtonElement[] {
@@ -104,7 +166,7 @@ function buttons(): HTMLButtonElement[] {
 
 test("a readwrite that never settles frees the buttons and says saving could not be confirmed", async () => {
   await setup();
-  const reject = await screen.findByRole("button", { name: "拒否" });
+  const reject = await decision("拒否");
   stall = stallTransactions("never");
   const started = performance.now();
   await userEvent.setup().click(reject);
@@ -121,7 +183,7 @@ test("a readwrite that never settles frees the buttons and says saving could not
 
 test("a late commit leaves the form submitted, and a second decision is not saved over it", async () => {
   const { mailbox } = await setup();
-  const reject = await screen.findByRole("button", { name: "拒否" });
+  const reject = await decision("拒否");
   stall = stallTransactions("late");
   const user = userEvent.setup();
   await user.click(reject);
@@ -151,7 +213,7 @@ test("a late commit leaves the form submitted, and a second decision is not save
 // Rework 1 (t430 P2-1): the server-verified end of the approval does not wait for the mailbox.
 test("a closed outcome shows during a storage stall without waiting for the mailbox", async () => {
   await setup();
-  await screen.findByRole("button", { name: "拒否" });
+  await decision("拒否");
   // Every transaction stalls from now on; the server says the approval is closed.
   stall = stallTransactions("never", () => true);
   mocks.outcome.mockResolvedValue({ ...wait, state: "closed" });
@@ -168,7 +230,7 @@ test(
   { timeout: 15_000 },
   async () => {
     await setup();
-    await screen.findByRole("button", { name: "拒否" });
+    await decision("拒否");
     mocks.expired.mockReturnValue(new Promise(() => {}));
     mocks.outcome.mockResolvedValue({
       ...wait,
@@ -184,7 +246,7 @@ test(
 
 test("the save notice stays when a retry declines to write", async () => {
   await setup();
-  const reject = await screen.findByRole("button", { name: "拒否" });
+  const reject = await decision("拒否");
   stall = stallTransactions("never");
   const user = userEvent.setup();
   await user.click(reject);
@@ -200,4 +262,109 @@ test("the save notice stays when a retry declines to write", async () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
   expect(screen.getByRole("alert").textContent).toBe(SAVE_STALLED_NOTICE);
+});
+
+// B1 (t442 option 5): a frozen client holds the main database (WebKit runs one readwrite at a time per database).
+// Reads still work, so the request renders; the probe at load must keep the decision buttons from pretending to save.
+test("when the main database's readwrites stall at load, the page says so within 3 s and enables no decision", async () => {
+  const started = performance.now();
+  await setup(() => {
+    stall = holdReadwrites("rime");
+  });
+  const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+  expect(performance.now() - started).toBeLessThan(3000);
+  expect(alert.textContent).toBe(READ_STALLED_NOTICE);
+  const decisions = [
+    screen.getByRole<HTMLButtonElement>("button", { name: /つなぐ/u }),
+    screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }),
+  ];
+  expect(decisions.map((button) => button.disabled)).toEqual([true, true]);
+  await userEvent.setup().click(decisions[1] as HTMLButtonElement);
+  expect(screen.queryByText(SAVE_STALLED_NOTICE)).toBeNull();
+});
+
+test("with healthy storage the probe changes nothing: the decisions stay enabled and no notice shows", async () => {
+  await setup();
+  const reject = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 300);
+  });
+  expect(reject.disabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+// B1 (t443 rework, C): the decisions start disabled while the probe has not answered, and a press starts no save.
+test("while the probe has not answered, the decisions are disabled, no notice shows, and a press saves nothing", async () => {
+  await setup(() => {
+    stall = holdMainCommits();
+  });
+  const reject = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+  expect(reject.disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: /つなぐ/u }).disabled).toBe(true);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await userEvent.setup().click(reject);
+  // Only the probe's readwrite: the press started no save behind it.
+  expect(stall?.stalled).toBe(1);
+});
+
+test("a page that opens hidden probes only once it is visible", async () => {
+  let visibility: DocumentVisibilityState = "hidden";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  let probes: ReturnType<typeof countMainReadwrites> | undefined;
+  await setup(() => {
+    probes = countMainReadwrites();
+    stall = probes.stall;
+  });
+  await sleep(500);
+  expect(probes?.count).toBe(0);
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await decision("拒否");
+  expect(probes?.count).toBe(1);
+});
+
+test("when the holder releases, the page probes again and offers the decisions only after a fresh read", async () => {
+  await setup(() => {
+    stall = holdMainCommits();
+  });
+  const alert = await screen.findByRole("alert", {}, { timeout: 3000 });
+  expect(alert.textContent).toBe(READ_STALLED_NOTICE);
+  const reads = vi.spyOn(SharedMailbox.prototype, "read");
+  const watch = watchDecisions();
+  try {
+    stall?.release();
+    const reject = await screen.findByRole<HTMLButtonElement>("button", { name: "拒否" });
+    await vi.waitFor(
+      () => {
+        expect(reject.disabled).toBe(false);
+      },
+      { timeout: 3000 },
+    );
+    expect(reads).toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    watch.stop();
+  }
+});
+
+test("when the request ended during the stall, the recovered page shows the end and never enables the old form", async () => {
+  await setup(() => {
+    stall = holdMainCommits();
+  });
+  await screen.findByRole("alert", {}, { timeout: 3000 });
+  const watch = watchDecisions();
+  try {
+    mocks.outcome.mockResolvedValue({ ...wait, state: "closed" });
+    stall?.release();
+    await vi.waitFor(
+      () => {
+        expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
+      { timeout: 3000 },
+    );
+    expect(watch.enabled).toBe(false);
+  } finally {
+    watch.stop();
+  }
 });
