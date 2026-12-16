@@ -8,12 +8,19 @@
  * - Every event that touches storage runs in a scope. The scope keeps the event alive until the promises it was
  *   given have settled, and also every promise handed over with `adopt`: the work a race helper stopped waiting for
  *   (a notification journal call past its 100 ms, the loser of `within`, a job past its cutoff, a display that has not
- *   settled, a fence release). Those promises are bounded by their own timeouts; the scope waits for them at most
- *   `DRAIN_MS` more, so a stuck one cannot keep diagnostics from being written.
- * - `live()` is false once no event is in flight. Work that resumes then starts no new journal transaction (the next
- *   scan recovers it, as `cleanup()` does). Diagnostics rows are kept in memory and written by the next event.
+ *   settled, a fence release). The scope waits for them at most `DRAIN_MS` more. Adopted work still unsettled then is
+ *   dropped from the set, so later events do not each wait for it again.
+ * - The bound does not cover the main database: as long as a transaction this realm opened there is still open or
+ *   queued (the transaction census), the event is not released, however long that takes. The browser then ends the
+ *   SW for running too long rather than freezing a global with a queued main-database write. That ending the SW
+ *   releases its connection (and so its queued transaction) is an assumption the device check has to confirm.
+ * - `live()` is false once no event is in flight. Journal work that resumes then starts no new transaction (the next
+ *   scan recovers it, as `cleanup()` does), and the notification cleanup timer leaves the resume of a job to the
+ *   next event. Diagnostics rows are kept in memory and written by the next event.
  * - Last, the scope writes the event's diagnostics rows in one transaction of the diagnostics database
- *   (`WorkerDiagnostics.persist`), with the `sw-event-start`/`sw-event-end` rows of the device check.
+ *   (`WorkerDiagnostics.persist`), with the `sw-event-start`/`sw-event-end` rows of the device check. The end row
+ *   carries the main database's open transactions; when that is not zero, a `sw-event-released` row follows once they
+ *   have settled.
  */
 import type { TransactionCensus } from "../storage/index.ts";
 import type { WorkerDiagnostics } from "./diagnostics.ts";
@@ -104,13 +111,26 @@ export class EventScopes {
             // From here on this event starts no storage work but its own rows.
             this.active -= 1;
             await diagnostics.persist();
+            if (open === 0 || census === undefined) return;
+            // No bound here (t443 rework): the event holds the SW while the main database has its transaction.
+            await census.idle(database);
+            diagnostics.local("sw-event-released", {
+              attempt,
+              run,
+              swEvent: type,
+              durationMs: Math.max(0, Date.now() - at),
+            });
+            await diagnostics.persist();
           })(),
         );
       },
     };
   }
 
-  /** Wait for `pending` and the adopted work (also what they adopt meanwhile). False if the bound ran out first. */
+  /**
+   * Wait for `pending` and the adopted work (also what they adopt meanwhile). False if the bound ran out first; the
+   * adopted work waited for is then dropped (a main-database transaction of it is still waited for by the census).
+   */
   private async drain(pending: Promise<unknown>[]): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<false>((resolve) => {
@@ -121,10 +141,14 @@ export class EventScopes {
     try {
       for (;;) {
         const registered = pending.length;
-        const waiting = [...pending, ...this.adopted];
+        const adopted = [...this.adopted];
+        const waiting = [...pending, ...adopted];
         // oxlint-disable-next-line eslint/no-await-in-loop -- wait again for what the settled work registered
         const settled = await Promise.race([Promise.allSettled(waiting).then(() => true), expired]);
-        if (!settled) return false;
+        if (!settled) {
+          for (const stale of adopted) this.adopted.delete(stale);
+          return false;
+        }
         if (pending.length === registered && this.adopted.size === 0) return true;
       }
     } finally {

@@ -76,7 +76,9 @@ export function start(): void {
   const diagnostics = observer.diagnostics(db);
   // B1 (t442 option 2): each event that touches storage runs in a scope. The scope keeps the event alive until its
   // work and the work handed over with `adopt` have settled, then writes the event's diagnostics rows (one
-  // transaction of the diagnostics database). Between events this global starts no storage work.
+  // transaction of the diagnostics database). Between events this global starts no main-database work of its own: journal
+  // calls that resume late start nothing, and the notification sweep timer leaves job notices (and so the job resume)
+  // to the next event. The timer's own Cache Storage bookkeeping still runs.
   const census = transactionCensus();
   const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME });
   const notifier = new NotificationCleanup(
@@ -108,6 +110,9 @@ export function start(): void {
         ...(job !== undefined && { job }),
       });
     },
+    // The sweep timer runs outside events: with none in flight it does not close a job notice (whose close resumes
+    // the job), so the job's main-database work waits for the next event's sweep.
+    scopes.live,
   );
   const collect = () => notifier.collect().catch(() => {});
 
@@ -158,6 +163,7 @@ export function start(): void {
     locks: navigator.locks,
     now: () => clock.now(),
     report,
+    adopt: scopes.adopt,
   });
 
   const deliveryDiagnostics: Parameters<typeof approvalDelivery>[3] = {

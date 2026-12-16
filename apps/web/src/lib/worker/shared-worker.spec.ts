@@ -2748,6 +2748,36 @@ describe("B1: SW event lifetime and the job lock (t442 options 2 and 6)", () => 
     }
   });
 
+  test("a display reservation that settles after the event still finishes (Cache Storage is not gated by live)", async () => {
+    const r = await rig();
+    let live = true;
+    const finished = vi.fn<(tag: string, instance: string, shown: boolean) => Promise<void>>(noOp);
+    const began = vi.fn<(tag: string, instance: string) => Promise<boolean>>(async () => {
+      await sleep(300);
+      return true;
+    });
+    const notifier = {
+      current: r.current,
+      show: r.show,
+      reserve: r.reserve,
+      observeJob: () => Promise.resolve(true),
+      beginJobDisplay: began,
+      finishJobDisplay: finished,
+    } as unknown as NotificationCleanup;
+    const sw = r.make(notifier, undefined, undefined, undefined, {
+      adopt: () => {},
+      live: () => live,
+    });
+    await sw.push(push);
+    expect(began).toHaveBeenCalled();
+    // The push gave up on each reservation after 100 ms, and its event has ended.
+    live = false;
+    const reservations = began.mock.calls.map(([tag, instance]) => [tag, instance, false]);
+    await vi.waitFor(() => {
+      expect(finished.mock.calls).toEqual(reservations);
+    });
+  });
+
   test("a resume or tick that finds the job's lock held logs job-lock-busy", async () => {
     const r = await rig();
     const diagnostic = vi.fn<Diagnostic>();

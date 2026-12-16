@@ -134,6 +134,7 @@ const localEvents = [
   // time, and the page's probe of the main database on the confirmation page.
   "sw-event-start",
   "sw-event-end",
+  "sw-event-released",
   "job-lock-busy",
   "job-release-pending",
   "main-db-probe",

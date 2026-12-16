@@ -44,6 +44,7 @@ export class PushHandler {
       () => deps.now(),
       deps.approvalMailbox,
       deps.diagnostics,
+      (pending) => deps.adopt?.(pending),
     );
   }
 
@@ -172,6 +173,7 @@ export class PushHandler {
       tenure.start();
       try {
         const finishing = this.hub.finish(accountId, jobId, pageEnding(result), token);
+        if (finishing !== undefined) this.deps.adopt?.(finishing);
         await Promise.race([finishing, tenure.expired]);
         trace(result);
       } finally {
@@ -235,7 +237,11 @@ export class PushHandler {
         tenure.releaseExpired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
       tenure.start();
-      if (first.cut) controller.abort();
+      if (first.cut) {
+        controller.abort();
+        // The signer's work lost the race: the event keeps it until it settles (its writes included).
+        this.deps.adopt?.(work);
+      }
       // release が先に時間切れになっても、保存の signal は共有の上限まで有効。
       const finishing = this.hub.finish(
         message.account_id,
@@ -243,6 +249,7 @@ export class PushHandler {
         pageEnding(first.result),
         token,
       );
+      if (finishing !== undefined) this.deps.adopt?.(finishing);
       // IDB の書き込みと release は同じ 5 秒を共有する。満了時は両方を打ち切る。
       await Promise.race([Promise.all([finishing, first.cut ? work : undefined]), tenure.expired]);
       return first.result;

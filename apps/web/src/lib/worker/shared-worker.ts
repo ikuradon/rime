@@ -397,7 +397,7 @@ export class SharedWorker {
     const matching = shown.filter(
       (notice) => notice.tag === tag || notice.tag === temporaryTag(tag),
     );
-    const available = await this.withNotificationStorage(() =>
+    const available = await this.withNotificationCache(() =>
       this.options.notifier.observeJob(tag, matching),
     );
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
@@ -469,7 +469,7 @@ export class SharedWorker {
   }
 
   private reserveRetired(retiring: Displayed) {
-    return this.withNotificationStorage(() =>
+    return this.withNotificationCache(() =>
       Promise.all(
         retiring.map(async (notice) => {
           const stamp = notificationStamp(notice);
@@ -537,15 +537,28 @@ export class SharedWorker {
   }
 
   /**
-   * A notification journal call, waited for at most `NOTIFICATION_STORAGE_MS` (then `null`, as unavailable). Its
-   * transaction is asked to abort, and the event keeps the call (`adopt`): in WebKit a queued transaction does not
-   * abort until it runs. With no event in flight, nothing starts (the next scan recovers the journal).
+   * A notification journal call (IndexedDB), waited for at most `NOTIFICATION_STORAGE_MS` (then `null`, as
+   * unavailable). Its transaction is asked to abort, and the event keeps the call (`adopt`): in WebKit a queued
+   * transaction does not abort until it runs. With no event in flight, nothing starts (the next scan recovers the
+   * journal).
    */
-  private async withNotificationStorage<T>(
+  private withNotificationStorage<T>(
     action: (signal: AbortSignal) => Promise<T>,
     trace?: (event: "notice-storage-timeout" | "notice-storage-failed") => void,
   ): Promise<T | null> {
-    if (this.options.live?.() === false) return null;
+    if (this.options.live?.() === false) return Promise.resolve(null);
+    return this.withNotificationCache(action, trace);
+  }
+
+  /**
+   * The display bookkeeping in Cache Storage (`observeJob`, `reserve`, `beginJobDisplay`, `finishJobDisplay`), with
+   * the same bound and adoption. Not IndexedDB, so it runs also when no event is in flight: a display that settles
+   * after its event must still finish its reservation.
+   */
+  private async withNotificationCache<T>(
+    action: (signal: AbortSignal) => Promise<T>,
+    trace?: (event: "notice-storage-timeout" | "notice-storage-failed") => void,
+  ): Promise<T | null> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>((resolve) => {
@@ -1234,14 +1247,17 @@ export class SharedWorker {
   ): Promise<boolean> {
     signal?.throwIfAborted();
     const reservation = this.options.notifier.beginJobDisplay(tag, instance);
-    const reserved = await this.withNotificationStorage(() => reservation);
+    const reserved = await this.withNotificationCache(() => reservation);
     const finish = (shown: boolean) =>
-      this.withNotificationStorage(() =>
+      this.withNotificationCache(() =>
         this.options.notifier.finishJobDisplay(tag, instance, shown),
       );
     if (reserved !== true) {
-      if (reserved === null)
-        this.options.adopt?.(reservation.then((saved) => (saved ? finish(false) : null)));
+      if (reserved === null) {
+        const cleanup = reservation.then((saved) => (saved ? finish(false) : null));
+        cleanup.catch(() => {});
+        this.options.adopt?.(cleanup);
+      }
       return false;
     }
     let issued = false;

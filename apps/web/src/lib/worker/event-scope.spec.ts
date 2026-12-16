@@ -1,12 +1,14 @@
 // oxlint-disable eslint/max-lines-per-function -- each case follows one SW event from its start to its rows
 // B1 (t442 option 2): no storage work of the SW outlives its event, and rows are written once, at the end.
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import { DB_NAME } from "../storage/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { DB_NAME, STORES, transactionCensus } from "../storage/index.ts";
+import { freshFactory, rawDb, stallTransactions, tab } from "../storage/test-support.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { EventScopes } from "./event-scope.ts";
 
 const run = crypto.randomUUID();
+const mainReadwrite = (mode: IDBTransactionMode, name: string): boolean =>
+  mode === "readwrite" && name === DB_NAME;
 
 beforeEach(() => {
   const scope = Object.defineProperty(function SimulatedServiceWorker() {}, Symbol.hasInstance, {
@@ -15,6 +17,8 @@ beforeEach(() => {
   vi.stubGlobal("ServiceWorkerGlobalScope", scope);
 });
 afterEach(() => {
+  // A census installed by a test wraps that test's stall; both go with it.
+  Reflect.deleteProperty(globalThis, Symbol.for("rime.transaction-census"));
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -130,12 +134,75 @@ test("adopted work that never settles ends the wait at the bound, and the rows a
   diagnostics.local("push-received", {});
   scope.close();
   await fake.end();
-  expect(scopes.outstanding()).toBe(1);
+  // Dropped once its drain expired: later events do not wait for it again.
+  expect(scopes.outstanding()).toBe(0);
   expect(await diagnostics.read()).toEqual([
     expect.objectContaining({ event: "sw-event-start", swEvent: "push" }),
     expect.objectContaining({ event: "push-received" }),
     expect.objectContaining({ event: "sw-event-end", swEvent: "push", result: "timeout" }),
   ]);
+});
+
+test("adopted work that never settles is waited for by one event only, not by every later one", async () => {
+  const db = tab(freshFactory());
+  const diagnostics = new WorkerDiagnostics(db, "worker");
+  const scopes = new EventScopes({ run, diagnostics, database: DB_NAME, drainMs: 200 });
+  const first = extendable();
+  const push = scopes.open(first.event, "push");
+  scopes.adopt(Promise.withResolvers<void>().promise);
+  push.close();
+  await first.end();
+  const next = extendable();
+  const started = Date.now();
+  scopes.open(next.event, "notificationclick").close();
+  await next.end();
+  expect(Date.now() - started).toBeLessThan(150);
+  const ends = (await diagnostics.read()).filter(({ event }) => event === "sw-event-end");
+  expect(ends.map(({ swEvent, result }) => [swEvent, result])).toEqual([
+    ["push", "timeout"],
+    ["notificationclick", "ok"],
+  ]);
+});
+
+test("a main-database transaction still queued when the bound runs out keeps the event until it settles", async () => {
+  const db = tab(freshFactory());
+  const raw = await rawDb(db);
+  // Like WebKit behind a frozen holder: the readwrite is queued, and its complete event waits for the holder.
+  const stall = stallTransactions("late", mainReadwrite);
+  try {
+    const census = transactionCensus();
+    const diagnostics = new WorkerDiagnostics(db, "worker");
+    const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME, drainMs: 100 });
+    const fake = extendable();
+    const scope = scopes.open(fake.event, "notificationclick");
+    // A fence release the job gave up waiting for: adopted, and its transaction queued on the main database.
+    const queued = raw.transaction(STORES.workerDiagnostics, "readwrite");
+    queued.objectStore(STORES.workerDiagnostics).put(1, "queued-release");
+    scopes.adopt(
+      new Promise((resolve) => {
+        queued.addEventListener("complete", resolve);
+      }),
+    );
+    scope.close();
+    const ending = fake.end();
+    await sleep(400);
+    expect(fake.ended).toBe(false);
+    // The end row is written at the bound, with the main database's open transaction.
+    const end = (await diagnostics.read()).find(({ event }) => event === "sw-event-end");
+    expect(end).toMatchObject({ swEvent: "notificationclick", result: "timeout", pending: 1 });
+
+    stall.release();
+    await ending;
+    expect(census?.open(DB_NAME)).toBe(0);
+    const rows = await diagnostics.read();
+    expect(rows.at(-1)).toMatchObject({
+      event: "sw-event-released",
+      swEvent: "notificationclick",
+      attempt: end?.attempt,
+    });
+  } finally {
+    stall.restore();
+  }
 });
 
 test("a message event writes its rows only when it was slow or left work behind", async () => {

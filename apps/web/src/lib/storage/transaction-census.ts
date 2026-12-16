@@ -10,8 +10,10 @@
 export interface TransactionCensus {
   /** Transactions of this realm that completed or aborted so far. */
   settled(): number;
-  /** Transactions of this realm still open in the database `name`. */
+  /** Transactions of this realm still open (also still queued) in the database `name`. */
   open(name: string): number;
+  /** Settles once no transaction of this realm is open in the database `name` (at once if none is). */
+  idle(name: string): Promise<void>;
 }
 
 const marker = Symbol.for("rime.transaction-census");
@@ -23,9 +25,16 @@ interface State extends TransactionCensus {
 function createState(): State {
   let settled = 0;
   const open = new Map<string, number>();
+  const waiters = new Map<string, (() => void)[]>();
   return {
     settled: () => settled,
     open: (name) => open.get(name) ?? 0,
+    idle(name) {
+      if ((open.get(name) ?? 0) === 0) return Promise.resolve();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      waiters.set(name, [...(waiters.get(name) ?? []), resolve]);
+      return promise;
+    },
     started(database, transaction) {
       const { name } = database;
       open.set(name, (open.get(name) ?? 0) + 1);
@@ -34,7 +43,11 @@ function createState(): State {
         if (done) return;
         done = true;
         settled += 1;
-        open.set(name, Math.max(0, (open.get(name) ?? 1) - 1));
+        const left = Math.max(0, (open.get(name) ?? 1) - 1);
+        open.set(name, left);
+        if (left > 0) return;
+        for (const resolve of waiters.get(name) ?? []) resolve();
+        waiters.delete(name);
       };
       transaction.addEventListener("complete", end);
       transaction.addEventListener("abort", end);
@@ -43,7 +56,7 @@ function createState(): State {
 }
 
 function isState(value: unknown): value is State {
-  return typeof value === "object" && value !== null && "started" in value && "open" in value;
+  return typeof value === "object" && value !== null && "started" in value && "idle" in value;
 }
 
 /** The census of this realm (installed on first use). `undefined` where there is no IndexedDB. */

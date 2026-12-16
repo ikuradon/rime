@@ -460,3 +460,41 @@ it.each(["timeout", "rejection"] as const)(
     ]);
   },
 );
+
+it.each([
+  { live: false, resumed: [], closed: [] },
+  { live: true, resumed: [tag], closed: [{ instance: "old" }] },
+])(
+  "B1 (t443): the sweep timer outside any SW event leaves a job notice whose close would resume the job (live $live)",
+  async ({ live, resumed, closed }) => {
+    const env = fixture();
+    const slot = vi.fn<(jobTag: string) => Promise<void>>(() => Promise.resolve());
+    let inEvent = live;
+    const worker = new NotificationCleanup(
+      env.registration,
+      { has: () => Promise.resolve(env.journal.size > 0), open: () => Promise.resolve(env.cache) },
+      "https://rime.example",
+      true,
+      undefined,
+      slot,
+      undefined,
+      () => inEvent,
+    );
+    await worker.show(spec, "old");
+    const shown = await env.registration.getNotifications({ tag });
+    expect(await worker.observeJob(tag, shown)).toBe(true);
+    // Too young to close: the close leaves a cleanup mark and schedules the 31 s sweep.
+    await worker.close(tag, "old");
+    expect(env.closed).toEqual([]);
+    // The real sweep timer fires (no event in flight unless `live`).
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual(resumed);
+    expect(env.closed).toMatchObject(closed);
+
+    // The next event's sweep does it (inside the event).
+    inEvent = true;
+    await worker.collect();
+    expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual([tag]);
+    expect(env.closed).toMatchObject([{ instance: "old" }]);
+  },
+);

@@ -66,6 +66,8 @@ export class ApprovalHub {
     private readonly now: () => number,
     private readonly mailbox?: ApprovalMailbox,
     private readonly diagnostics?: WorkerDiagnostics<"worker">,
+    /** B1 (t443): the SW event keeps the mailbox writes this hub does not await (`EventScopes.adopt`). */
+    private readonly adopt?: (pending: Promise<unknown>) => void,
   ) {}
 
   /**
@@ -145,6 +147,7 @@ export class ApprovalHub {
         if (!current.activity.signal.aborted)
           this.diagnostics?.record("mailbox-failed", current.attempt);
       });
+    this.adopt?.(current.write);
     return current.write;
   }
 
