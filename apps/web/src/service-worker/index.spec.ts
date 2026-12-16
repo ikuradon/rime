@@ -63,6 +63,41 @@ class FakeChannel {
   }
 }
 
+/** B1: a test can slow down one Cache Storage read of the notification journal. */
+let matchDelay: (url: string) => Promise<void> = () => Promise.resolve();
+
+/** Delay the first journal read whose URL ends with `suffix` by `ms`, and tell when it started and settled. */
+function delayFirst(suffix: string, ms: number): { started?: number; settled?: number } {
+  const times: { started?: number; settled?: number } = {};
+  matchDelay = async (url) => {
+    if (times.started !== undefined || !url.endsWith(suffix)) return;
+    times.started = Date.now();
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+    times.settled = Date.now();
+  };
+  return times;
+}
+
+/** The databases of the ring writes (readwrites on `worker_diagnostics`) started from now on. */
+function spyRingWrites(): string[] {
+  const writes: string[] = [];
+  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
+  const original = IDBDatabase.prototype.transaction;
+  vi.spyOn(IDBDatabase.prototype, "transaction").mockImplementation(function (
+    this: IDBDatabase,
+    stores,
+    mode,
+    options,
+  ) {
+    const names = typeof stores === "string" ? [stores] : [...stores];
+    if (mode === "readwrite" && names.includes(STORES.workerDiagnostics)) writes.push(this.name);
+    return original.call(this, stores, mode, options);
+  });
+  return writes;
+}
+
 /** 試験が self から消す機能（なければ全部そろっている）。 */
 let removed: Record<string, unknown> = {};
 
@@ -101,7 +136,10 @@ function install(): void {
       open: () =>
         Promise.resolve({
           keys: () => Promise.resolve([...cached.keys()].map((url) => new Request(url))),
-          match: (url: string) => Promise.resolve(cached.get(url)?.clone()),
+          match: async (url: string) => {
+            await matchDelay(url);
+            return cached.get(url)?.clone();
+          },
           put: (url: string, response: Response) => {
             cached.set(url, response);
             return Promise.resolve();
@@ -150,6 +188,13 @@ function dispatch(type: string, event: Record<string, unknown>): Promise<unknown
 
 const pushEvent = (data: unknown) => ({ data: { json: () => data } });
 
+/** The ring without the rows every SW event adds (`sw-event-start`/`sw-event-end`, B1). */
+async function ring(db = new Connection()) {
+  return (await new WorkerDiagnostics(db).read()).filter(
+    ({ event }) => event !== "sw-event-start" && event !== "sw-event-end",
+  );
+}
+
 beforeEach(async () => {
   listeners.clear();
   shown.length = 0;
@@ -163,6 +208,7 @@ beforeEach(async () => {
   opener = () => Promise.resolve(null);
   openShared.mockClear();
   removed = {};
+  matchDelay = () => Promise.resolve();
   vi.resetModules();
   install();
   await import("./index.ts");
@@ -209,7 +255,7 @@ describe("service worker wiring", () => {
       await Promise.all(dispatch("push", pushEvent(probe)));
       expect(shown).toHaveLength(1);
       expect(shown[0]?.options).toMatchObject({ tag: UPDATE_TAG, body: NOTICE_UPDATE });
-      expect(await new WorkerDiagnostics(new Connection()).read()).not.toContainEqual(
+      expect(await ring()).not.toContainEqual(
         expect.objectContaining({ attempt: probe.reservation_id }),
       );
     },
@@ -230,7 +276,7 @@ describe("service worker wiring", () => {
     await Promise.all(dispatch("notificationclick", { notification: { ...shown[0], close } }));
     expect(close).toHaveBeenCalledOnce();
     expect(opened).toEqual(["https://rime.example/diagnostics?tap=1"]);
-    const records = await new WorkerDiagnostics(new Connection()).read();
+    const records = await ring();
     const windowCounts = {
       attempt: probe.reservation_id,
       notice: "probe",
@@ -276,7 +322,7 @@ describe("service worker wiring", () => {
         options: { navigate: "https://rime.example" + path },
       },
     ]);
-    expect(await new WorkerDiagnostics(new Connection()).read()).toContainEqual(
+    expect(await ring()).toContainEqual(
       expect.objectContaining({ event: "probe-received", probeVariant: variant }),
     );
   });
@@ -293,7 +339,7 @@ describe("service worker wiring", () => {
     vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
     await Promise.all(dispatch("push", event));
     expect(shown).toEqual([{ title: v7Title, options: { navigate: v7Navigate } }]);
-    const records = await new WorkerDiagnostics(new Connection()).read();
+    const records = await ring();
     expect(records).toContainEqual(
       expect.objectContaining({
         event: "push-windows",
@@ -348,9 +394,7 @@ describe("service worker wiring", () => {
         },
       },
     ]);
-    expect(
-      (await new WorkerDiagnostics(new Connection()).read()).map(({ event }) => event),
-    ).toEqual(["probe-declarative-fallback"]);
+    expect((await ring()).map(({ event }) => event)).toEqual(["probe-declarative-fallback"]);
   });
 
   it("records a V6 click on browsers that dispatch it without masking the direct navigation result", async () => {
@@ -358,7 +402,7 @@ describe("service worker wiring", () => {
     const title = `Rime 試験通知 / v6 / ${probe.reservation_id}`;
     await Promise.all(dispatch("notificationclick", { notification: { title, close: () => {} } }));
     expect(opened).toEqual([]);
-    expect(await new WorkerDiagnostics(new Connection()).read()).toEqual([
+    expect(await ring()).toEqual([
       expect.objectContaining({
         event: "click",
         attempt: probe.reservation_id,
@@ -381,7 +425,8 @@ describe("service worker wiring", () => {
     expect(dispatch("message", { isTrusted: false, data: CLEANUP_NOTIFICATIONS })).toEqual([]);
     expect(dispatch("message", { isTrusted: true, data: "other" })).toEqual([]);
     const pending = dispatch("message", { isTrusted: true, data: CLEANUP_NOTIFICATIONS });
-    expect(pending).toHaveLength(1);
+    // The cleanup, and the end of the event's scope (B1).
+    expect(pending).toHaveLength(2);
     await Promise.all(pending);
     expect(hasCache).toHaveBeenCalledOnce();
   });
@@ -574,7 +619,7 @@ describe("service worker wiring", () => {
     );
     const db = new Connection();
     try {
-      const diagnostics = await new WorkerDiagnostics(db).read();
+      const diagnostics = await ring(db);
       expect(diagnostics[0]).toMatchObject({ event: "push-received", job: jobId });
       expect(diagnostics).toEqual(
         expect.arrayContaining([
@@ -631,7 +676,7 @@ const click = () =>
 async function rows() {
   const db = new Connection();
   try {
-    return await new WorkerDiagnostics(db).read();
+    return await ring(db);
   } finally {
     db.close();
   }
@@ -681,6 +726,46 @@ describe("push-done (B1 diagnostics)", () => {
       expect(saved.at(-1)?.event).toBe("push-done");
     },
   );
+});
+
+describe("SW event lifetime (B1, t442 option 2)", () => {
+  const jobPush = { type: "job", job_id: jobId, account_id: accountId, deadline: 4102444800 };
+
+  it("a push's event stays open until a notification journal call that outlived its 100 ms has settled", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const slow = delayFirst(`/job/${encodeURIComponent(jobTag(accountId, jobId))}`, 300);
+    await Promise.all(dispatch("push", pushEvent(jobPush)));
+    const ended = Date.now();
+    // The push gave up on the call after 100 ms and showed the common notice, but kept the call in its event.
+    expect(slow.started).toBeDefined();
+    expect(shown.at(-1)?.options.tag).toBe(UPDATE_TAG);
+    expect(ended).toBeGreaterThanOrEqual(Number(slow.settled));
+  });
+
+  it("a push writes all its rows in one transaction of the diagnostics database, and none in the main database", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const ringWrites = spyRingWrites();
+    await Promise.all(dispatch("push", pushEvent(jobPush)));
+    expect(ringWrites).toEqual(["rime-diagnostics"]);
+    const saved = await new WorkerDiagnostics(new Connection()).read();
+    expect(saved.length).toBeGreaterThan(5);
+    expect(saved.at(0)).toMatchObject({ event: "sw-event-start", swEvent: "push" });
+    expect(saved.at(-2)?.event).toBe("push-done");
+    expect(saved.at(-1)).toMatchObject({
+      event: "sw-event-end",
+      swEvent: "push",
+      result: "ok",
+      pending: 0,
+      run: saved.at(0)?.run,
+      attempt: saved.at(0)?.attempt,
+      count: expect.any(Number),
+      durationMs: expect.any(Number),
+    });
+  });
 });
 
 describe("SW run ID (R1d-2 diagnostics)", () => {

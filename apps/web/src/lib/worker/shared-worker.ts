@@ -52,6 +52,12 @@ const COMMON_ATTEMPTS = 3;
 const commonDisplaySuperseded = new Error("common_display_superseded");
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
+/**
+ * B1: how long a job waits for its fence release (a readwrite of the main database, `job-writer.ts`) after its work
+ * is done. The release has its own 2 s signal, but a queued transaction in WebKit ignores it.
+ */
+const FENCE_RELEASE_WAIT_MS = 2_500;
+const releasePending = Symbol("release-pending");
 const REPLACEMENT_TAG = /^rime-job:([0-9a-f]{64}):([0-9a-f]{64})$/u;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
 type Displayed = Awaited<ReturnType<NotificationCleanup["current"]>>;
@@ -116,6 +122,13 @@ interface SharedWorkerOptions {
     job: string,
     details?: Pick<DiagnosticFields, "fence" | "result"> & { attempt?: string; count?: number },
   ): void;
+  /**
+   * B1 (t442 option 2): keep work that a race stopped waiting for inside the current SW event (and the next one if
+   * none is in flight), so no transaction it opens or queues is left behind when the event ends.
+   */
+  adopt?(pending: Promise<unknown>): void;
+  /** B1: whether an event of this SW global is in flight. Without one, no new journal transaction starts. */
+  live?(): boolean;
 }
 
 export class SharedWorker {
@@ -359,7 +372,9 @@ export class SharedWorker {
     }
   }
 
+  /** Stop waiting for `action` after `ms`. The event keeps it (`adopt`): it may still use storage. */
   private async within<T>(action: Promise<T>, ms: number): Promise<T | null> {
+    this.options.adopt?.(action);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
@@ -521,10 +536,16 @@ export class SharedWorker {
     return entry?.instance === instance || entry?.previous === instance;
   }
 
+  /**
+   * A notification journal call, waited for at most `NOTIFICATION_STORAGE_MS` (then `null`, as unavailable). Its
+   * transaction is asked to abort, and the event keeps the call (`adopt`): in WebKit a queued transaction does not
+   * abort until it runs. With no event in flight, nothing starts (the next scan recovers the journal).
+   */
   private async withNotificationStorage<T>(
     action: (signal: AbortSignal) => Promise<T>,
     trace?: (event: "notice-storage-timeout" | "notice-storage-failed") => void,
   ): Promise<T | null> {
+    if (this.options.live?.() === false) return null;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>((resolve) => {
@@ -535,7 +556,9 @@ export class SharedWorker {
       }, NOTIFICATION_STORAGE_MS);
     });
     try {
-      return await Promise.race([action(controller.signal), timeout]);
+      const call = action(controller.signal);
+      this.options.adopt?.(call);
+      return await Promise.race([call, timeout]);
     } catch {
       trace?.("notice-storage-failed");
       return null;
@@ -679,8 +702,7 @@ export class SharedWorker {
           await new Promise<void>((resolve) => {
             setTimeout(resolve, PUSH_LOCK_DELAY_MS);
           });
-        const acquired = await withJobWriter(this.options.locks, account, job, async (writer) => {
-          if (writer === null) return false;
+        const acquired = await this.withJob(account, job, async (writer) => {
           await this.bounded(async (session, signal) => {
             if (session.account !== account) return;
             if (session.writer === undefined) {
@@ -701,11 +723,16 @@ export class SharedWorker {
                 : signal;
             await this.process(session, outcome, scoped, delivery);
           }, writer);
-          return true;
         });
         if (acquired) return;
       }
       // oxlint-enable eslint/no-await-in-loop
+      // B1 (t442 option 6): another SW global holds this job's lock (it may be frozen inside the job).
+      this.options.diagnostic?.(
+        "job-lock-busy",
+        job,
+        delivery === undefined ? {} : { attempt: delivery.instance },
+      );
     } catch (error) {
       if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
       else {
@@ -715,6 +742,51 @@ export class SharedWorker {
         if (mismatch) await this.showRulesUpdate(job, delivery);
       }
     }
+  }
+
+  /**
+   * Run `work` with the job's Writer: `false` if another holder has the lock. Once `work` is done, the lock's own
+   * fence release (a readwrite of the main database) is waited for at most `FENCE_RELEASE_WAIT_MS`; after that the
+   * event keeps it (`adopt`) and the job goes on. A failure of `work` is still thrown.
+   */
+  private async withJob(
+    account: string,
+    job: string,
+    work: (writer: JobWriter) => Promise<void>,
+  ): Promise<boolean> {
+    const done = Promise.withResolvers<void>();
+    let failure: { error: unknown } | undefined;
+    const held = withJobWriter(this.options.locks, account, job, async (writer) => {
+      if (writer === null) return false;
+      try {
+        await work(writer);
+      } catch (error) {
+        failure = { error };
+        throw error;
+      } finally {
+        done.resolve();
+      }
+      return true;
+    });
+    this.options.adopt?.(held);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const released = done.promise.then(
+      () =>
+        new Promise<typeof releasePending>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(releasePending);
+          }, FENCE_RELEASE_WAIT_MS);
+        }),
+    );
+    try {
+      const result = await Promise.race([held, released]);
+      if (result !== releasePending) return result;
+    } finally {
+      clearTimeout(timer);
+    }
+    this.options.diagnostic?.("job-release-pending", job);
+    if (failure !== undefined) throw failure.error;
+    return true;
   }
 
   private async showRulesUpdate(job: string, delivery?: Delivery): Promise<void> {
@@ -1169,7 +1241,7 @@ export class SharedWorker {
       );
     if (reserved !== true) {
       if (reserved === null)
-        void reservation.then((saved) => (saved ? finish(false) : null)).catch(() => {});
+        this.options.adopt?.(reservation.then((saved) => (saved ? finish(false) : null)));
       return false;
     }
     let issued = false;
@@ -1275,6 +1347,8 @@ export class SharedWorker {
       clearTimeout(timer);
       controller.abort();
       tenure.end();
+      // Past the cutoff the work may still be writing: the event keeps it.
+      this.options.adopt?.(work);
     }
   }
 }

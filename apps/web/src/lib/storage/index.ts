@@ -191,3 +191,4 @@ export {
   stallRow,
   type StallJournalEntry,
 } from "./stall-journal.ts";
+export { transactionCensus, type TransactionCensus } from "./transaction-census.ts";

@@ -32,6 +32,8 @@ import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-r
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { Connection } from "../lib/storage/connection.ts";
+import { DB_NAME, transactionCensus } from "../lib/storage/index.ts";
+import { EventScopes, type EventScope } from "../lib/worker/event-scope.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
@@ -72,6 +74,11 @@ export function start(): void {
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   const observer = createWorkerObserver();
   const diagnostics = observer.diagnostics(db);
+  // B1 (t442 option 2): each event that touches storage runs in a scope. The scope keeps the event alive until its
+  // work and the work handed over with `adopt` have settled, then writes the event's diagnostics rows (one
+  // transaction of the diagnostics database). Between events this global starts no storage work.
+  const census = transactionCensus();
+  const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME });
   const notifier = new NotificationCleanup(
     self.registration,
     self.caches,
@@ -102,10 +109,7 @@ export function start(): void {
       });
     },
   );
-  const collect = async () => {
-    await notifier.collect().catch(() => {});
-    if (jobProtocol === 2) await diagnostics.persist();
-  };
+  const collect = () => notifier.collect().catch(() => {});
 
   // 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。
   const clock = new ServerClock();
@@ -204,6 +208,8 @@ export function start(): void {
           diagnostic: (event, job, details) => {
             diagnostics.local(event, { ...details, job, ...(event === "pending" && { run }) });
           },
+          adopt: scopes.adopt,
+          live: scopes.live,
         })
       : undefined;
 
@@ -222,7 +228,7 @@ export function start(): void {
     try {
       await work;
     } finally {
-      await Promise.all([sweep(), diagnostics.persist()]);
+      await sweep();
     }
   }
 
@@ -243,8 +249,13 @@ export function start(): void {
   });
 
   self.addEventListener("activate", (event) => {
-    event.waitUntil(self.clients.claim());
-    if (shared !== undefined) event.waitUntil(collectShared());
+    const scope = scopes.open(event, "activate");
+    try {
+      scope.waitUntil(self.clients.claim());
+      if (shared !== undefined) scope.waitUntil(collectShared());
+    } finally {
+      scope.close();
+    }
   });
 
   function payload(event: PushEvent): unknown {
@@ -255,24 +266,15 @@ export function start(): void {
     }
   }
 
-  async function finishDiagnostics(work: Promise<unknown>): Promise<void> {
-    try {
-      await work;
-    } finally {
-      await diagnostics.persist();
-    }
-  }
-
   /**
    * B1 diagnostics: a `push-done` row once the promises this listener registered through `lifetime` have settled
-   * (the push work, its observation, the shared sweep and the window trace, each with its ring flush). Keep-alives
-   * go to the event directly and are not waited for: the event may still be extended by them after the row, and a
-   * keep-alive registered by the handler while the listener runs is not covered either. `count` is this SW global's
-   * ring queue at that moment, which can include writes of other events. A missing row next to a stall points at
-   * this push. Probe-build probe pushes return before this.
+   * (the push work, its observation, the shared sweep and the window trace). Work handed over with `adopt` is
+   * waited for by the event's scope after this row (`sw-event-end` follows once it has settled). `count` is the
+   * number of transactions this SW global still has open in the main database at that moment. The rows are written
+   * at the end of the event. Probe-build probe pushes return before this.
    */
   function trackPush(
-    event: ExtendableEvent,
+    scope: EventScope,
     attempt: string,
     at: number,
   ): { lifetime: Pick<ExtendableEvent, "waitUntil">; done: () => void } {
@@ -280,21 +282,20 @@ export function start(): void {
     const lifetime = {
       waitUntil(promise: Promise<unknown>): void {
         pending.push(promise);
-        event.waitUntil(promise);
+        scope.waitUntil(promise);
       },
     };
     const done = (): void => {
-      event.waitUntil(
+      scope.waitUntil(
         (async () => {
           // Iterated now: only the promises registered so far.
           await Promise.allSettled(pending);
           diagnostics.local("push-done", {
             attempt,
-            count: diagnostics.pendingWrites(),
+            count: census?.open(DB_NAME) ?? 0,
             durationMs: Math.max(0, Date.now() - at),
             run,
           });
-          await diagnostics.persist();
         })(),
       );
     };
@@ -302,6 +303,15 @@ export function start(): void {
   }
 
   self.addEventListener("push", (event) => {
+    const scope = scopes.open(event, "push");
+    try {
+      push(event, scope);
+    } finally {
+      scope.close();
+    }
+  });
+
+  function push(event: PushEvent, scope: EventScope): void {
     const at = Date.now();
     const data = payload(event);
     if (RIME_NOTIFICATION_PROBE) {
@@ -319,14 +329,12 @@ export function start(): void {
           }
           await runProbe(self.registration, selected, origin, trace);
         };
-        event.waitUntil(finishDiagnostics(display()));
-        event.waitUntil(
-          finishDiagnostics(
-            traceWindows(self.clients, diagnostics, "push-windows", probe.reservation_id, {
-              notice: "probe",
-              run,
-            }),
-          ),
+        scope.waitUntil(display());
+        scope.waitUntil(
+          traceWindows(self.clients, diagnostics, "push-windows", probe.reservation_id, {
+            notice: "probe",
+            run,
+          }),
         );
         return;
       }
@@ -336,18 +344,17 @@ export function start(): void {
         diagnostics.local("probe-declarative-fallback");
         const { title, options } = updateNotice();
         const general = { ...options, navigate: origin + "/" };
-        event.waitUntil(
-          finishDiagnostics(self.registration.showNotification(title, general).catch(() => {})),
-        );
+        scope.waitUntil(self.registration.showNotification(title, general).catch(() => {}));
         return;
       }
     }
     observer.pushReceived(data);
     const message = parsePushMessage(data);
     const attempt = crypto.randomUUID();
-    const { lifetime, done: pushDone } = trackPush(event, attempt, at);
+    const { lifetime, done: pushDone } = trackPush(scope, attempt, at);
+    // Work that ends after the listener's own (a notice's cleanup) stays inside the event.
     const keepAlive = (pending: Promise<void>) => {
-      event.waitUntil(pending);
+      scopes.adopt(pending);
     };
     if (shared === undefined) {
       lifetime.waitUntil(observed(lifetime, handler.handle(data, keepAlive, attempt)));
@@ -371,16 +378,14 @@ export function start(): void {
       );
     }
     lifetime.waitUntil(
-      finishDiagnostics(
-        traceWindows(self.clients, diagnostics, "push-windows", attempt, {
-          ...(message?.type === "job" && { job: message.job_id }),
-          run,
-        }),
-      ),
+      traceWindows(self.clients, diagnostics, "push-windows", attempt, {
+        ...(message?.type === "job" && { job: message.job_id }),
+        run,
+      }),
     );
     lifetime.waitUntil(collect());
     pushDone();
-  });
+  }
 
   function sameOriginWindow(source: ExtendableMessageEvent["source"]): boolean {
     return (
@@ -393,8 +398,27 @@ export function start(): void {
 
   self.addEventListener("message", (event) => {
     if (!event.isTrusted) return;
+    // A scope only for a message that starts work (most messages start none).
+    let scope: EventScope | undefined;
+    const lifetime = {
+      waitUntil(promise: Promise<unknown>): void {
+        scope ??= scopes.open(event, "message");
+        scope.waitUntil(promise);
+      },
+    };
+    try {
+      handleMessage(event, lifetime);
+    } finally {
+      scope?.close();
+    }
+  });
+
+  function handleMessage(
+    event: ExtendableMessageEvent,
+    lifetime: Pick<ExtendableEvent, "waitUntil">,
+  ): void {
     if (event.data === CLEANUP_NOTIFICATIONS)
-      event.waitUntil(shared === undefined ? collect() : collectShared());
+      lifetime.waitUntil(shared === undefined ? collect() : collectShared());
     // 実行の場の ID の問い合わせ（R1d-2 の診断）。同じオリジンの窓からの、tick として有効な（account を含む）
     // メッセージに相乗りした nonce にだけ、その検証の後で MessagePort へ ID だけを返す。答えの失敗は tick に伝えない。
     const answer = (): void => {
@@ -422,67 +446,68 @@ export function start(): void {
     }
     const hint = sharedHint(event.data);
     if (hint?.type === "approval.tick") {
-      waitForShared(event, observed(event, shared.tick(hint.account)), collectShared);
+      waitForShared(lifetime, observed(lifetime, shared.tick(hint.account)), collectShared);
       answer();
     }
     if (hint?.type === "approval.resume")
       waitForShared(
-        event,
+        lifetime,
         observed(
-          event,
+          lifetime,
           shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)),
         ),
         collectShared,
       );
-  });
+  }
 
   self.addEventListener("notificationclick", (event) => {
-    // 通常・試験とも、ハンドラの先頭で実行の場の ID 付きの click を一行だけ書き、書き込みを waitUntil で保つ。
-    // 着地（focus・navigate・open）はこの書き込みの成否を待たない（R1d-2 の診断）。
+    const scope = scopes.open(event, "notificationclick");
+    try {
+      click(event, scope);
+    } finally {
+      scope.close();
+    }
+  });
+
+  function click(event: NotificationEvent, scope: EventScope): void {
+    // 通常・試験とも、ハンドラの先頭で実行の場の ID 付きの click を一行だけ記録する。B1: 行はイベントの終わりに
+    // まとめて書く（scope）。着地（focus・navigate・open）はこの書き込みの成否を待たない（R1d-2 の診断）。
     const probe = RIME_NOTIFICATION_PROBE ? probeFromTitle(event.notification.title) : null;
     const attempt = probe?.reservation_id ?? crypto.randomUUID();
     if (RIME_NOTIFICATION_PROBE && probe !== null)
       diagnostics.local("click", { attempt, probeVariant: probe.variant, run });
     else diagnostics.record("click", attempt, run);
-    event.waitUntil(diagnostics.persist());
     if (RIME_NOTIFICATION_PROBE && probe !== null) {
       const trace = probeTrace(diagnostics, probe);
-      event.waitUntil(
-        finishDiagnostics(
-          traceWindows(self.clients, diagnostics, "click-windows", probe.reservation_id, {
-            notice: "probe",
-            run,
-          }),
-        ),
+      scope.waitUntil(
+        traceWindows(self.clients, diagnostics, "click-windows", probe.reservation_id, {
+          notice: "probe",
+          run,
+        }),
       );
-      event.waitUntil(
-        finishDiagnostics(
-          notifier.dismiss(event.notification).catch(() => {
-            trace("click-dismiss-failed");
-          }),
-        ),
+      scope.waitUntil(
+        notifier.dismiss(event.notification).catch(() => {
+          trace("click-dismiss-failed");
+        }),
       );
       if (probe.variant !== "v6" && probe.variant !== "v6a" && probe.variant !== "v7") {
-        event.waitUntil(
-          finishDiagnostics(
-            openNotificationTarget(self.clients, self.location.origin, { url: probePath }, trace, {
-              localTrace: trace,
-            }).catch(() => {
-              trace("click-failed");
-            }),
-          ),
+        scope.waitUntil(
+          openNotificationTarget(self.clients, self.location.origin, { url: probePath }, trace, {
+            localTrace: trace,
+          }).catch(() => {
+            trace("click-failed");
+          }),
         );
       }
       return;
     }
     const local = shared !== undefined || RIME_NOTIFICATION_PROBE;
-    event.waitUntil(
+    scope.waitUntil(
       notifier.dismiss(event.notification).catch(() => {
         if (local) diagnostics.local("click-dismiss-failed", { attempt });
-        return diagnostics.persist();
       }),
     );
-    event.waitUntil(collect());
+    scope.waitUntil(collect());
     const data: unknown = event.notification.data;
     const target =
       data !== null && typeof data === "object" && "url" in data
@@ -505,10 +530,8 @@ export function start(): void {
       ...(stamp !== null && { instance: stamp.instance }),
     };
     diagnostics.local("notification-tapped", { ...details, attempt: stamp?.attempt ?? attempt });
-    event.waitUntil(
-      finishDiagnostics(
-        traceWindows(self.clients, diagnostics, "click-windows", attempt, { ...details, run }),
-      ),
+    scope.waitUntil(
+      traceWindows(self.clients, diagnostics, "click-windows", attempt, { ...details, run }),
     );
     if (
       nativeTarget === origin + "/" ||
@@ -518,9 +541,9 @@ export function start(): void {
     )
       return;
     const query = target === null ? null : parseConfirmQuery(target.searchParams);
-    event.waitUntil(
+    scope.waitUntil(
       observed(
-        event,
+        scope,
         openNotificationTarget(
           self.clients,
           self.location.origin,
@@ -544,18 +567,16 @@ export function start(): void {
               },
             }),
           },
-        )
-          .catch(() => {
-            diagnostics.record("click-failed", attempt);
-          })
-          .then(() => diagnostics.persist()),
+        ).catch(() => {
+          diagnostics.record("click-failed", attempt);
+        }),
       ),
     );
     if (shared !== undefined && query !== null)
       waitForShared(
-        event,
+        scope,
         observed(
-          event,
+          scope,
           shared.resume(query.accountId, query.jobId).catch((error: unknown) => {
             diagnostics.local("click-resume-failed", { attempt, job: query.jobId });
             observer.report("approval.resume", error);
@@ -563,5 +584,5 @@ export function start(): void {
         ),
         collectShared,
       );
-  });
+  }
 }

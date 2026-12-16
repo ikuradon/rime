@@ -129,6 +129,14 @@ const localEvents = [
   "storage-stalled",
   "push-done",
   "storage-lost",
+  // B1 (t442 options 2, 5, 6 and the section 8 device check): each SW event's start and end (with its settled and
+  // still-open transactions), a job whose lock another SW global holds, a job whose fence release did not settle in
+  // time, and the page's probe of the main database on the confirmation page.
+  "sw-event-start",
+  "sw-event-end",
+  "job-lock-busy",
+  "job-release-pending",
+  "main-db-probe",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -163,6 +171,7 @@ const pageEvents = [
   "rules-mismatch",
   "storage-stalled",
   "storage-lost",
+  "main-db-probe",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
