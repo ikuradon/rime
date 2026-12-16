@@ -11,6 +11,7 @@
  */
 import type { JobOutcome } from "@rime/api-types";
 import { untrack } from "svelte";
+import { SvelteSet } from "svelte/reactivity";
 import { current } from "../signer/ledger.ts";
 import { connectSecretTag } from "../signer/connect-tag.ts";
 import type { Permissions } from "../policy/index.ts";
@@ -115,6 +116,12 @@ const session = $state<{
   outcome: ConnectOutcome | undefined;
   results: Record<string, OutboundStatus>;
 }>({ sending: false, outcome: undefined, results: {} });
+/**
+ * B1 (t443 rework 2): the accounts whose bunker URI Writer call has not settled. Shared by every `ConnectFlow` of the
+ * document (the home and the connected-app list each make one), so a second flow never starts a second call while
+ * the first is unsettled. The call is never cancelled; reloading the page clears this with it.
+ */
+const issuing = new SvelteSet<string>();
 /** 結果の持ち主のアカウント（同じものかを `===` で比べるので、proxy にしない）。 */
 let owner = $state.raw<Account>();
 /** 生きている `ConnectFlow` の数（ホーム・一覧のページ）。 */
@@ -153,8 +160,6 @@ export class ConnectFlow {
   error = $state("");
   /** この部品の中の、bunker URI の作成・接続一覧の照会の間。 */
   #busy = $state(false);
-  /** B1 (t443): a bunker URI's Writer call has not settled (at most one at a time; it is never cancelled). */
-  #issuing = $state(false);
   pasted = $state("");
   scanning = $state(false);
   // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
@@ -253,9 +258,10 @@ export class ConnectFlow {
     return this.#busy || session.sending;
   }
 
-  /** B1 (t443): an earlier 「URI を作る」 has not finished; no second one starts until it has. */
+  /** B1 (t443): an earlier 「URI を作る」 of this account (from any flow) has not finished; none starts until it has. */
   get bunkerPending(): boolean {
-    return this.#issuing;
+    const account = app.account;
+    return account !== undefined && issuing.has(account.accountId);
   }
 
   /** 送信の結果（版 1）。閉じたあとはページに出る。 */
@@ -378,16 +384,16 @@ export class ConnectFlow {
    * B1 (t442 option 5, t443): the bunker secret is a Writer-owned readwrite of the permission log, which can wait
    * forever (behind a stuck transaction of another client, the Writer lock or the network). The button stays busy at
    * most `BUNKER_URI_MS`; then the flow stops waiting (it never cancels the Writer call) and the sheet says only that
-   * the URI has not been made yet (`bunkerPending`). Until that call settles no second one starts, so two secrets are
-   * never issued at once. A late result is shown only for the same attempt, the same open sheet (closing it starts a
+   * the URI has not been made yet (`bunkerPending`). Until that call settles no second one starts for the account, from
+   * this flow or any other (`issuing`), so two secrets are never issued at once. A late result is shown only for the same attempt, the same open sheet (closing it starts a
    * new attempt) and the same account; it never clears or replaces an error of a later action.
    */
   async makeBunker(): Promise<void> {
     const account = app.account;
-    if (account === undefined || this.busy || this.#issuing) return;
+    if (account === undefined || this.busy || issuing.has(account.accountId)) return;
     const run = (this.#bunkerRun += 1);
     this.#busy = true;
-    this.#issuing = true;
+    issuing.add(account.accountId);
     this.#clearErrors();
     this.bunker = "";
     const stillAsked = (): boolean => run === this.#bunkerRun && app.account === account;
@@ -406,7 +412,7 @@ export class ConnectFlow {
       } catch (cause) {
         return { cause };
       } finally {
-        this.#issuing = false;
+        issuing.delete(account.accountId);
       }
     })();
     try {

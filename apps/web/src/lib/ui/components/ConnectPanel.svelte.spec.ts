@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../app.svelte.ts", () => ({
-  app: { phase: "ready", account: { api: { now: () => 200, protocol: 1 } } },
+  app: { phase: "ready", account: { accountId: "aa", api: { now: () => 200, protocol: 1 } } },
 }));
 vi.mock("../signer.ts", () => ({
   pageSigner: () => ({
@@ -233,3 +233,44 @@ test("a late bunker URI is not shown once the account has changed", async () => 
     app.account = before;
   }
 }, 12_000);
+
+/** Another page's flow in the same document (the home and the connected-app list each make one). */
+function secondFlow(): { other: ConnectFlow; stop: () => void } {
+  const made: ConnectFlow[] = [];
+  const stop = $effect.root(() => {
+    made.push(createConnectFlow());
+  });
+  const [other] = made;
+  if (other === undefined) throw new Error("no second flow");
+  return { other, stop };
+}
+
+// B1 (t443 rework 2): the outstanding issuance belongs to the account, not to one flow: the home and the connected-app
+// list each make a flow, and the second never starts a second bunker secret while the first call is unsettled.
+test("a second flow (another page) starts no bunker URI while the first flow's call is unsettled", async () => {
+  const pending = Promise.withResolvers<string>();
+  mocks.createBunkerUri.mockReturnValue(pending.promise);
+  const { other, stop: stopOther } = secondFlow();
+  try {
+    const first = flow.makeBunker();
+    render(ConnectPanel, { flow: other, controller });
+    const make = screen.getByRole<HTMLButtonElement>("button", { name: "bunker URI を作る" });
+    expect(other.bunkerPending).toBe(true);
+    expect(make.disabled).toBe(true);
+    expect(screen.getByTestId("bunker-pending").textContent).toBe(BUNKER_PENDING_NOTICE);
+    await other.makeBunker();
+    await fireEvent.click(make);
+    expect(mocks.createBunkerUri).toHaveBeenCalledOnce();
+
+    pending.resolve("bunker://first?secret=first");
+    await first;
+    await waitFor(() => {
+      expect(make.disabled).toBe(false);
+    });
+    expect(screen.queryByTestId("bunker-pending")).toBeNull();
+    expect(flow.bunker).toBe("bunker://first?secret=first");
+    expect(other.bunker).toBe("");
+  } finally {
+    stopOther();
+  }
+});
