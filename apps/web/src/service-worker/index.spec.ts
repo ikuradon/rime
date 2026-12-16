@@ -745,6 +745,27 @@ describe("SW event lifetime (B1, t442 option 2)", () => {
     expect(ended).toBeGreaterThanOrEqual(Number(slow.settled));
   });
 
+  // t450: iOS may end the SW while the push is still held; push-received and the start row are on disk by then.
+  it("a push whose own work does not settle has its start row and push-received on disk while it is held", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const session = Promise.withResolvers<null>();
+    openShared.mockReturnValueOnce(session.promise);
+    const waits = dispatch("push", pushEvent(jobPush));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 3600);
+    });
+    expect(await new WorkerDiagnostics(new Connection()).read()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ event: "sw-event-start", swEvent: "push" }),
+        expect.objectContaining({ event: "push-received", job: jobId }),
+      ]),
+    );
+    session.resolve(null);
+    await Promise.all(waits);
+  }, 15_000);
+
   it("a push writes all its rows in one transaction of the diagnostics database, and none in the main database", async () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
     vi.resetModules();

@@ -14,6 +14,12 @@ export interface TransactionCensus {
   open(name: string): number;
   /** Settles once no transaction of this realm is open in the database `name` (at once if none is). */
   idle(name: string): Promise<void>;
+  /**
+   * Since when (ms since the epoch) the oldest transaction of this realm in `name` has been stuck for at least `ms`:
+   * a readwrite counted from its start, a readonly from its last request's success (a readonly that progresses is
+   * not stuck). `undefined` when none is.
+   */
+  heldSince(name: string, ms: number): number | undefined;
 }
 
 const marker = Symbol.for("rime.transaction-census");
@@ -24,33 +30,49 @@ interface State extends TransactionCensus {
 
 function createState(): State {
   let settled = 0;
-  const open = new Map<string, number>();
+  /** The transactions still open (or queued), by database: their start, and when they last made progress. */
+  const open = new Map<string, Set<{ since: number; progress: number }>>();
   const waiters = new Map<string, (() => void)[]>();
   return {
     settled: () => settled,
-    open: (name) => open.get(name) ?? 0,
+    open: (name) => open.get(name)?.size ?? 0,
+    heldSince(name, ms) {
+      const now = Date.now();
+      let oldest: number | undefined;
+      for (const { since, progress } of open.get(name) ?? [])
+        if (now - progress >= ms && (oldest === undefined || since < oldest)) oldest = since;
+      return oldest;
+    },
     idle(name) {
-      if ((open.get(name) ?? 0) === 0) return Promise.resolve();
+      if ((open.get(name)?.size ?? 0) === 0) return Promise.resolve();
       const { promise, resolve } = Promise.withResolvers<void>();
       waiters.set(name, [...(waiters.get(name) ?? []), resolve]);
       return promise;
     },
     started(database, transaction) {
       const { name } = database;
-      open.set(name, (open.get(name) ?? 0) + 1);
-      let done = false;
+      const now = Date.now();
+      const entry = { since: now, progress: now };
+      const entries = open.get(name) ?? new Set();
+      open.set(name, entries.add(entry));
       const end = (): void => {
-        if (done) return;
-        done = true;
+        if (!entries.delete(entry)) return;
         settled += 1;
-        const left = Math.max(0, (open.get(name) ?? 1) - 1);
-        open.set(name, left);
-        if (left > 0) return;
+        if (entries.size > 0) return;
         for (const resolve of waiters.get(name) ?? []) resolve();
         waiters.delete(name);
       };
       transaction.addEventListener("complete", end);
       transaction.addEventListener("abort", end);
+      // A request's success reaches its transaction only in the capture phase.
+      if (transaction.mode === "readonly")
+        transaction.addEventListener(
+          "success",
+          () => {
+            entry.progress = Date.now();
+          },
+          true,
+        );
     },
   };
 }

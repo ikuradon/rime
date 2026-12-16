@@ -236,6 +236,7 @@ type LocalDetails = DiagnosticFields & {
 export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   private readonly ring: Connection;
   private readonly queue: RingQueue;
+  private keeps: ((row: Diagnostic) => boolean) | undefined;
   constructor(
     db: Connection,
     private readonly mode?: Mode,
@@ -245,6 +246,11 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     this.queue = ringQueue(this.ring, mode === "worker" ? "worker" : "page", (work) =>
       this.bounded("diagnostics-write", work),
     );
+  }
+
+  /** SW: only the rows `keeps` accepts are buffered (the event scope leaves repeats out during a hold). */
+  keepWhen(keeps: (row: Diagnostic) => boolean): void {
+    this.keeps = keeps;
   }
 
   /** `run` is the random ID of the SW global that writes the row (R1d-2). */
@@ -319,6 +325,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe)
       return Promise.resolve("refused");
+    if (this.keeps?.(entry) === false) return Promise.resolve("refused");
     return this.queue.add(entry);
   }
 

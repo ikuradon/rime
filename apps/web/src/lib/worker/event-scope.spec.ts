@@ -280,7 +280,8 @@ test("own work past the bound that then queues a main-database write keeps the e
 });
 
 // t443 rework 2 (t447 device note): a held global keeps getting events (a page's tick every 5 s). Their rows are
-// folded into one row, so the rows of the event that started the hold stay in the 128-row ring.
+// folded into one row, so the rows of the event that started the hold stay in the 128-row ring. t450: held means
+// a main-database transaction stuck for `holdMs`, and the row names the oldest event in flight.
 test("events that open while an earlier one is held write one held row, and the released row counts them", async () => {
   const db = tab(freshFactory());
   const raw = await rawDb(db);
@@ -288,7 +289,14 @@ test("events that open while an earlier one is held write one held row, and the 
   try {
     const census = transactionCensus();
     const diagnostics = new WorkerDiagnostics(db, "worker");
-    const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME, drainMs: 100 });
+    const scopes = new EventScopes({
+      run,
+      diagnostics,
+      census,
+      database: DB_NAME,
+      drainMs: 100,
+      holdMs: 100,
+    });
     const first = extendable();
     const push = scopes.open(first.event, "push");
     // The push's own work queues a main-database write and ends; the write stays queued behind the holder.
@@ -311,7 +319,7 @@ test("events that open while an earlier one is held write one held row, and the 
     expect(rows.map(({ event, swEvent }) => [event, swEvent])).toEqual([
       ["sw-event-start", "push"],
       ["sw-event-end", "push"],
-      ["sw-event-held", "message"],
+      ["sw-event-held", "push"],
       ["sw-event-released", "push"],
     ]);
     expect(rows.at(-1)?.count).toBe(3);
