@@ -100,15 +100,19 @@ export interface DiagnosticFields {
   /** B1: transactions of this SW global still open in the main database when the row was written. */
   pending?: number;
   /**
-   * t480: the open main-database transactions behind `pending`, oldest first (`describePending`): `rw|ro`, the store
-   * names joined with `+`, the age in ms, and `rest=<n>` for those not listed. Code names and numbers only.
+   * t480: the open main-database transactions behind `pending`, oldest first (`describePending`): the operation's code
+   * name (`-` if none), `rw|ro`, the store names joined with `+`, the age in ms, and `rest=<n>` for those not listed.
+   * Code names and numbers only.
    */
   txs?: string;
 }
 
-/** `rw:meta+approval_mailbox:792870,ro:approval_mailbox:3100,rest=2` (at most the listed entries, then the rest). */
+/**
+ * `job-fence:rw:meta+approval_mailbox:792870,-:ro:approval_mailbox:3100,rest=2` (at most the listed entries, then the
+ * rest). The first part is a storage operation's code name (lower-case words joined by `-`), or `-` for none.
+ */
 function pendingList(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 1024) return false;
+  if (typeof value !== "string" || value.length > 1280) return false;
   const parts = value.split(",");
   const last = parts.at(-1);
   if (last?.startsWith("rest=") === true) {
@@ -119,9 +123,12 @@ function pendingList(value: unknown): value is string {
     parts.length > 0 &&
     parts.length <= PENDING_LIST_LIMIT &&
     parts.every((entry) => {
-      const [mode, stores, age, ...extra] = entry.split(":");
+      const [label, mode, stores, age, ...extra] = entry.split(":");
       return (
         extra.length === 0 &&
+        label !== undefined &&
+        /^(?:-|[a-z][a-z0-9]*(?:-[a-z0-9]+){0,5})$/u.test(label) &&
+        label.length <= 40 &&
         (mode === "rw" || mode === "ro") &&
         stores !== undefined &&
         (stores === "-" || stores.split("+").every((name) => storeNames.has(name))) &&

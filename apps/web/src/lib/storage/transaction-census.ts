@@ -9,11 +9,14 @@
  *
  * t480: for each open transaction it also keeps what the `transaction()` call said: the mode and the object store
  * names (never a key, id or value). `pending` lists them with their age, oldest first, so a hold names the scope that
- * is stuck. No operation label travels with a call: `runTransaction` and `db.ts` are inside the sync-rules
- * validation closure, so the store names are the only description the census has.
+ * is stuck. When the caller named the operation (`db.ts` passes its `write()` operation name through
+ * `runTransaction`), the entry has that label too; a transaction nobody named is unlabelled. The label only travels:
+ * `labelled` sets it for the one synchronous `transaction()` call and the census reads it there.
  */
 /** One transaction of this realm that is still open, as the `transaction()` call described it. */
 export interface PendingTransaction {
+  /** The storage operation that started it (a code name), when its caller named one. */
+  label?: string;
   mode: IDBTransactionMode;
   /** The object store names the call asked for, in the order it gave them. */
   stores: readonly string[];
@@ -55,9 +58,9 @@ export function pendingField(
 }
 
 /**
- * The open transactions of `name` as one bounded row value (t480), oldest first: `rw|ro:<stores joined by +>:<ageMs>`
- * entries joined by `,`, and `rest=<n>` last when more are open than listed. A transaction whose names could not be
- * read shows `-` for them. `undefined` when none is open or the census cannot say. Code names and numbers only.
+ * The open transactions of `name` as one bounded row value (t480), oldest first:
+ * `<label>:rw|ro:<stores joined by +>:<ageMs>` entries joined by `,`, and `rest=<n>` last when more are open than
+ * listed. `-` stands for an unnamed operation (unlabelled) and for store names that could not be read. `undefined` when none is open or the census cannot say. Code names and numbers only.
  */
 export function describePending(
   census: TransactionCensus | undefined,
@@ -71,8 +74,8 @@ export function describePending(
     if (transactions.length === 0) return undefined;
     return [
       ...transactions.map(
-        ({ mode, stores, ageMs }) =>
-          `${mode === "readwrite" ? "rw" : "ro"}:${stores.length === 0 ? "-" : stores.join("+")}:${Math.round(ageMs)}`,
+        ({ label, mode, stores, ageMs }) =>
+          `${label ?? "-"}:${mode === "readwrite" ? "rw" : "ro"}:${stores.length === 0 ? "-" : stores.join("+")}:${Math.round(ageMs)}`,
       ),
       ...(rest > 0 ? [`rest=${rest}`] : []),
     ].join(",");
@@ -89,10 +92,27 @@ interface State extends TransactionCensus {
 }
 
 interface Entry {
+  label?: string;
   since: number;
   progress: number;
   mode: IDBTransactionMode;
   stores: readonly string[];
+}
+
+/** The label of the `transaction()` call that is being made right now (set and cleared around that one call). */
+let calling: string | undefined;
+
+/**
+ * Runs `start` (a call of `db.transaction`) with `label` as the operation name the census records for it. Only the
+ * census's own bookkeeping reads the label: `start`'s result, its errors and its timing are those of `start`.
+ */
+export function labelled<T>(label: string | undefined, start: () => T): T {
+  calling = label;
+  try {
+    return start();
+  } finally {
+    calling = undefined;
+  }
 }
 
 /** The store names a `transaction()` call asked for: one name, or a list of them. */
@@ -113,11 +133,12 @@ function listPending(
 ): ReturnType<TransactionCensus["pending"]> {
   const now = Date.now();
   const all = [...entries];
-  const transactions = all.slice(0, Math.max(0, limit)).map(({ since, mode, stores }) => ({
-    mode,
-    stores,
-    ageMs: Math.max(0, now - since),
-  }));
+  const transactions = all.slice(0, Math.max(0, limit)).map((entry) => {
+    const { label, since, mode, stores } = entry;
+    const pending: PendingTransaction = { mode, stores, ageMs: Math.max(0, now - since) };
+    if (label !== undefined) pending.label = label;
+    return pending;
+  });
   return { transactions, rest: all.length - transactions.length };
 }
 
@@ -131,13 +152,14 @@ function newEntry(args: readonly unknown[]): Entry {
   };
 }
 
-/** Add the store names the call asked for; a failure leaves the transaction counted, with no names. */
-function namesOf(entry: Entry, args: readonly unknown[]): void {
-  try {
-    entry.stores = storeNames(args[0]);
-  } catch {
-    // Diagnostics only.
-  }
+/**
+ * Add what the call said about the transaction: its operation name and the store names it asked for. Called last,
+ * after the entry's end is listened for, so that a failure here (the caller's `started` catches it) can never leave
+ * the entry open. The entry then lacks the names.
+ */
+function describeEntry(entry: Entry, args: readonly unknown[], label: string | undefined): void {
+  if (label !== undefined) entry.label = label;
+  entry.stores = storeNames(args[0]);
 }
 
 function oldestStuck(entries: Iterable<Entry>, ms: number): number | undefined {
@@ -169,7 +191,6 @@ function createState(): State {
       const entry = newEntry(args);
       const entries = open.get(name) ?? new Set();
       open.set(name, entries.add(entry));
-      namesOf(entry, args);
       const end = (): void => {
         if (!entries.delete(entry)) return;
         settled += 1;
@@ -188,6 +209,8 @@ function createState(): State {
           },
           true,
         );
+      // Last: the entry is already listened for, so nothing here can leave it open.
+      describeEntry(entry, args, calling);
     },
   };
 }

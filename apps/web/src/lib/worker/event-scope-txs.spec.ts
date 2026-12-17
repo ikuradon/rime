@@ -1,5 +1,6 @@
 // t480: `sw-event-held` and `sw-event-end` name the main-database transactions that are still open.
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { write } from "../storage/db.ts";
 import { DB_NAME, STORES, transactionCensus } from "../storage/index.ts";
 import { freshFactory, rawDb, stallTransactions, tab } from "../storage/test-support.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
@@ -61,12 +62,12 @@ async function opened() {
     holdMs: 100,
     persistMs: 100,
   });
-  return { raw, stall, diagnostics, scopes };
+  return { db, raw, stall, diagnostics, scopes };
 }
 
 /** The age in ms the one entry of a `txs` value reports. */
 const ageOf = (txs: string | undefined): number => Number(String(txs).split(":").at(-1));
-const HELD = /^rw:meta\+worker_diagnostics:\d+$/u;
+const HELD = /^-:rw:meta\+worker_diagnostics:\d+$/u;
 
 test("the held row and the end row name the open transaction by mode, stores and age", async () => {
   const { raw, stall, diagnostics, scopes } = await opened();
@@ -113,10 +114,10 @@ test("the rows list at most five transactions, oldest first, and count the rest"
       expect(row?.pending).toBe(7);
       const entries = String(row?.txs).split(",");
       expect(entries).toHaveLength(6);
-      expect(entries[0]).toMatch(/^rw:meta\+worker_diagnostics:\d+$/u);
-      expect(entries.slice(1, 5).every((entry) => /^rw:worker_diagnostics:\d+$/u.test(entry))).toBe(
-        true,
-      );
+      expect(entries[0]).toMatch(/^-:rw:meta\+worker_diagnostics:\d+$/u);
+      expect(
+        entries.slice(1, 5).every((entry) => /^-:rw:worker_diagnostics:\d+$/u.test(entry)),
+      ).toBe(true);
       expect(entries[5]).toBe("rest=2");
       expect(row?.txs?.length).toBeLessThan(1024);
     }
@@ -141,3 +142,28 @@ test("an event that leaves nothing open writes no txs", async () => {
     stall.restore();
   }
 });
+
+test("the rows carry the operation name of a held write first, and `-` for one nobody named", async () => {
+  const { db, raw, stall, diagnostics, scopes } = await opened();
+  try {
+    void write(db, "job-fence", undefined, () => {});
+    await sleep(20);
+    queue(raw, [STORES.workerDiagnostics]);
+    const fake = extendable();
+    scopes.open(fake.event, "push").close();
+    const ending = fake.end();
+    await sleep(400);
+    const rows = await diagnostics.read();
+    for (const event of ["sw-event-held", "sw-event-end"] as const) {
+      const row = rows.find((candidate) => candidate.event === event);
+      expect(row?.pending).toBe(2);
+      expect(row?.txs).toMatch(
+        /^job-fence:rw:meta\+device_accounts\+device_keys\+permission_log:\d+,-:rw:worker_diagnostics:\d+$/u,
+      );
+    }
+    stall.release();
+    await ending;
+  } finally {
+    stall.restore();
+  }
+}, 10_000);

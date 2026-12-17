@@ -55,7 +55,7 @@ test("the default build folds the records and has no probe controls in the sheet
 
 test("a held-event row shows the transactions it names, in the page and in the copy text", async () => {
   const db = new Connection();
-  const txs = "rw:meta+approval_mailbox:792870,ro:approval_mailbox:3100,rest=2";
+  const txs = "job-fence:rw:meta+approval_mailbox:792870,-:ro:approval_mailbox:3100,rest=2";
   try {
     const diagnostics = new WorkerDiagnostics(db);
     diagnostics.local("approval-landed", { job: "c".repeat(64), txs });

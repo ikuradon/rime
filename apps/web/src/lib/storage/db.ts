@@ -200,6 +200,7 @@ function writeOwned<T>(
         });
       },
       signal,
+      operation,
     );
     state.current = next;
     checkWriter(state);
@@ -260,6 +261,7 @@ export function write<T>(
       body(tx, done, fail, disallowCurrentChange);
     },
     signal,
+    operation,
   );
 }
 

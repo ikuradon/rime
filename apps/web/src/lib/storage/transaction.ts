@@ -1,6 +1,7 @@
 import type { Connection } from "./connection.ts";
 import { connectionState } from "./connection-state.ts";
 import type { StoreName } from "./schema.ts";
+import { labelled } from "./transaction-census.ts";
 import { backingConnection, type Writer } from "./writer-source.ts";
 
 type Body<T> = (
@@ -28,6 +29,9 @@ function asError(error: unknown, fallback: string): Error {
  * A quota error at commit surfaces as the transaction's own
  * `QuotaExceededError` rejection. Readwrite transactions ask for strict
  * durability.
+ *
+ * `label` is the caller's name for the operation (a code name). It changes nothing here: the transaction census
+ * (`transaction-census.ts`) reads it while the transaction is started, to name the transaction in its diagnostics.
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
 export async function runTransaction<T>(
@@ -37,16 +41,18 @@ export async function runTransaction<T>(
   initial: T,
   body: Body<T>,
   signal?: AbortSignal,
+  label?: string,
 ): Promise<T> {
   const db = await open(source, signal);
   signal?.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     let tx: IDBTransaction;
     try {
-      tx =
+      tx = labelled(label, () =>
         mode === "readwrite"
           ? db.transaction([...stores], mode, { durability: "strict" })
-          : db.transaction([...stores], mode);
+          : db.transaction([...stores], mode),
+      );
     } catch (error) {
       reject(asError(error, "could not start a transaction"));
       return;

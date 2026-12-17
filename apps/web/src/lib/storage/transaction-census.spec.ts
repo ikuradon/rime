@@ -34,7 +34,7 @@ test("a held transaction is listed with its mode, its store names and its age", 
       { mode: "readwrite", stores: ["meta", "permission_log"] },
     ]);
     expect(transactions[0]?.ageMs).toBeGreaterThanOrEqual(50);
-    expect(describePending(census, DB_NAME)).toMatch(/^rw:meta\+permission_log:\d+$/u);
+    expect(describePending(census, DB_NAME)).toMatch(/^-:rw:meta\+permission_log:\d+$/u);
     // One name, and a read, are described too.
     raw.transaction(STORES.approvalMailbox, "readonly");
     expect(
@@ -64,7 +64,7 @@ test("the list is oldest first, at most the limit, and counts the rest", async (
     expect(ages).toEqual(ages.toSorted((a, b) => b - a));
     const text = String(describePending(census, DB_NAME));
     expect(text.split(",")).toHaveLength(6);
-    expect(text).toMatch(/^rw:meta:\d+(,rw:approval_mailbox:\d+){4},rest=2$/u);
+    expect(text).toMatch(/^-:rw:meta:\d+(,-:rw:approval_mailbox:\d+){4},rest=2$/u);
     expect(diagnosticFields({ txs: text })).toEqual({ txs: text });
   } finally {
     stall.restore();
@@ -88,7 +88,7 @@ test("a failure of the census's own bookkeeping does not change the transaction"
     expect(
       census.pending(DB_NAME, 5).transactions.map(({ mode, stores }) => ({ mode, stores })),
     ).toEqual([{ mode: "readwrite", stores: [] }]);
-    expect(describePending(census, DB_NAME)).toMatch(/^rw:-:\d+$/u);
+    expect(describePending(census, DB_NAME)).toMatch(/^-:rw:-:\d+$/u);
     // A census that cannot answer is no row value, never an error.
     expect(describePending(undefined, DB_NAME)).toBeUndefined();
     expect(
@@ -107,25 +107,72 @@ test("a failure of the census's own bookkeeping does not change the transaction"
   }
 });
 
+/** A list of store names that fails once it has been read `throwAfter` times, and counts the reads. */
+function listing(throwAfter: number) {
+  let reads = 0;
+  const names = [STORES.meta];
+  Object.defineProperty(names, Symbol.iterator, {
+    value() {
+      reads += 1;
+      if (reads > throwAfter) throw new Error("cannot list the names");
+      return Array.prototype.values.call(this);
+    },
+  });
+  return { names, reads: () => reads };
+}
+
+test("a transaction whose naming fails still leaves the census when it settles", async () => {
+  const raw = await rawDb(tab(freshFactory()));
+  // How often the database itself reads a list of store names, measured before the census wraps it.
+  const measured = listing(Infinity);
+  raw.transaction(measured.names, "readwrite");
+  const own = measured.reads();
+  const census = transactionCensus();
+  try {
+    // The database lists the names as it always did; only the census's own read fails.
+    const failing = listing(own);
+    const transaction = raw.transaction(failing.names, "readwrite");
+    expect(failing.reads()).toBe(own + 1);
+    expect(census?.open(DB_NAME)).toBe(1);
+    expect(census?.pending(DB_NAME, 5).transactions[0]?.stores).toEqual([]);
+    const settled = new Promise<void>((resolve) => {
+      transaction.addEventListener("complete", () => {
+        resolve();
+      });
+    });
+    await settled;
+    expect(census?.open(DB_NAME)).toBe(0);
+    // Nothing waits for it any more.
+    await expect(census?.idle(DB_NAME)).resolves.toBeUndefined();
+  } finally {
+    Reflect.deleteProperty(globalThis, Symbol.for("rime.transaction-census"));
+  }
+});
+
 test("a row keeps only code names and numbers in txs", () => {
-  const good = "rw:meta+approval_mailbox:792870,ro:approval_mailbox:3100,rest=2";
+  const good = "job-fence:rw:meta+approval_mailbox:792870,-:ro:approval_mailbox:3100,rest=2";
   expect(diagnosticFields({ txs: good })).toEqual({ txs: good });
-  expect(diagnosticFields({ txs: "ro:-:5" })).toEqual({ txs: "ro:-:5" });
+  expect(diagnosticFields({ txs: "-:ro:-:5" })).toEqual({ txs: "-:ro:-:5" });
   const url = "https://private.example/connect?token=hidden";
   for (const bad of [
     url,
-    "rw:secret_store:5",
-    "rw:meta:5:extra",
-    "rw:meta:-5",
-    "rw:meta:1.5",
-    "xx:meta:5",
+    "-:rw:secret_store:5",
+    "-:rw:meta:5:extra",
+    "-:rw:meta:-5",
+    "-:rw:meta:1.5",
+    "-:xx:meta:5",
+    "rw:meta:5",
+    "Job:rw:meta:5",
+    `${url}:rw:meta:5`,
+    "job_fence:rw:meta:5",
+    `${"a".repeat(41)}:rw:meta:5`,
     "rest=3",
-    "rw:meta:5,rest=0",
-    `${"rw:meta:5,".repeat(6)}rest=1`,
+    "-:rw:meta:5,rest=0",
+    `${"-:rw:meta:5,".repeat(6)}rest=1`,
     "",
   ])
     expect(diagnosticFields({ txs: bad })).toEqual({});
   // Five listed entries are the most a row may name.
-  const five = Array.from({ length: 5 }, () => "rw:meta:5").join(",");
+  const five = Array.from({ length: 5 }, () => "-:rw:meta:5").join(",");
   expect(diagnosticFields({ txs: five })).toEqual({ txs: five });
 });
