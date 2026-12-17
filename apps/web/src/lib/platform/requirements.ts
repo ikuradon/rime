@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- 機能の一覧（唯一の場所）と、それで決まる案内・Safari のタブで開ける画面を一か所に置く
 import { hasIndexedDb } from "../storage/connection.ts";
 
 /**
@@ -289,6 +290,17 @@ export function unsupportedReason(g: object): UnsupportedReason | null {
   return "version";
 }
 
+/**
+ * Safari のタブ（`unsupportedReason` が `"install"`）でも開ける画面。キットで復旧したタブ（端末 N）が、復旧・新しい
+ * キット・端末の管理だけを行う（docs/iphone-rime.md）。ほかの画面は追加の案内を出す。パスは完全一致で比べる。
+ */
+export const SAFARI_TAB_ROUTES: readonly string[] = ["/recover", "/devices"];
+
+/** `pathname` が Safari のタブでも開ける画面か（完全一致）。 */
+export function allowedInSafariTab(pathname: string): boolean {
+  return SAFARI_TAB_ROUTES.includes(pathname);
+}
+
 /** 利用者向けの文言（平易に。秘密・要求の中身は入れない）。 */
 export const INSTALL_TITLE = "ホーム画面に追加してから開いてください";
 export const INSTALL_BODY =
@@ -296,3 +308,6 @@ export const INSTALL_BODY =
 export const UNSUPPORTED_TITLE = "この iOS では使えません";
 export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safari ${MIN_IOS} 以降）が必要です。iOS が ${MIN_IOS} より前のときは、iOS を更新してください。${MIN_IOS} 以降のときは、Safari で開いて「ホーム画面に追加」したアイコンから開き直してください。`;
 export const UNSUPPORTED_NOTICE = `この iOS では使えません。iOS ${MIN_IOS} 以降に更新してください`;
+/** Safari のタブの「端末」の画面に出す案内（L73: 事実だけ。通知が届くとは言わない）。 */
+export const SAFARI_TAB_NOTICE =
+  "この Safari のタブでは、署名と通知は使えません。まだなら先に、キットのページの「復旧済みのブラウザで新しいキットを作成」で新しい復旧キットを作って保管してください。次にホーム画面の Rime を、この画面の「端末を追加する」で追加してください。ホーム画面の Rime が使えるようになったら、ホーム画面の Rime からこの端末を失効させてください。";

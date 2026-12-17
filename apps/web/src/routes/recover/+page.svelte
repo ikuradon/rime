@@ -29,6 +29,7 @@
   import { RepairUnconfirmed } from "../../lib/sync/repair-publish.ts";
   import { recheckRepair } from "../../lib/account/repair-recheck.ts";
   import { ApiFailure } from "../../lib/api/index.ts";
+  import { unsupportedReason } from "../../lib/platform/requirements.ts";
   import {
     REPAIR_DONE,
     REPAIR_OVERDUE,
@@ -39,6 +40,8 @@
     repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
 
+  /** Safari のタブ（ホーム画面に追加していない）。ホームの画面は開けないので、完了の後は「端末」へ案内する。 */
+  const tab = unsupportedReason(globalThis) === "install";
   let status = $state("");
   let error = $state("");
   let done = $state(false);
@@ -398,7 +401,11 @@
     <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
   {:else if done}
     <p class="success" role="status">このブラウザを復旧しました。</p>
-    <p><a class="button" href={resolve("/")}>Rime を開く</a></p>
+    {#if tab}
+      <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
+    {:else}
+      <p><a class="button" href={resolve("/")}>Rime を開く</a></p>
+    {/if}
   {:else if !busy}
     {#if needsKit}
       <p class="warning" role="status">

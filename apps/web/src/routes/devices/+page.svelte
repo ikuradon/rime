@@ -59,6 +59,7 @@
   import { parseLogBasis, verifyLogBasis } from "../../lib/sync/log-basis.ts";
   import type { Account } from "../../lib/ui/account-flow.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
+  import { SAFARI_TAB_NOTICE, unsupportedReason } from "../../lib/platform/requirements.ts";
 
   /**
    * 操作の結果の文の置き場所（docs/ui-sheets.md 4.1: 一か所だけ）。`add` は端末の追加（シートが開いていればシートの
@@ -70,6 +71,8 @@
   /** 閉じた後の読み直しの時間の上限（今の一覧の更新と同じ。`app.svelte.ts` の `DEVICE_REFRESH_TIMEOUT_MS`）。 */
   const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
+  /** Safari のタブ（ホーム画面に追加していない）で開いているか。 */
+  const safariTab = unsupportedReason(globalThis) === "install";
   let invite = $state("");
   let logBasis = $state("");
   let name = $state("");
@@ -740,6 +743,10 @@
   {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
+    {#if safariTab}
+      <!-- t460: キットで復旧した Safari のタブ（N）。署名と通知は使えないことと、次の手順だけを書く（L73）。 -->
+      <p class="notice" role="note">{SAFARI_TAB_NOTICE}</p>
+    {/if}
     <p class="lead">
       複数の画面でこの操作を一回ずつ進めるには、この版以降の画面だけを開いてください。以前の画面が開いている場合は閉じて、開き直してください。
     </p>

@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
+  reason: null as "install" | "version" | null,
 }));
 
 const kit = (state: "revocation_pending" | "active", at: number) => ({
@@ -52,6 +53,10 @@ vi.mock("../../lib/account/index.ts", () => ({
   pairingInvite: (uri: string, origin: string) => mocks.invite(uri, origin),
   transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
 }));
+vi.mock("../../lib/platform/requirements.ts", async (original) => ({
+  ...(await original<object>()),
+  unsupportedReason: () => mocks.reason,
+}));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
   addDevice: (...args: unknown[]) => mocks.addDevice(...args),
 }));
@@ -67,6 +72,7 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { SAFARI_TAB_NOTICE } = await import("../../lib/platform/requirements.ts");
 
 // UI-S4（docs/ui-sheets.md 1 章）: 端末の追加と、端末の詳細（失効・失効の取り消し）はシートに移った。試験は、
 // 一覧のボタンからシートを開いてから、今までと同じことを確かめる（jsdom の dialog は薄い差し替え）。
@@ -99,6 +105,7 @@ afterEach(() => {
   restoreDialog();
   document.body.removeAttribute("style");
   mocks.members = undefined;
+  mocks.reason = null;
   vi.clearAllMocks();
 });
 
@@ -341,4 +348,27 @@ test("hiding the page or pagehide stops every track and sends the user to the pa
     expect(camera.workers[1]?.terminated).toBe(1);
   });
   expect(camera.allStopped()).toBe(true);
+});
+
+// t460: キットで復旧した Safari のタブ（N）にだけ、署名と通知が使えないことと次の手順を出す（L73: 事実だけ）。
+test.each([
+  { reason: "install" as const, shown: true },
+  { reason: null, shown: false },
+])("the Safari tab notice is shown only in the tab (reason $reason)", async ({ reason, shown }) => {
+  mocks.reason = reason;
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  expect(await screen.findByRole("button", { name: "端末を追加する" })).toBeTruthy();
+  expect(screen.queryByText(SAFARI_TAB_NOTICE) !== null).toBe(shown);
+});
+
+test("the Safari tab notice states facts only and promises no notification", () => {
+  expect(SAFARI_TAB_NOTICE).toContain("署名と通知は使えません");
+  expect(SAFARI_TAB_NOTICE).toContain("「端末を追加する」");
+  expect(SAFARI_TAB_NOTICE).toContain("「復旧済みのブラウザで新しいキットを作成」");
+  expect(SAFARI_TAB_NOTICE.indexOf("新しい復旧キット")).toBeLessThan(
+    SAFARI_TAB_NOTICE.indexOf("「端末を追加する」"),
+  );
+  expect(SAFARI_TAB_NOTICE).toContain("失効");
+  expect(SAFARI_TAB_NOTICE).not.toMatch(/届きます|届く|受け取れ|通知されます/u);
 });

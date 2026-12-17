@@ -1,6 +1,6 @@
-/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file -- 環境の差し替え（fake） */
+/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines -- 環境の差し替え（fake）と、画面の入口の分岐ごとの試験 */
 import { cleanup, render, screen, within } from "@testing-library/svelte";
-import { createRawSnippet } from "svelte";
+import { createRawSnippet, flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { confirmUrl } from "../lib/ui/confirm-contract.ts";
 
@@ -16,14 +16,13 @@ const fixtures = vi.hoisted(() => ({
     phase: "loading",
     account: undefined as { api: { protocol: number } } | undefined,
   },
-  page: { url: new URL("https://rime.example/register"), route: { id: "/register" } },
   pending: undefined as string | undefined,
   autoNavigate: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("../lib/ui/app.svelte.ts", () => ({
   app: Object.assign(fixtures.app, { init, close: () => {} }),
 }));
-vi.mock("$app/state", () => ({ page: fixtures.page }));
+vi.mock("$app/state", () => import("./test-page-state.svelte.ts"));
 vi.mock("../lib/ui/shared-navigation.ts", () => ({
   watchSharedApprovals: (
     _account: unknown,
@@ -44,6 +43,8 @@ vi.mock("../lib/ui/approval-diagnostics.ts", async (actual) => ({
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path, asset: (path: string) => path }));
 
 import Layout from "./+layout.svelte";
+import { page as routePage } from "./test-page-state.svelte.ts";
+import { INSTALL_TITLE, SAFARI_TAB_ROUTES } from "../lib/platform/requirements.ts";
 import { pageDocument } from "../lib/ui/approval-diagnostics.ts";
 import { holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
@@ -57,7 +58,7 @@ beforeEach(() => {
   fixtures.autoNavigate = undefined;
   fixtures.app.phase = "loading";
   fixtures.app.account = undefined;
-  fixtures.page.url = new URL("https://rime.example/register");
+  routePage.url = new URL("https://rime.example/register");
   fixtures.pending = undefined;
 });
 afterEach(() => {
@@ -69,6 +70,7 @@ afterEach(() => {
 function stubFull(
   subscription: Record<string, unknown> = {},
   manager: Record<string, unknown> = {},
+  agent: Record<string, unknown> = {},
 ): void {
   vi.stubGlobal(
     "PushSubscription",
@@ -102,6 +104,7 @@ function stubFull(
       register,
     },
     locks: { request: () => null },
+    ...agent,
   });
   vi.stubGlobal("crypto", {
     subtle: { digest: () => null },
@@ -170,7 +173,7 @@ test.each(["/", "/devices", "/clients", "/connect", "/history", "/settings"])(
     stubFull();
     fixtures.app.phase = "ready";
     fixtures.app.account = { api: { protocol: 2 } };
-    fixtures.page.url = new URL(path, "https://rime.example");
+    routePage.url = new URL(path, "https://rime.example");
     fixtures.pending = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
     render(Layout, { children, params: {}, data: {} });
     expect(screen.getByRole("link", { name: "承認待ち 2 件" }).getAttribute("href")).toBe(
@@ -191,7 +194,7 @@ function renderReady(path: string): void {
   stubFull();
   fixtures.app.phase = "ready";
   fixtures.app.account = { api: { protocol: 2 } };
-  fixtures.page.url = new URL(path, "https://rime.example");
+  routePage.url = new URL(path, "https://rime.example");
   render(Layout, { children, params: {}, data: {} });
 }
 
@@ -286,7 +289,91 @@ test("the confirmation page is a focused screen without the menu", () => {
 test("the menu is not offered before the account is ready", () => {
   stubFull();
   fixtures.app.phase = "none";
-  fixtures.page.url = new URL("/", "https://rime.example");
+  routePage.url = new URL("/", "https://rime.example");
   render(Layout, { children, params: {}, data: {} });
   expect(screen.queryByRole("navigation", { name: "メインメニュー" })).toBeNull();
+});
+
+// t460: iPhone の Safari のタブ（Push と Notification が無く、ホーム画面に追加していない）。キットで復旧したタブ（N）は、
+// 復旧と「端末」の画面だけを開ける。SW の登録・承認の見張り・タブのメニューは、開ける画面でも始めない。
+const IPHONE =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
+
+function renderTab(path: string): void {
+  stubFull({}, {}, { userAgent: IPHONE, maxTouchPoints: 5, standalone: false });
+  for (const name of ["PushManager", "PushSubscription", "Notification"])
+    // oxlint-disable-next-line unicorn/no-useless-undefined -- the tab has no Push API or Notification
+    vi.stubGlobal(name, undefined);
+  // 準備のできた版 2 のアカウントと承認待ち（見張りが動けば、自動の移動とバナーが出る）。
+  fixtures.app.phase = "ready";
+  fixtures.app.account = { api: { protocol: 2 } };
+  fixtures.pending = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+  routePage.url = new URL(path, "https://rime.example");
+  render(Layout, { children, params: {}, data: {} });
+}
+
+function expectInstallNotice(): void {
+  expect(screen.getByRole("heading").textContent).toBe(INSTALL_TITLE);
+  expect(screen.queryByText("本体の画面")).toBeNull();
+}
+
+function expectNoSurfaces(): void {
+  expect(register).not.toHaveBeenCalled();
+  expect(fixtures.autoNavigate).toBeUndefined();
+  expect(screen.queryByRole("link", { name: "承認待ち 2 件" })).toBeNull();
+  expect(screen.queryByRole("navigation", { name: "メインメニュー" })).toBeNull();
+}
+
+test("t460: the tab allowlist is the recovery page and the device list", () => {
+  expect(SAFARI_TAB_ROUTES).toEqual(["/recover", "/devices"]);
+});
+
+test("t460: a Safari tab renders /recover without starting the app, the worker or the watcher", () => {
+  renderTab("/recover");
+  expect(screen.getByText("本体の画面")).toBeTruthy();
+  expect(init).not.toHaveBeenCalled();
+  expectNoSurfaces();
+});
+
+test("t460: a Safari tab renders /devices and starts the app once, but never the worker, the watcher or the menu", () => {
+  renderTab("/devices");
+  expect(screen.getByText("本体の画面")).toBeTruthy();
+  expect(init).toHaveBeenCalledOnce();
+  expectNoSurfaces();
+});
+
+test.each(["/", "/confirm", "/connect", "/clients", "/history", "/settings", "/join", "/register"])(
+  "t460: a Safari tab shows the install notice on %s and starts nothing",
+  (path) => {
+    renderTab(path);
+    expectInstallNotice();
+    expect(init).not.toHaveBeenCalled();
+    expectNoSurfaces();
+  },
+);
+
+test("t460: moving from /devices to / in a Safari tab shows the install notice again", () => {
+  renderTab("/devices");
+  expect(screen.getByText("本体の画面")).toBeTruthy();
+  routePage.url = new URL("/", "https://rime.example");
+  flushSync();
+  expectInstallNotice();
+  routePage.url = new URL("/devices", "https://rime.example");
+  flushSync();
+  expect(screen.getByText("本体の画面")).toBeTruthy();
+  expectNoSurfaces();
+});
+
+test("t460: a missing non-push feature still shows the version notice on /recover and /devices", () => {
+  for (const path of ["/recover", "/devices"]) {
+    stubFull();
+    vi.stubGlobal("AbortSignal", { timeout: () => 0 });
+    routePage.url = new URL(path, "https://rime.example");
+    render(Layout, { children, params: {}, data: {} });
+    expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
+    expect(screen.queryByText("本体の画面")).toBeNull();
+    expect(init).not.toHaveBeenCalled();
+    expect(register).not.toHaveBeenCalled();
+    cleanup();
+  }
 });
