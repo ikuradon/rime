@@ -52,11 +52,19 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
 };
 
 /**
- * 新しいキットの有効化（サーバの登録）が済んだ後の失敗に、キットのページが続けて出す事実の文。
+ * 新しいキットの有効化（サーバの登録）が済んだ後の失敗に、キットのページが続けて出す文。
  * 有効化の前は、保存したファイルを使わず作成をやり直す文のまま（キットのページ）。
+ * 前のキットが有効だったかは、ページには分からないので言わない。
  */
 export const replacementRegisteredMessage =
-  "新しいキットは登録済みで、前のキットは失効の猶予中です。保存したファイルの確認は終わっていません。「復旧済みのブラウザで新しいキットを作成」をもう一度押すと、同じファイルのまま続けられます。確認が終わるまでは、前のキットと新しいファイルの両方を保管してください。";
+  "新しいキットは登録済みです。保存したファイルの確認は終わっていません。このページを開いたまま「復旧済みのブラウザで新しいキットを作成」をもう一度押すと、同じファイルのまま続けられます。確認が終わるまでは、保存したファイルを削除しないでください。";
+
+/**
+ * 有効化の後で、相手が権限ログの公開をやり直しの上限まで続けても終えられなかったとき。競合の負けか、新しいキットが
+ * 失効した後の確認の失敗かは分からないので、キットの状態については何も言わない。
+ */
+export const replacementUnconfirmedMessage =
+  "新しいキットの権限ログの確認は終わっていません。このページを開いたまま「復旧済みのブラウザで新しいキットを作成」をもう一度押すと、同じファイルのまま続けられます。確認が終わるまでは、保存したファイルを削除しないでください。";
 
 /** 失効の段の後は、キットが既に失効していても受取側の WebApp で再開できる（L118 の N1）。 */
 const resumeAfterRetire = "使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
@@ -82,7 +90,9 @@ function recoveryMessage(error: unknown, retiring: boolean): string {
     return "このブラウザでは復旧に必要な Web Locks を利用できません。対応ブラウザで開いてください。";
   if (retiring) return `復旧が中断されました。キットを選び直すか、${resumeAfterRetire}`;
   if (error instanceof MembershipPublishInterrupted)
-    return "権限ログの公開が中断されました。復旧キットのページから、もう一度お試しください。";
+    return error.step === "receipt"
+      ? `権限ログの公開が中断されました。${resumeAfterRetire}`
+      : "権限ログの公開が中断されました。復旧キットのページから、もう一度お試しください。";
   if (error instanceof RecoveryPeerFailed)
     return "相手のウィンドウで処理を完了できませんでした。そちらの表示を確認してください。";
   if (error instanceof Error && error.message === "recovery_channel")

@@ -91,6 +91,23 @@ function popupAlert(popup) {
     .catch(() => "");
 }
 
+/** Presses the button again on the kit page that failed: it must finish with the same file, asking for no new one. */
+async function retryOnSamePage(m) {
+  const [retry] = await Promise.all([
+    m.context.waitForEvent("page"),
+    button(m.page, "復旧済みのブラウザで新しいキットを作成").click(),
+  ]);
+  const result = await Promise.race([
+    outcomeOf(m.page, 60_000),
+    m.page
+      .getByRole("link", { name: "新しいキットを保存", exact: true })
+      .waitFor({ timeout: 60_000 })
+      .then(() => "asks for a new file"),
+  ]);
+  expect(result).toBe("verified");
+  await retry.close().catch(() => {});
+}
+
 async function checkSavedFile(world, path) {
   const page = await world.kitPage();
   await page.goto(kitOrigin);
@@ -130,7 +147,7 @@ test("another page rotates the permission log first: the replacement still verif
   await checkSavedFile(world, path);
 });
 
-test("a failure after the server activated the new kit says it is registered, and the retry keeps the same file", async ({
+test("a failure after the server activated the new kit says only that it is registered, and the retry keeps the same file", async ({
   world,
 }) => {
   const { m } = await setup(world);
@@ -144,9 +161,13 @@ test("a failure after the server activated the new kit says it is registered, an
   );
   expect(await outcomeOf(m.page)).toBe("alert");
   const kitAlert = await m.page.getByRole("alert").first().innerText();
-  expect(kitAlert).toContain("新しいキットは登録済みで、前のキットは失効の猶予中です。");
+  expect(kitAlert).toContain("新しいキットは登録済みです。");
   expect(kitAlert).toContain("保存したファイルの確認は終わっていません。");
+  expect(kitAlert).toContain("このページを開いたまま");
   expect(kitAlert).toContain("同じファイルのまま続けられます。");
+  // Here the recovering kit was the only one, so no kit is in its grace period: the text must not say so.
+  expect(kitAlert).not.toContain("猶予");
+  expect(kitAlert).not.toContain("前のキット");
   // Not the texts of a failure before activation, and not "the window closed".
   expect(kitAlert).not.toContain("作成を再試行してください");
   expect(kitAlert).not.toContain("保存したファイルを使わず");
@@ -161,20 +182,8 @@ test("a failure after the server activated the new kit says it is registered, an
 
   await stage("the retry on the same kit page finishes with the same file", async () => {
     await m.context.unroute("**/v1/sync/records");
-    const [retry] = await Promise.all([
-      m.context.waitForEvent("page"),
-      button(m.page, "復旧済みのブラウザで新しいキットを作成").click(),
-    ]);
-    const result = await Promise.race([
-      outcomeOf(m.page, 60_000),
-      m.page
-        .getByRole("link", { name: "新しいキットを保存", exact: true })
-        .waitFor({ timeout: 60_000 })
-        .then(() => "asks for a new file"),
-    ]);
-    expect(result).toBe("verified");
+    await retryOnSamePage(m);
     expect(newestKit(world.server).kit).toBe(kit.kit);
-    await retry.close().catch(() => {});
   });
 });
 
@@ -193,4 +202,39 @@ test("a failure before the server activated the new kit keeps the text that says
   const text = await m.page.getByRole("alert").first().innerText();
   expect(text).toContain("検証が完了するまで保存したファイルを使わず、作成を再試行してください。");
   expect(text).not.toContain("登録済み");
+});
+
+test("three lost races after activation say the check is open, and claim nothing about the new kit", async ({
+  world,
+}) => {
+  const { m } = await setup(world);
+  const path = world.server.kitPath("lost-races.rime");
+  const popup = await startReplacement(m, path, () =>
+    // Every probe finds the log already moved, so every attempt of the popup is a conflict.
+    m.context.route("**/v1/sync/records", (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ json: { result: "behind" } })
+        : route.continue(),
+    ),
+  );
+  expect(await outcomeOf(m.page)).toBe("alert");
+  const kitAlert = await m.page.getByRole("alert").first().innerText();
+  expect(kitAlert).toContain("新しいキットの権限ログの確認は終わっていません。");
+  expect(kitAlert).toContain("このページを開いたまま");
+  expect(kitAlert).not.toContain("登録済み");
+  expect(kitAlert).not.toContain("猶予");
+  expect(kitAlert).not.toContain("作成を再試行してください");
+  expect(kitAlert).not.toContain("閉じたか");
+  const popupText = await popupAlert(popup);
+  expect(popupText).toContain("権限ログの公開が中断されました。");
+  expect(popupText).not.toContain("競合");
+  await popup.close().catch(() => {});
+
+  await stage(
+    "with the log reachable again, the same page finishes with the same file",
+    async () => {
+      await m.context.unroute("**/v1/sync/records");
+      await retryOnSamePage(m);
+    },
+  );
 });

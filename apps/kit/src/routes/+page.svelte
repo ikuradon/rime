@@ -7,11 +7,13 @@
     RecoveryKit,
   } from "../../../web/src/lib/account/recovery-kit.ts";
   import { RecoveryChannel } from "../../../web/src/lib/account/recovery-channel.ts";
+  import { RecoveryPeerFailed } from "../../../web/src/lib/account/recovery-peer-failed.ts";
   import {
     kitOrigin,
     loadKitWasm,
     recoveryError,
     replacementRegisteredMessage,
+    replacementUnconfirmedMessage,
     storageBlockedMessage,
     webOrigin,
   } from "../../../web/src/lib/account/recovery-runtime.ts";
@@ -317,10 +319,7 @@
       if (!disposed) {
         status = "";
         // After the server activated the new kit, "do not use the file, create again" would be false.
-        error =
-          retained && replacement?.activated === true
-            ? `${recoveryError(cause)} ${replacementRegisteredMessage}`
-            : `${recoveryError(cause)} 検証が完了するまで保存したファイルを使わず、作成を再試行してください。`;
+        error = `${recoveryError(cause)} ${replacementAdvice(cause, retained && replacement?.activated === true)}`;
       }
       peer.reportFailure(cause);
       if (!retained) clearReplacement();
@@ -360,6 +359,14 @@
         await publish();
       },
     );
+  }
+
+  /** The sentence after the cause: facts only once the server activated the new kit, else the old advice. */
+  function replacementAdvice(cause: unknown, activated: boolean): string {
+    if (!activated) return "検証が完了するまで保存したファイルを使わず、作成を再試行してください。";
+    return cause instanceof RecoveryPeerFailed && cause.interrupted
+      ? replacementUnconfirmedMessage
+      : replacementRegisteredMessage;
   }
 
   function clearReplacement() {

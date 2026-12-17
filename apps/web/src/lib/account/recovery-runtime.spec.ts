@@ -3,7 +3,11 @@ import { ApiFailure } from "../api/index.ts";
 import { InvalidLog } from "../sync/wire.ts";
 import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
 import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
-import { recoveryError } from "./recovery-runtime.ts";
+import {
+  recoveryError,
+  replacementRegisteredMessage,
+  replacementUnconfirmedMessage,
+} from "./recovery-runtime.ts";
 
 const unconfirmed =
   "復旧の引き継ぎをまだ確認できていません。キットを保管して、もう一度お試しください。";
@@ -34,15 +38,30 @@ test("other failures after the retiring step keep the interrupted-recovery guida
 });
 
 test("an interrupted publication and a failure reported by the other window say only what is known", () => {
-  const interrupted = recoveryError(new MembershipPublishInterrupted());
+  const interrupted = recoveryError(new MembershipPublishInterrupted("replacement"));
   expect(interrupted).toBe(
     "権限ログの公開が中断されました。復旧キットのページから、もう一度お試しください。",
   );
   // Not the registration conflict text, and no claim about a device stored in this browser.
   expect(interrupted).not.toContain("競合");
   expect(interrupted).not.toContain("保存されています");
+  // The 4.7 receipt: the kit is already retired, so it points to the WebApp's recovery page.
+  expect(recoveryError(new MembershipPublishInterrupted("receipt"))).toBe(
+    `権限ログの公開が中断されました。${resume}`,
+  );
   const peer = recoveryError(new RecoveryPeerFailed());
   expect(peer).not.toContain("閉じた");
   expect(recoveryError(new Error("recovery_channel"))).toContain("閉じたか");
   expect(recoveryError(new ApiFailure("conflict"))).toContain("競合");
+});
+
+test("the kit page's texts after activation claim nothing about a previous kit", () => {
+  for (const text of [replacementRegisteredMessage, replacementUnconfirmedMessage]) {
+    expect(text).not.toContain("猶予");
+    expect(text).not.toContain("前のキット");
+    expect(text).toContain("このページを開いたまま");
+  }
+  // Only the unconfirmed text stays silent about the new kit's registration.
+  expect(replacementRegisteredMessage).toContain("登録済み");
+  expect(replacementUnconfirmedMessage).not.toContain("登録済み");
 });

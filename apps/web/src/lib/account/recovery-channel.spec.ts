@@ -356,8 +356,8 @@ test("a window that closes without a reason is still a closed window", async () 
   }
 });
 
-function reasonOf(result: PromiseSettledResult<unknown>): unknown {
-  return result.status === "rejected" ? result.reason : undefined;
+function reasonOf(result: PromiseSettledResult<unknown> | undefined): unknown {
+  return result?.status === "rejected" ? result.reason : undefined;
 }
 
 /** Runs both sides of a replacement whose popup publish step is `publish`; the popup reports its failure as the page does. */
@@ -407,7 +407,10 @@ test("the replacement gives up after three lost races: an interrupted publicatio
   const { popup, kit, confirmed } = await runReplacement(publish);
   expect(publish).toHaveBeenCalledTimes(3);
   expect(reasonOf(popup)).toBeInstanceOf(MembershipPublishInterrupted);
+  expect(reasonOf(popup)).toMatchObject({ step: "replacement" });
   expect(reasonOf(kit)).toBeInstanceOf(RecoveryPeerFailed);
+  // The kit side learns that the publication was interrupted, which it cannot tell from a lost race.
+  expect(reasonOf(kit)).toMatchObject({ interrupted: true });
   expect(confirmed).not.toHaveBeenCalled();
 });
 
@@ -418,6 +421,7 @@ test("the replacement does not retry a failure that is not a conflict", async ()
   expect(publish).toHaveBeenCalledOnce();
   expect(reasonOf(popup)).toBe(failure);
   expect(reasonOf(kit)).toBeInstanceOf(RecoveryPeerFailed);
+  expect(reasonOf(kit)).toMatchObject({ interrupted: false });
 });
 
 function receiveWith(complete: () => Promise<boolean>) {
@@ -464,5 +468,7 @@ test("the 4.7 receipt publishes after losing the permission log race, and gives 
   const always = vi.fn<() => Promise<boolean>>().mockRejectedValue(new ApiFailure("conflict"));
   const [, receiving] = await receiveWith(always);
   expect(always).toHaveBeenCalledTimes(3);
-  expect(receiving).toMatchObject({ status: "rejected", reason: new ApiFailure("conflict") });
+  const reason = reasonOf(receiving);
+  expect(reason).toBeInstanceOf(MembershipPublishInterrupted);
+  expect(reason).toMatchObject({ step: "receipt" });
 });
