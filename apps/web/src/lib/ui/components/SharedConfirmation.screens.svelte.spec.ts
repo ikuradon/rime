@@ -11,6 +11,7 @@ import { displayHash } from "../../sync/shared-wire.ts";
 import type { ApprovalDisplay } from "../../sync/shared-types.ts";
 import type { Account } from "../account-flow.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
+import { OUTCOME_UNAVAILABLE_NOTICE } from "../shared-choice.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -501,15 +502,15 @@ test("the re-send note comes before the action bar, and a short note at the top 
   expect(before(hint, note)).toBe(true);
 });
 
-test("a failed save shows the error before the action bar and keeps the buttons usable", async () => {
+test("a failed check before the save shows the notice before the action bar and keeps the buttons usable", async () => {
   await setup(sign(7));
   const user = userEvent.setup();
   const once = await button("今回だけ");
-  // 送る直前の outcome の照合が失敗する（保存の失敗）。
+  // 送る直前の outcome の照合が失敗する（t464: 保存はしていない、と専用の文で言う）。
   mocks.outcome.mockRejectedValue(new Error("network"));
   await user.click(once);
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toBe("判断を保存できませんでした。もう一度お試しください。");
+  expect(alert.textContent).toBe(OUTCOME_UNAVAILABLE_NOTICE);
   const bar = once.closest(".actionbar");
   expect(bar).not.toBeNull();
   expect(before(alert, bar as Node)).toBe(true);

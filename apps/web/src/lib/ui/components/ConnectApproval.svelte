@@ -15,7 +15,11 @@
   import { templateCards } from "../confirm-view.ts";
   import { nextBound, isBound, type BoundJob, type ConnectResult } from "../connect-approval.ts";
   import { CONNECTED, type ConnectFlow } from "../connect-flow.svelte.ts";
-  import { submitSharedChoice } from "../shared-choice.ts";
+  import {
+    isOutcomeUnavailable,
+    OUTCOME_UNAVAILABLE_NOTICE,
+    submitSharedChoice,
+  } from "../shared-choice.ts";
   import { approvalPageDiagnostics } from "../approval-diagnostics.ts";
   import { DecisionGuard } from "../decision-guard.svelte.ts";
   // B1: a save that did not settle in time has an unknown outcome (storage/stall.ts). The sheet's own mailbox
@@ -64,6 +68,8 @@
   let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
+  // The server check before the save failed: nothing was written, the form stays usable.
+  let outcomeUnavailable = $state(false);
   let saveStalled = $state(false);
   /** B1: the last read of this device's mailbox did not settle. A verified display is kept; nothing new is verified. */
   let readStalled = $state(false);
@@ -126,6 +132,7 @@
     mine = false;
     lost = false;
     failure = false;
+    outcomeUnavailable = false;
     // B1: a save notice belongs to the decision attempted on the previous request, never to this one.
     saveStalled = false;
     template = "minimal";
@@ -317,20 +324,41 @@
     };
   });
 
+  /**
+   * The notice stays with the attempted decision until a save is confirmed, and only while that request is still the
+   * bound one (t432: a late result of request A never speaks on request B).
+   */
+  function noteFailure(form: SharedApprovalRow, error: unknown): void {
+    if (bound?.job !== form.job || bound.fence !== form.fence) return;
+    if (isStorageStalled(error)) {
+      // A stalled save has an unknown outcome; a stalled re-read after a refused save only verified nothing.
+      if (error.mode === "readwrite") saveStalled = true;
+      else readStalled = true;
+    } else if (isOutcomeUnavailable(error)) outcomeUnavailable = true;
+    else failure = true;
+  }
+
   async function submit(selection: SharedSelection): Promise<void> {
     const form = shown;
     if (form?.phase !== "ready" || submitting || decisionsBlocked) return;
     failure = false;
+    outcomeUnavailable = false;
     lost = false;
     submitting = true;
     try {
-      const saved = await submitSharedChoice(account, form, selection, () => {
-        saveStalled = false;
-        saves += 1;
-        mine = true;
-        if (bound?.job === form.job && bound.fence === form.fence)
-          row = { ...form, phase: "submitted" };
-      });
+      const saved = await submitSharedChoice(
+        account,
+        form,
+        selection,
+        () => {
+          saveStalled = false;
+          saves += 1;
+          mine = true;
+          if (bound?.job === form.job && bound.fence === form.fence)
+            row = { ...form, phase: "submitted" };
+        },
+        approvalPageDiagnostics(),
+      );
       if (!saved) {
         // 保存されなかった。今の行を読み直し、先に判断が保存されていた（同じ要求が ready でない）ときだけ、そう言う。
         // B1: this read settles on the timeout too; a stall verifies nothing and leaves the form usable.
@@ -349,15 +377,7 @@
         }
       }
     } catch (error) {
-      // The notice stays with the attempted decision until a save is confirmed, and only while that request is
-      // still the bound one (t432: a late result of request A never speaks on request B).
-      if (bound?.job === form.job && bound.fence === form.fence) {
-        if (isStorageStalled(error)) {
-          // A stalled save has an unknown outcome; a stalled re-read after a refused save only verified nothing.
-          if (error.mode === "readwrite") saveStalled = true;
-          else readStalled = true;
-        } else failure = true;
-      }
+      noteFailure(form, error);
     } finally {
       submitting = false;
     }
@@ -457,6 +477,9 @@
       <TemplateChoice requested={shown.display.requestedPermissions} bind:template />
       {#if failure}
         <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+      {/if}
+      {#if outcomeUnavailable}
+        <p class="error" role="alert">{OUTCOME_UNAVAILABLE_NOTICE}</p>
       {/if}
       {#if saveNoticeShown}
         <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
