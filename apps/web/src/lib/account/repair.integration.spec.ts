@@ -8,12 +8,17 @@ import type { SyncHead } from "@rime/api-types";
 import { opId } from "../api/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
+import type { DbSource } from "../storage/index.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
 import type { Account } from "../ui/account-flow.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
-import { available, launchDeviceServer } from "./integration-support.ts";
-import { devices } from "./index.ts";
+import { LogStore } from "../sync/store.ts";
+import { available, fixtureRecipient, launchDeviceServer } from "./integration-support.ts";
+import { devices, KitEnrollment, type RecipientEnrollment } from "./index.ts";
+import { offerAnchor, RepairAnchorMissing } from "./offer-anchor.ts";
+import { activateReplacementKit, verifySavedKit, type KitWasm } from "./recovery-kit.ts";
+import type { RecoveryBrowser } from "./recovery.ts";
 import { RepairKit } from "./repair-kit.ts";
 import {
   addSecondBrowser,
@@ -27,6 +32,7 @@ import {
   loopbackPushCa,
   newBrowser,
   v2,
+  type Server,
 } from "./repair.integration-support.ts";
 
 afterEach(() => {
@@ -188,6 +194,52 @@ test.skipIf(!available)(
             });
           }
           expect(current.snapshot.secrets.size).toBe(0);
+
+          // t468（C6 F-7）: N のペアリングのアンカーは K から受けた P 以前。N が新しい端末やキットに渡すアンカーは H+1。
+          expect(headOf(wasm, identity.anchor).seq).toBeLessThanOrEqual(previous.seq);
+          expect(current.snapshot.repair).toEqual(published);
+          expect(headOf(wasm, required(current.snapshot.repairAnchor))).toEqual(published);
+          expect(headOf(wasm, offerAnchor(wasm, identity.anchor, current.snapshot))).toEqual(
+            published,
+          );
+          // 復旧の後に N が作る新しいキットは、保存したファイルの読み直しで検証できる（前は H+1 で止まった）。
+          await replacementFrom(server, wasm, n.opened);
+
+          // T の外の X 以前の端末（second）も、H+1 を越えた後は H+1 を渡す。そこで追加した端末は H+1 の後を読める。
+          const crossed = await second.log.catchUp();
+          if (crossed.result !== "current") throw new Error(`second: ${crossed.result}`);
+          expect(crossed.snapshot.repair).toEqual(published);
+          expect(headOf(wasm, second.identity.anchor).seq).toBeLessThan(x.seq);
+          expect(headOf(wasm, offerAnchor(wasm, second.identity.anchor, crossed.snapshot))).toEqual(
+            published,
+          );
+          await addsAfterCrossing(server, wasm, second, published);
+
+          // この修正の前に復旧を越えた行（repairAnchor が無い）は、越えられないアンカーを渡さずに止める。
+          const store = new LogStore({
+            db: webDb,
+            origin: server.publicOrigin,
+            accountId: identity.accountId,
+            deviceKey: n.key.publicKey,
+          });
+          const saved = required(await store.read());
+          delete saved.repairAnchor;
+          expect(await store.save(saved.head, saved)).toBe(true);
+          const old = await log.catchUp();
+          if (old.result !== "current") throw new Error(`old row: ${old.result}`);
+          expect(old.snapshot.repair).toEqual(published);
+          expect(old.snapshot.repairAnchor).toBeUndefined();
+          expect(() => offerAnchor(wasm, identity.anchor, old.snapshot)).toThrow(
+            RepairAnchorMissing,
+          );
+          await withKitRecipient(server, wasm, async (recipient, kitKey) => {
+            await expect(n.opened.offerReplacement(recipient.invite())).rejects.toThrow(
+              RepairAnchorMissing,
+            );
+            // 止めたのは offer の前（サーバに新しいキットの登録が無い）。
+            const listed = (await devices(nApi)).devices.map((d) => d.device_key);
+            expect(listed).not.toContain(kitKey);
+          });
         } finally {
           n.key.free();
           await n.opened.release();
@@ -206,5 +258,92 @@ test.skipIf(!available)(
       ca.remove();
     }
   },
-  60_000,
+  120_000,
 );
+
+function headOf(wasm: KitWasm, bytes: Uint8Array): SyncHead {
+  const anchor = wasm.TrustAnchor.fromBytes(bytes);
+  try {
+    return { ...anchor.head };
+  } finally {
+    anchor.free();
+  }
+}
+
+function required<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("missing");
+  return value;
+}
+
+/** キットの受け手（キットの画面の招待）。 */
+async function withKitRecipient(
+  server: Server,
+  wasm: KitWasm,
+  use: (recipient: RecipientEnrollment, key: string, db: DbSource) => Promise<void>,
+): Promise<void> {
+  const key = wasm.DeviceKey.generate();
+  const db = tab(freshFactory());
+  try {
+    const recipient = await fixtureRecipient(wasm, db, v2(server, key), key, "recovery_kit");
+    try {
+      await use(recipient, key.publicKey, db);
+    } finally {
+      recipient.free();
+    }
+  } finally {
+    key.free();
+    db.close();
+  }
+}
+
+/** 復旧の後の新しいキット（キットの画面の「復旧済みのブラウザで新しいキットを作成」と同じ順）。保存したファイルを読み直す。 */
+function replacementFrom(server: Server, wasm: KitWasm, recovered: RecoveryBrowser) {
+  return withKitRecipient(server, wasm, async (recipient, _key, db) => {
+    const enrollment = new KitEnrollment(recipient);
+    try {
+      const publish = await recovered.offerReplacement(recipient.invite());
+      await activateReplacementKit(
+        wasm,
+        db,
+        server.publicOrigin,
+        enrollment,
+        async (bytes) => new Uint8Array(await server.saveKit("replacement-from-n", bytes)),
+        publish,
+        server.forward,
+      );
+    } finally {
+      enrollment.free();
+    }
+  });
+}
+
+/**
+ * T の外の X 以前の端末が H+1 を越えた後に追加した端末とキット（C6 の B2-repro: ホーム画面のアプリが F9 の後に足したキット）は、
+ * H+1 のアンカーから読み、最新まで止まらない。
+ */
+async function addsAfterCrossing(
+  server: Server,
+  wasm: KitWasm,
+  adder: Account,
+  published: SyncHead,
+) {
+  const third = await addSecondBrowser(server, adder);
+  try {
+    expect(headOf(wasm, third.identity.anchor)).toEqual(published);
+    const read = await third.log.catchUp();
+    if (read.result !== "current") throw new Error(`third: ${read.result}`);
+    expect(read.snapshot.head).toEqual(await headAfter(adder));
+    expect(read.snapshot.repair).toEqual(published);
+  } finally {
+    third.key.free();
+  }
+  const file = await createKit(server, adder, "kit-from-outside-t.rime");
+  await syncMembership(adder);
+  const db = tab(freshFactory());
+  try {
+    // 保存したキットの読み直し（キットの画面の確認と同じ口）。前は H+1 で止まった。
+    await verifySavedKit(wasm, db, server.publicOrigin, file, server.forward);
+  } finally {
+    db.close();
+  }
+}

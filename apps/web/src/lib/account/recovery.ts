@@ -27,7 +27,8 @@ import {
   completeRegistrationCancellation,
   inspectRegistrationCancellation,
 } from "../storage/index.ts";
-import type { PermissionLogOptions } from "../sync/log.ts";
+import { openPermissionLog, type PermissionLogOptions } from "../sync/log.ts";
+import { PermissionLogStopped } from "../sync/failure.ts";
 import { publishMembership } from "../sync/membership.ts";
 import { stageRecoveredLog } from "../sync/recovery.ts";
 import {
@@ -44,6 +45,7 @@ import {
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
+import { offerAnchor } from "./offer-anchor.ts";
 
 interface ReplacementOffer {
   enrollmentId: string;
@@ -245,8 +247,15 @@ export class RecoveryBrowser {
     const { wasm, db, api, key } = this;
     const recipient = pairingInvite(invite, api.origin).device_key;
     if (expectedKey !== undefined && expectedKey !== recipient) failure();
+    // この端末の権限ログを最新まで読み、復旧の後なら越えた H+1 のアンカーを渡す（N のペアリングのアンカーは P 以前）。
+    const read = await openPermissionLog(log).catchUp();
+    if (read.result !== "current")
+      throw read.result === "unavailable"
+        ? new PermissionLogStopped(read.reason)
+        : new ApiFailure("invalid_request");
+    const anchor = offerAnchor(wasm, log.anchor, read.snapshot);
     const ops = { user: reshareOperation(), signer: reshareOperation() };
-    const source = storedSource(wasm, db, key, log.accountId, log.anchor);
+    const source = storedSource(wasm, db, key, log.accountId, anchor);
     const offered = await offerDevice(
       wasm,
       db,

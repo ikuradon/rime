@@ -14,6 +14,7 @@ import {
   storedSource,
   type ReshareChannel,
 } from "../account/reshare.ts";
+import { offerAnchor } from "../account/offer-anchor.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import {
   acquireRegistration,
@@ -125,14 +126,19 @@ export async function offerBrowser(
   const { writer } = lease;
   const api = registrationClient(account.api.interruptOnAbort(), writer);
   try {
-    await snapshotOf(account.log, true);
+    let snapshot = await snapshotOf(account.log, true);
     const selected = await observeCurrentPairing(writer, rt.origin, {
       key: key.publicKey,
       account: accountId,
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
+    // 復旧の後は、ペアリングのアンカー（P 以前）ではなく、越えた H+1 のアンカーを渡す。渡せなければ相手を待つ前に止める。
+    let anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
     const channel = await select(lease, api);
-    if (mode === "sas") await snapshotOf(account.log, true);
+    if (mode === "sas") {
+      snapshot = await snapshotOf(account.log, true);
+      anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
+    }
     const scope = {
       origin: rt.origin,
       key: key.publicKey,
@@ -155,7 +161,7 @@ export async function offerBrowser(
       throw new QrChecking("saved");
     if (target?.pairs.some((pair) => pair.state === "pending") === true)
       throw new QrChecking("pending");
-    const source = storedSource(rt.wasm, writer, key, accountId, selected.identity.anchor);
+    const source = storedSource(rt.wasm, writer, key, accountId, anchor);
     cleanupScope = scope;
     const offer = async (purpose: "user" | "signer", userPair?: string) => {
       const operation = reshareOperation();
