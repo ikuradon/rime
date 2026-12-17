@@ -417,6 +417,11 @@
     <div class="actions">
       <button type="button" onclick={() => run()}>復旧を再開</button>
     </div>
+    {#if tab && !needsKit}
+      <!-- タブの文書が読み直されると、完了の表示は消える。復旧そのものはタブの保存に残るので、「端末」への道を残す。完了とは言わない（L73）。 -->
+      <p>このブラウザの復旧がすでに終わっている場合は、端末一覧を開いてください。</p>
+      <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
+    {/if}
     <p>
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
       <a class="muted" href={kitOrigin}>復旧キットのページを開く</a>

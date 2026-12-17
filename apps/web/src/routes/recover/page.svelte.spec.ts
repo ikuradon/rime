@@ -79,3 +79,56 @@ test.each([
     );
   },
 );
+
+// t479: Safari のタブの文書が読み直されると、完了の表示は消えて新規の状態に戻る。復旧はタブの保存に残るので、
+// 新規の状態にも「端末」への道を出す。完了したとは言わない（L73）。
+const RECOVERED_HINT = "このブラウザの復旧がすでに終わっている場合は、端末一覧を開いてください。";
+
+test("a Safari tab at the fresh state offers the device list without claiming the recovery finished", () => {
+  platform.reason = "install";
+  render(Page);
+  expect(screen.getByText(RECOVERED_HINT)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "端末一覧を開く" }).getAttribute("href")).toBe(
+    "/devices",
+  );
+  expect(
+    screen.getByText(
+      "使用したキットがすでに失効している場合は、このブラウザで復旧を再開できます。",
+    ),
+  ).toBeTruthy();
+  expect(screen.getByRole("button", { name: "復旧を再開" })).toBeTruthy();
+  expect(screen.queryByText("このブラウザを復旧しました。")).toBeNull();
+});
+
+test.each([{ reason: null }, { reason: "version" as const }])(
+  "a browser with reason $reason shows no device-list link at the fresh state",
+  ({ reason }) => {
+    platform.reason = reason;
+    render(Page);
+    expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
+    expect(screen.queryByRole("link", { name: "端末一覧を開く" })).toBeNull();
+    expect(screen.getByRole("button", { name: "復旧を再開" })).toBeTruthy();
+  },
+);
+
+test("a Safari tab shows the hint only at the fresh state, not while running, after a failed check or when done", async () => {
+  platform.reason = "install";
+  vi.stubGlobal("navigator", { locks });
+  resume.mockResolvedValueOnce(false);
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を再開" }));
+  expect(await screen.findByText(/使用したキットの失効を確認できませんでした/u)).toBeTruthy();
+  expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
+  expect(screen.queryByRole("link", { name: "端末一覧を開く" })).toBeNull();
+
+  const running = Promise.withResolvers<boolean>();
+  resume.mockReturnValueOnce(running.promise);
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を再開" }));
+  expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
+  expect(screen.queryByRole("link", { name: "端末一覧を開く" })).toBeNull();
+
+  running.resolve(true);
+  expect(await screen.findByText("このブラウザを復旧しました。")).toBeTruthy();
+  expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
+  expect(screen.getAllByRole("link", { name: "端末一覧を開く" })).toHaveLength(1);
+});
