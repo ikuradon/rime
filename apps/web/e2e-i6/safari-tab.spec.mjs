@@ -6,7 +6,7 @@
 import { expect } from "@playwright/test";
 import { requestSignature, stage, test, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
-import { button, createKit, recover, register, replaceKit } from "./browser.mjs";
+import { button, createKit, register, replaceKit } from "./browser.mjs";
 
 const INSTALL_TITLE = "ホーム画面に追加してから開いてください";
 const TAB_NOTICE =
@@ -19,6 +19,40 @@ async function expectTabDevices(page) {
   await expect(page.getByText(TAB_NOTICE, { exact: true })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "メインメニュー" })).toHaveCount(0);
   await expect(page.getByText(/^承認待ち/u)).toHaveCount(0);
+}
+
+const OPEN_DEVICES = "端末一覧を開く";
+const RECOVERED_HINT = "このブラウザの復旧がすでに終わっている場合は、端末一覧を開いてください。";
+const MARKER = "t479-document-kept";
+
+// A client-side navigation keeps the document, so a window marker set before the click survives it.
+async function openDevicesWithoutLoad(page) {
+  await page.evaluate((value) => {
+    window.t479Marker = value;
+  }, MARKER);
+  await page.getByRole("link", { name: OPEN_DEVICES, exact: true }).click();
+  await expect(page).toHaveURL(`${webOrigin}/devices`);
+  await expectTabDevices(page);
+  expect(await page.evaluate(() => window.t479Marker), "No document load").toBe(MARKER);
+}
+
+// Same steps as the shared `recover`, but the completion page is used instead of closed: the done state
+// links to 「端末」 in the same document.
+async function recoverThroughLink(tab, kitFile) {
+  const { context, page } = tab;
+  await page.goto(kitOrigin);
+  await page.getByLabel("復旧キットのファイル").setInputFiles(kitFile);
+  const [popup] = await Promise.all([
+    context.waitForEvent("page"),
+    button(page, "復旧を開始").click(),
+  ]);
+  await expect(
+    page.getByRole("status").filter({ hasText: "WebApp の新しい端末を復旧しました。" }),
+  ).toBeVisible();
+  await expect(popup.getByText("このブラウザを復旧しました。", { exact: true })).toBeVisible();
+  await expect(popup.getByText(RECOVERED_HINT, { exact: true })).toHaveCount(0);
+  await openDevicesWithoutLoad(popup);
+  await popup.close();
 }
 
 function registrations(page) {
@@ -52,7 +86,7 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     server.membership().findLast(({ state: current, kit }) => current === "active" && kit === null);
   await stage("S1: the Safari tab recovers from the original kit", async () => {
     const before = new Set(server.membership().map(({ key }) => key));
-    await recover(tab, original);
+    await recoverThroughLink(tab, original);
     await expect.poll(() => state(oldKit.key)).toBe("revoked");
     expect(before.has(recovered().key)).toBe(false);
     expect(JSON.stringify(server.keys()) === JSON.stringify(keys), "Recovery keeps A and B").toBe(
@@ -126,6 +160,16 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     await expect(devices.getByRole("heading", { name: "端末の復旧" })).toBeVisible();
     expect(await registrations(devices)).toBe(0);
   });
+
+  await stage(
+    "the fresh recovery page in the tab links to 「端末」 without a document load",
+    async () => {
+      await devices.goto(`${webOrigin}/recover`);
+      await expect(devices.getByRole("button", { name: "復旧を再開", exact: true })).toBeVisible();
+      await expect(devices.getByText(RECOVERED_HINT, { exact: true })).toBeVisible();
+      await openDevicesWithoutLoad(devices);
+    },
+  );
 
   await stage("S6: the home-screen app revokes N", async () => {
     await home.page.goto(`${webOrigin}/devices`);
