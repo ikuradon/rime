@@ -1,5 +1,4 @@
-import { publishMembership } from "../sync/membership.ts";
-import { ApiFailure } from "../api/index.ts";
+import { publishMembershipRetrying } from "../sync/membership-retry.ts";
 import { WorkerDiagnostics } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import type { DeviceList } from "@rime/api-types";
@@ -43,17 +42,8 @@ async function publish(account: Account, roster?: DeviceList): Promise<ReadonlyS
     current,
     ...(roster === undefined ? {} : { roster }),
   };
-  // Another tab or device can publish first. Read its checkpoint before retrying.
-  let published: Awaited<ReturnType<typeof publishMembership>>;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      // oxlint-disable-next-line eslint/no-await-in-loop
-      published = await publishMembership(options);
-      break;
-    } catch (cause) {
-      if (attempt === 2 || !(cause instanceof ApiFailure) || cause.code !== "conflict") throw cause;
-    }
-  }
+  // Another tab or device can publish first. Each attempt reads its checkpoint before publishing.
+  const published = await publishMembershipRetrying(options);
   if (!published.rotated) {
     await Promise.resolve()
       .then(() => account.log.reconcileOutbound?.())

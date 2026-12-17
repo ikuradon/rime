@@ -2,6 +2,9 @@ import type { RecoveryChannel } from "./recovery-channel.ts";
 import type { RecoveryKit } from "./recovery-kit.ts";
 import type { RecoveryBrowser } from "./recovery.ts";
 import type { PersistentStorage } from "../storage/index.ts";
+import { ApiFailure } from "../api/index.ts";
+import { retryMembershipConflict } from "../sync/membership-retry.ts";
+import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 
 export type RecoveryStep =
   | "offering"
@@ -72,8 +75,20 @@ export async function receiveRecovery(
   progress("waiting_to_retire");
   await retired;
   progress("publishing");
-  if (!(await browser.complete())) throw new Error("recovery_channel");
+  // The kit's retire also tells other devices to rotate the log. Losing that race is not a failure.
+  if (!(await publishing(() => browser.complete(), "receipt"))) throw new Error("recovery_channel");
   peer.send("recovered", null);
+}
+
+/** Repeats a publishing step that lost the race. Out of retries, the step is interrupted, not a registration conflict. */
+async function publishing<T>(step: () => Promise<T>, kind: MembershipPublishInterrupted["step"]) {
+  try {
+    return await retryMembershipConflict(step);
+  } catch (cause) {
+    if (cause instanceof ApiFailure && cause.code === "conflict")
+      throw new MembershipPublishInterrupted(kind, { cause });
+    throw cause;
+  }
 }
 
 export async function publishReplacement(
@@ -90,7 +105,9 @@ export async function publishReplacement(
   const active = peer.wait("replacement-active");
   peer.send("replacement-offered", null);
   await active;
-  await publish();
+  // Activating the new kit tells every other device to rotate the log, and one of them can win. Each run
+  // re-checks the list, reads the latest checkpoint and publishes only if still needed, so it is safe to repeat.
+  await publishing(publish, "replacement");
   peer.send("replacement-published", null);
 }
 
