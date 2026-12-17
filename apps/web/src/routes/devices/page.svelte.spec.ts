@@ -366,7 +366,9 @@ test("the Safari tab notice states facts only and promises no notification", () 
   expect(SAFARI_TAB_NOTICE).toContain("署名と通知は使えません");
   expect(SAFARI_TAB_NOTICE).toContain("「端末を追加する」");
   expect(SAFARI_TAB_NOTICE).toContain("「復旧済みのブラウザで新しいキットを作成」");
-  expect(SAFARI_TAB_NOTICE.indexOf("新しい復旧キット")).toBeLessThan(SAFARI_TAB_NOTICE.indexOf("「端末を追加する」"));
+  expect(SAFARI_TAB_NOTICE.indexOf("新しい復旧キット")).toBeLessThan(
+    SAFARI_TAB_NOTICE.indexOf("「端末を追加する」"),
+  );
   expect(SAFARI_TAB_NOTICE).toContain("失効");
   expect(SAFARI_TAB_NOTICE).not.toMatch(/届きます|届く|受け取れ|通知されます/u);
 });
