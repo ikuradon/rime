@@ -1,7 +1,8 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- only the account fields used by the component */
+/* oxlint-disable eslint/max-lines -- the rendered form, one case per state */
 /* oxlint-disable import/max-dependencies -- exercises the rendered form with a projected mailbox and verified history */
 import type { JobOutcome } from "@rime/api-types";
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
@@ -14,6 +15,8 @@ import type { CatchUpResult } from "../../sync/types.ts";
 import { requestExpiredNotice } from "../../signer/shared-proposal.ts";
 import type { Account } from "../account-flow.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
+import { SharedMailbox } from "../../worker/shared-mailbox.ts";
+import { OUTCOME_UNAVAILABLE_NOTICE } from "../shared-choice.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -193,6 +196,38 @@ test("submit refuses a choice when the server has replaced the fence since rende
   expect(mocks.outcome).toHaveBeenCalledTimes(2);
   expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("ready");
   expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+test("t464: a press whose server check fails says nothing was saved and leaves the form usable", async () => {
+  mocks.outcome.mockResolvedValue(wait);
+  const { mailbox } = await setup();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  mocks.outcome.mockRejectedValueOnce(new Error("offline"));
+  await userEvent.setup().click(deny);
+  expect((await screen.findByRole("alert")).textContent).toBe(OUTCOME_UNAVAILABLE_NOTICE);
+  expect(screen.queryByText("判断を保存できませんでした。もう一度お試しください。")).toBeNull();
+  expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("ready");
+  expect(mocks.wake).not.toHaveBeenCalled();
+  const again = screen.getByRole<HTMLButtonElement>("button", { name: "拒否" });
+  expect(again.disabled).toBe(false);
+  await userEvent.setup().click(again);
+  await waitFor(async () => {
+    expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("submitted");
+  });
+  expect(screen.queryByText(OUTCOME_UNAVAILABLE_NOTICE)).toBeNull();
+});
+
+test("t464: any other save failure keeps the generic text", async () => {
+  mocks.outcome.mockResolvedValue(wait);
+  const { mailbox } = await setup();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  vi.spyOn(SharedMailbox.prototype, "submit").mockRejectedValueOnce(new Error("boom"));
+  await userEvent.setup().click(deny);
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "判断を保存できませんでした。もう一度お試しください。",
+  );
+  expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("ready");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
 });
 
 test("the displayed countdown follows the corrected clock and disables expired decisions", async () => {

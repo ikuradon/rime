@@ -1,6 +1,8 @@
 // oxlint-disable eslint/max-lines -- The pinned-window fixture covers transfer, refusal, and replacement.
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import { ApiFailure } from "../api/index.ts";
+import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 import {
   acceptPopup,
   publishReplacement,
@@ -9,6 +11,7 @@ import {
   sendReplacement,
 } from "./recovery-flow.ts";
 import { RecoveryChannel } from "./recovery-channel.ts";
+import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
 
@@ -270,7 +273,7 @@ test("a rejected transfer sends no stored acknowledgement and the kit does not r
         throw error;
       });
     await Promise.all([
-      expect(sending).rejects.toThrow("recovery_channel"),
+      expect(sending).rejects.toBeInstanceOf(RecoveryPeerFailed),
       expect(receiving).rejects.toBe(rejected),
     ]);
     expect(send.mock.calls.map(([kind]) => kind)).toEqual([
@@ -326,4 +329,146 @@ test.each([
     kit.close();
     web.close();
   }
+});
+
+test("a failure with no named reason reaches the other window as its own failure, not as a closed window", async () => {
+  const { kit, web } = endpoints();
+  try {
+    const stored = kit.wait("stored");
+    web.reportFailure(new Error("anything else"));
+    await expect(stored).rejects.toBeInstanceOf(RecoveryPeerFailed);
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
+
+test("a window that closes without a reason is still a closed window", async () => {
+  const { kit, web } = endpoints();
+  try {
+    const stored = kit.wait("stored");
+    web.send("failure", null);
+    await expect(stored).rejects.toThrow("recovery_channel");
+    await expect(stored).rejects.not.toBeInstanceOf(RecoveryPeerFailed);
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
+
+function reasonOf(result: PromiseSettledResult<unknown> | undefined): unknown {
+  return result?.status === "rejected" ? result.reason : undefined;
+}
+
+/** Runs both sides of a replacement whose popup publish step is `publish`; the popup reports its failure as the page does. */
+async function runReplacement(publish: () => Promise<void>) {
+  const { kit, web } = endpoints();
+  const browser = {
+    offerReplacement: () => Promise.resolve(publish),
+    publishReplacement: () => Promise.reject(new Error("unused")),
+  };
+  const confirmed = vi.fn<() => void>();
+  try {
+    const kitSide = sendReplacement(
+      kit,
+      () => Promise.resolve({ invite: "example invite", deviceKey: nonce }),
+      async (confirm) => {
+        await confirm();
+        confirmed();
+      },
+    );
+    const popupSide = acceptPopup(web, () => {})
+      .then(() => publishReplacement(browser, web))
+      .catch((error: unknown) => {
+        web.reportFailure(error);
+        throw error;
+      });
+    const [popup, kitResult] = await Promise.allSettled([popupSide, kitSide]);
+    return { popup, kit: kitResult, confirmed };
+  } finally {
+    kit.close();
+    web.close();
+  }
+}
+
+test("the replacement publishes after losing the permission log race once", async () => {
+  const publish = vi
+    .fn<() => Promise<void>>()
+    .mockRejectedValueOnce(new ApiFailure("conflict"))
+    .mockResolvedValue();
+  const { popup, kit, confirmed } = await runReplacement(publish);
+  expect([popup.status, kit.status]).toEqual(["fulfilled", "fulfilled"]);
+  expect(publish).toHaveBeenCalledTimes(2);
+  expect(confirmed).toHaveBeenCalledOnce();
+});
+
+test("the replacement gives up after three lost races: an interrupted publication, and the kit side is told it failed", async () => {
+  const publish = vi.fn<() => Promise<void>>().mockRejectedValue(new ApiFailure("conflict"));
+  const { popup, kit, confirmed } = await runReplacement(publish);
+  expect(publish).toHaveBeenCalledTimes(3);
+  expect(reasonOf(popup)).toBeInstanceOf(MembershipPublishInterrupted);
+  expect(reasonOf(popup)).toMatchObject({ step: "replacement" });
+  expect(reasonOf(kit)).toBeInstanceOf(RecoveryPeerFailed);
+  // The kit side learns that the publication was interrupted, which it cannot tell from a lost race.
+  expect(reasonOf(kit)).toMatchObject({ interrupted: true });
+  expect(confirmed).not.toHaveBeenCalled();
+});
+
+test("the replacement does not retry a failure that is not a conflict", async () => {
+  const failure = new ApiFailure("network");
+  const publish = vi.fn<() => Promise<void>>().mockRejectedValue(failure);
+  const { popup, kit } = await runReplacement(publish);
+  expect(publish).toHaveBeenCalledOnce();
+  expect(reasonOf(popup)).toBe(failure);
+  expect(reasonOf(kit)).toBeInstanceOf(RecoveryPeerFailed);
+  expect(reasonOf(kit)).toMatchObject({ interrupted: false });
+});
+
+function receiveWith(complete: () => Promise<boolean>) {
+  const { kit, web } = endpoints();
+  const capsule: RecoveryCapsule = {
+    kitKey: nonce,
+    head: { seq: 7, hash: nonce },
+    state: Uint8Array.of(1),
+    pending: [],
+    grant: Uint8Array.of(2),
+  };
+  const sender = {
+    offer: () => Promise.resolve(),
+    handoff: () => Promise.resolve({ ...capsule, state: Uint8Array.of(1) }),
+    retire: () => Promise.resolve(),
+  };
+  const receiver = {
+    recipient: () => ({ deviceKey: nonce, invite: "example invite", retainedUser: null }),
+    activate: () => Promise.resolve(),
+    stage: () => Promise.resolve(),
+    complete,
+  };
+  return Promise.allSettled([
+    sendRecovery(kit, sender, () => {}),
+    acceptPopup(web, () => {})
+      .then(() => receiveRecovery(web, receiver, () => {}))
+      .catch((error: unknown) => {
+        web.reportFailure(error);
+        throw error;
+      }),
+  ]).finally(() => {
+    kit.close();
+    web.close();
+  });
+}
+
+test("the 4.7 receipt publishes after losing the permission log race, and gives up after three", async () => {
+  const once = vi
+    .fn<() => Promise<boolean>>()
+    .mockRejectedValueOnce(new ApiFailure("conflict"))
+    .mockResolvedValue(true);
+  expect((await receiveWith(once)).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+  expect(once).toHaveBeenCalledTimes(2);
+  const always = vi.fn<() => Promise<boolean>>().mockRejectedValue(new ApiFailure("conflict"));
+  const [, receiving] = await receiveWith(always);
+  expect(always).toHaveBeenCalledTimes(3);
+  const reason = reasonOf(receiving);
+  expect(reason).toBeInstanceOf(MembershipPublishInterrupted);
+  expect(reason).toMatchObject({ step: "receipt" });
 });
