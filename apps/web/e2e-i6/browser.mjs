@@ -16,6 +16,30 @@ export async function device(browser, server) {
   return control(context, page, server);
 }
 
+// t460: an iPhone Safari tab that was not added to the home screen. WebKit exposes no Push API or
+// Notification there, and navigator.standalone is false. No push stub: the tab has nothing to stub.
+const IPHONE_SAFARI =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
+
+export async function safariTab(browser) {
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    userAgent: IPHONE_SAFARI,
+    viewport: { width: 390, height: 844 },
+  });
+  await context.addInitScript(removePush);
+  const page = await context.newPage();
+  return { context, page };
+}
+
+function removePush() {
+  for (const name of ["PushManager", "PushSubscription", "Notification"]) delete globalThis[name];
+  Object.defineProperty(Navigator.prototype, "standalone", {
+    configurable: true,
+    get: () => false,
+  });
+}
+
 function installPushStub(subscriptionAddress) {
   if (!("PushManager" in globalThis)) return;
   // Substitute browser permission and subscription for the external Push

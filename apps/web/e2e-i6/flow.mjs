@@ -2,7 +2,7 @@
 /* oxlint-disable import/max-dependencies -- The scenario composes the product UI, Relay, and Push fixture. */
 import { expect, test as playwright } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
-import { button, device, pair, register } from "./browser.mjs";
+import { button, device, pair, register, safariTab } from "./browser.mjs";
 import { relayUrl, startServer, webOrigin } from "./server.mjs";
 
 export const test = playwright.extend({
@@ -20,6 +20,11 @@ export const test = playwright.extend({
       await use({
         server,
         newDevice,
+        async newTab() {
+          const result = await safariTab(browser);
+          contexts.push(result.context);
+          return result;
+        },
         async kitPage() {
           const context = await browser.newContext();
           contexts.push(context);

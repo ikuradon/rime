@@ -404,12 +404,30 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       const fixtureWriter = await writer(await readDeviceSecret(newWriter));
       try {
         await fixtureWriter.appendMarked(Uint8Array.of(0x7b));
-        const kit = await beginAndRevoke(world, replacementFile);
+        // t460: N is an iPhone Safari tab (no Push API or Notification, not added to the home screen).
+        const tab = await world.newTab();
+        const kit = await beginAndRevoke(world, replacementFile, tab.page);
         const [next] = await Promise.all([
           kit.context().waitForEvent("page"),
           button(kit, "新しいブラウザで続ける").click(),
         ]);
-        await status(next, "この端末で復旧できました。");
+        await status(
+          next,
+          "この端末で復旧できました。端末一覧で見覚えのない端末がないか確かめ、アプリの許可を確認し直してください。",
+        );
+        await next.getByRole("link", { name: "端末一覧を開く", exact: true }).click();
+        await expect(next.getByRole("heading", { name: "端末", level: 1 })).toBeVisible();
+        await expect(
+          next.getByText(/^この Safari のタブでは、署名と通知は使えません。/u),
+        ).toBeVisible();
+        await expect(next.getByRole("navigation", { name: "メインメニュー" })).toHaveCount(0);
+        await expect(next.getByText("この端末", { exact: true })).toBeVisible();
+        expect(
+          await next.evaluate(
+            async () => (await navigator.serviceWorker.getRegistrations()).length,
+          ),
+        ).toBe(0);
+        await shoot(next, "safari-tab-devices", pictures);
         expect(db.devices().find(({ key }) => key === fixtureWriter.key)?.state).toBe("revoked");
         expect(server.keys()).toEqual(originalKeys);
         await paired.page.goto(`${webOrigin}/devices`);
