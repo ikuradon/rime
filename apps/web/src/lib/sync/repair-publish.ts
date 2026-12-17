@@ -119,8 +119,9 @@ async function saveRepaired(
     const index = carriedTagIndex(options, state, wrap, opened.carriedTags);
     const next = opened.anchor();
     try {
+      const anchor = next.toBytes();
       const row: LocalLog = {
-        anchor: next.toBytes(),
+        anchor,
         head: next.head,
         epoch: checkpoint.info.epoch,
         memberVersion: checkpoint.info.member_version,
@@ -144,6 +145,8 @@ async function saveRepaired(
           : { plaintextVersion: 2, history: new Map(state.shared.history) }),
         // N の最初の行は、自分で公開した H+1。これを最新の復旧の ID にする（越えた読み手の行と同じ。設定の写しの束縛）。
         repair: { ...next.head },
+        // この端末が新しい端末やキットに渡す起点（P 以前のペアリングのアンカーの代わり。head は `repair`）。
+        repairAnchor: anchor.slice(),
       };
       if (!(await store.save(saved === undefined ? undefined : saved.head, row)))
         throw new ApiFailure("conflict");

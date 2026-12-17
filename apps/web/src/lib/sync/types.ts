@@ -113,6 +113,12 @@ export interface PermissionSnapshot {
    * to (docs/i6-log-repair.md, 権限と一回性). Absent when this log has crossed no repair.
    */
   readonly repair?: SyncHead;
+  /**
+   * The anchor at `repair` (its head equals `repair`). A device seals it into new devices and kits when `repair` is after
+   * its pairing anchor (docs/i6-log-repair.md). Absent when this log has crossed no repair, or crossed it before this
+   * field was stored.
+   */
+  readonly repairAnchor?: Uint8Array;
   lastNarrowing?(client: string): number;
   /** Position of the last connection, logout or block in the verified log. */
   connectionSeq?(client: string): number;

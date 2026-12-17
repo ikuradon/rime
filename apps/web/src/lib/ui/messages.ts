@@ -3,6 +3,7 @@ import { protocolMismatchMessage } from "../api/error.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { QrChecking } from "../account/qr-cleanup.ts";
+import { REPAIR_ANCHOR_MISSING, RepairAnchorMissing } from "../account/offer-anchor.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
@@ -38,6 +39,7 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
+  if (error instanceof RepairAnchorMissing) return REPAIR_ANCHOR_MISSING;
   if (error instanceof PermissionLogStopped && error.reason === "reregister")
     return REPAIR_REREGISTER;
   if (error instanceof PermissionLogStopped && error.reason !== "protocol_mismatch") {

@@ -111,11 +111,33 @@ export async function firstReadLog(
   const anchor = reader.wasm.TrustAnchor.fromBytes(bytes);
   try {
     const repair = await anchorRepair(reader, anchor, "ordinary");
-    if (repair !== undefined) row.repair = repair;
+    if (repair !== undefined) {
+      invariant(sameHead(repair, row.head));
+      markRepair(reader.wasm, row, bytes);
+    }
   } finally {
     anchor.free();
   }
   return row;
+}
+
+/**
+ * 行の最新の復旧の ID（`repair`）を、その位置のアンカーと一緒に置く。ID はアンカーの head から採るので、
+ * `repairAnchor` の head は常に `repair` と同じ（新しい端末やキットに渡すアンカーの選び方の前提。
+ * docs/i6-log-repair.md の「新しい端末とキットに渡すアンカー」）。
+ */
+export function markRepair(
+  wasm: Pick<SyncWasm, "TrustAnchor">,
+  row: LocalLog,
+  bytes: Uint8Array,
+): void {
+  const anchor = wasm.TrustAnchor.fromBytes(bytes);
+  try {
+    row.repair = { ...anchor.head };
+    row.repairAnchor = bytes.slice();
+  } finally {
+    anchor.free();
+  }
 }
 
 /** 越えた公開済みの復旧の H+1（R-c）。キットの 4.7 の offer と F9 の K→N の封入に、この位置のアンカーを使う。 */
@@ -218,7 +240,9 @@ async function readPages(
         );
         adopt(row, repaired);
         // 越えた H+1 を、この端末が確かめた最新の復旧の ID にする（設定の写しの束縛。「権限と一回性」）。
-        row.repair = { ...row.head };
+        // その位置のアンカーも残す（この端末が新しい端末やキットに渡す起点）。
+        markRepair(reader.wasm, row, row.anchor);
+        invariant(row.repair !== undefined && sameHead(row.repair, row.head));
         start = structuredClone(row);
         trace.crossed.push({ head: { ...row.head }, anchor: row.anchor.slice() });
         restart = true;

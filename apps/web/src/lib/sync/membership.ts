@@ -7,7 +7,14 @@ import {
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/index.ts";
 import { writableCheckpointVersion } from "./checkpoint.ts";
-import { firstLocalLog, firstReadLog, readLatest, sameHead, type Reader } from "./read.ts";
+import {
+  firstLocalLog,
+  firstReadLog,
+  markRepair,
+  readLatest,
+  sameHead,
+  type Reader,
+} from "./read.ts";
 import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
@@ -59,6 +66,22 @@ function firstRow(
     : Promise.resolve(firstLocalLog(options.wasm, options.anchor));
 }
 
+/**
+ * 4.7 の受け手の行に、キットが越えた復旧の ID を置く（`publishMembership` の 4.7 の受け手の注記）。受け取ったアンカーがその H+1
+ * （`repairOfAnchor` はアンカーの位置の ID だけを返す）なので、新しい端末やキットに渡すアンカーにもする。
+ */
+async function capsuleRepair(
+  options: PermissionLogOptions,
+  row: LocalLog,
+  capsule: NonNullable<Awaited<ReturnType<LogStore["readRecovery"]>>>,
+): Promise<void> {
+  const repair = await repairOfAnchor(options, capsule);
+  invariant(repair !== null);
+  if (repair === undefined || row.repair !== undefined) return;
+  markRepair(options.wasm, row, options.anchor);
+  invariant(row.repair !== undefined && sameHead(row.repair, repair));
+}
+
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
 export async function publishMembership(
   options: PermissionLogOptions & { roster?: DeviceList },
@@ -73,11 +96,7 @@ export async function publishMembership(
   // 4.7 の受け手: キットが越えた復旧の H+1（認証済みの offer で受け取ったアンカーと照合した capsule の値）を、この端末の
   // 最新の復旧の ID にする。古い state を戻すかに関わらない（公開が確定した後に行の保存だけが失敗し、確定済みの
   // checkpoint の読み直しから完了する再開でも、ID を保存してから capsule を消す）。自分で越えた、より新しい復旧は残す。
-  if (capsule) {
-    const repair = await repairOfAnchor(options, capsule);
-    invariant(repair !== null);
-    if (repair !== undefined && row.repair === undefined) row.repair = repair;
-  }
+  if (capsule) await capsuleRepair(options, row, capsule);
   let grant: Uint8Array | undefined;
   if (capsule && sameHead(row.head, capsule.head) && row.state === undefined) {
     await anchorEpoch(options, row);

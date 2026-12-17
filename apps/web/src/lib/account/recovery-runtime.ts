@@ -4,6 +4,7 @@ import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
 import { InvalidLog, permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
+import { REPAIR_ANCHOR_MISSING, RepairAnchorMissing } from "./offer-anchor.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 
 declare const RIME_WEB_ORIGIN: string;
@@ -62,6 +63,7 @@ export function recoveryError(error: unknown, retiring = false): string {
 function recoveryMessage(error: unknown, retiring: boolean): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
   if (error === updateRequired) return permissionLogUpdateMessage;
+  if (error instanceof RepairAnchorMissing) return REPAIR_ANCHOR_MISSING;
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
   if (error instanceof ApiFailure && error.code === "protocol_mismatch") return versionMismatch;
