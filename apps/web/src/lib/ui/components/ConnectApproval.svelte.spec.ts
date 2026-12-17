@@ -8,6 +8,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, hex, stallTransactions, tab } from "../../storage/test-support.ts";
 import { SAVE_STALLED_NOTICE } from "../storage-stall.ts";
+import { OUTCOME_UNAVAILABLE_NOTICE, PRESS_OUTCOME_MS } from "../shared-choice.ts";
+import { startApprovalPageDiagnostics } from "../approval-diagnostics.ts";
+import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
 import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
 import type { Connection } from "../../storage/connection.ts";
 import { connectSecretTag } from "../../signer/connect-tag.ts";
@@ -47,7 +50,7 @@ const pending: ApprovalPending = {
   validUntilMax: 3000,
 };
 const mocks = vi.hoisted(() => ({
-  outcome: vi.fn<(account: unknown, job: string) => Promise<JobOutcome>>(),
+  outcome: vi.fn<(account: unknown, job: string, diagnostics?: unknown) => Promise<JobOutcome>>(),
   wake: vi.fn<() => Promise<void>>(() => Promise.resolve()),
 }));
 
@@ -392,19 +395,65 @@ test("closing the sheet (unmount) undecided puts the request back on the strip",
   expect(mocks.wake).not.toHaveBeenCalled();
 });
 
+const SAVE_FAILED = "判断を保存できませんでした。もう一度お試しください。";
+
 test("a failed save says so and leaves the form", async () => {
   const { mailbox, open } = await setup();
   await mailbox.projectTagged(accountId, device, wait, pending, tag);
   open();
   const deny = await screen.findByRole("button", { name: "拒否" });
-  mocks.outcome.mockRejectedValueOnce(new Error("offline"));
+  // A save that fails for a reason other than a stall keeps the generic text.
+  vi.spyOn(SharedMailbox.prototype, "submit").mockRejectedValueOnce(new Error("boom"));
   await userEvent.setup().click(deny);
-  expect(await screen.findByRole("alert")).toHaveProperty(
-    "textContent",
-    "判断を保存できませんでした。もう一度お試しください。",
-  );
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", SAVE_FAILED);
   expect((await mailbox.read(ids))?.phase).toBe("ready");
   expect(mocks.wake).not.toHaveBeenCalled();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }).disabled).toBe(false);
+});
+
+test("t464: a press whose server check fails says nothing was saved, writes no row, and leaves the form usable", async () => {
+  const { mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  open();
+  const deny = await screen.findByRole("button", { name: "拒否" });
+  const submit = vi.spyOn(SharedMailbox.prototype, "submit");
+  mocks.outcome.mockRejectedValueOnce(new Error("offline"));
+  await userEvent.setup().click(deny);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(OUTCOME_UNAVAILABLE_NOTICE);
+  expect(screen.queryByText(SAVE_FAILED)).toBeNull();
+  // Nothing was written: no mailbox transaction began, the row is still ready, the worker was not woken.
+  expect(submit).not.toHaveBeenCalled();
+  expect((await mailbox.read(ids))?.phase).toBe("ready");
+  expect(mocks.wake).not.toHaveBeenCalled();
+  const again = await ready(screen.getByRole<HTMLButtonElement>("button", { name: "拒否" }));
+  // The form is usable: a retry with a healthy server saves.
+  await userEvent.setup().click(again);
+  expect(await screen.findByText("判断を保存しました。共有の確認を待っています。")).toBeTruthy();
+  expect(screen.queryByText(OUTCOME_UNAVAILABLE_NOTICE)).toBeNull();
+  expect((await mailbox.read(ids))?.phase).toBe("submitted");
+});
+
+test("t464: a press hands the page diagnostics and the press limit to the server check", async () => {
+  const { db, mailbox, open } = await setup();
+  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  const diagnostics = new WorkerDiagnostics(db);
+  const stop = startApprovalPageDiagnostics(diagnostics);
+  try {
+    open();
+    const deny = await screen.findByRole("button", { name: "拒否" });
+    mocks.outcome.mockClear();
+    await userEvent.setup().click(deny);
+    await screen.findByText("判断を保存しました。共有の確認を待っています。");
+    expect(mocks.outcome).toHaveBeenCalledWith(
+      expect.anything(),
+      job,
+      diagnostics,
+      PRESS_OUTCOME_MS,
+    );
+  } finally {
+    stop();
+  }
 });
 
 test("B1: a save that does not settle says saving could not be confirmed and frees the buttons", async () => {

@@ -131,8 +131,10 @@ export function approvalOutcome(
   account: Account,
   job: string,
   diagnostics?: WorkerDiagnostics,
+  /** The watcher and the navigation keep 4 s; only a pressed decision asks for more (`submitSharedChoice`). */
+  timeoutMs = 4000,
 ): Promise<JobOutcome> {
-  const signal = AbortSignal.timeout(4000);
+  const signal = AbortSignal.timeout(timeoutMs);
   const jobs = new Jobs(account.api.withSignal(signal));
   if (diagnostics === undefined) return jobs.outcome(job);
   const attempt = crypto.randomUUID();

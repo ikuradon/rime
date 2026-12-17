@@ -10,7 +10,11 @@
     matchesApproval,
     signatureExpired,
   } from "../shared-navigation.ts";
-  import { submitSharedChoice } from "../shared-choice.ts";
+  import {
+    isOutcomeUnavailable,
+    OUTCOME_UNAVAILABLE_NOTICE,
+    submitSharedChoice,
+  } from "../shared-choice.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
   // B1: storage that never answers (docs in storage/stall.ts).
   import { isStorageStalled, settleOnStall } from "../../storage/index.ts";
@@ -47,6 +51,8 @@
   let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
+  // The server check before the save failed: nothing was written, the form stays usable.
+  let outcomeUnavailable = $state(false);
   // B1: the saving of a decision could not be confirmed / the mailbox could not be read in time.
   let saveStalled = $state(false);
   let readStalled = $state(false);
@@ -187,6 +193,7 @@
     const form = row;
     if (form?.phase !== "ready" || submitting || decisionsBlocked) return;
     failure = false;
+    outcomeUnavailable = false;
     // The save notice belongs to the attempted decision: only a confirmed save or a non-ready row answers it.
     submitting = true;
     try {
@@ -203,6 +210,7 @@
     } catch (error) {
       // A stalled save has an unknown outcome. A retry is refused unless the row is still ready.
       if (isStorageStalled(error)) saveStalled = true;
+      else if (isOutcomeUnavailable(error)) outcomeUnavailable = true;
       else failure = true;
     } finally {
       submitting = false;
@@ -383,6 +391,9 @@
   {#if failure}
     <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
   {/if}
+  {#if outcomeUnavailable}
+    <p class="error" role="alert">{OUTCOME_UNAVAILABLE_NOTICE}</p>
+  {/if}
   {#if saveStalled}
     <p class="error" role="alert">{SAVE_STALLED_NOTICE}</p>
   {/if}
@@ -464,6 +475,9 @@
 {/if}
 {#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+{/if}
+{#if outcomeUnavailable && row === undefined}
+  <p class="error" role="alert">{OUTCOME_UNAVAILABLE_NOTICE}</p>
 {/if}
 {#if (saveStalled && row === undefined) || ((readStalled || storageStalled) && !saveStalled)}
   <p class="error" role="alert">{saveStalled ? SAVE_STALLED_NOTICE : READ_STALLED_NOTICE}</p>
