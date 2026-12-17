@@ -480,7 +480,7 @@ export function harnessDeviceEnv(
         },
       };
       const steps: Partial<Record<SasPoint, () => void>> = {
-        // リース（本物の Web Lock）を取る。取れなければ「別のタブで…」。
+        // リース（本物の Web Lock）を取る。取れなければ「この端末で、別の追加や登録の準備がまだ終わっていません。…」。
         P0: () => {
           void navigator.locks
             .request(SAS_LOCK, { ifAvailable: true }, (lock) => {
