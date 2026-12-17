@@ -3,11 +3,12 @@
  *
  * A hold is a transaction of this realm in the main database that has been stuck for `HOLD_MS`
  * (`TransactionCensus.heldSince`); a momentary wait is not one. Each hold has one `sw-event-held` row, rewritten
- * while it lasts (`pending` > 0, `durationMs` = age of the hold) and when it ends (`pending` 0). A row that repeats
+ * while it lasts (`pending` > 0 and `txs`, the open transactions by mode, store names and age; `durationMs` = age of
+ * the hold) and when it ends (`pending` 0). A row that repeats
  * an event and job already written during the hold is only counted (`count` of the held row). Writing the rows is the
  * event scope's part (`event-scope.ts`).
  */
-import type { TransactionCensus } from "../storage/index.ts";
+import { pendingField, type TransactionCensus } from "../storage/index.ts";
 import type { Diagnostic, WorkerDiagnostics } from "./diagnostics.ts";
 
 export type SwEventType = "push" | "notificationclick" | "message" | "activate";
@@ -119,6 +120,8 @@ export class HoldTracker {
       swEvent: hold.swEvent,
       count: hold.repeated,
       pending: open,
+      // t480: which transactions are stuck (none once the hold has ended).
+      ...pendingField(this.options.census, this.options.database, open),
       durationMs: Math.max(0, Date.now() - hold.since),
     });
   }

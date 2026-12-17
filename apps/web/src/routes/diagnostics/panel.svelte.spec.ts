@@ -53,6 +53,22 @@ test("the default build folds the records and has no probe controls in the sheet
   expect(screen.queryByRole("button", { name: "試験通知を出す" })).toBeNull();
 });
 
+test("a held-event row shows the transactions it names, in the page and in the copy text", async () => {
+  const db = new Connection();
+  const txs = "job-fence:rw:meta+approval_mailbox:792870,-:ro:approval_mailbox:3100,rest=2";
+  try {
+    const diagnostics = new WorkerDiagnostics(db);
+    diagnostics.local("approval-landed", { job: "c".repeat(64), txs });
+    await diagnostics.flush();
+  } finally {
+    db.close();
+  }
+  const { default: Panel } = await import("./DiagnosticsPanel.svelte");
+  render(Panel, { sheet: true });
+  await screen.findByText("記録 1 件");
+  expect(screen.getByLabelText("サービスワーカーの記録").textContent).toContain(`txs=${txs}`);
+});
+
 test("the probe build shows the folded controls but never reads or clears the landing query", async () => {
   vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
   const { default: Panel } = await import("./DiagnosticsPanel.svelte");

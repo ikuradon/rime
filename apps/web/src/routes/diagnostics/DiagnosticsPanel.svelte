@@ -112,6 +112,8 @@
       // B1: a SW event's start and end, and the transactions it left open in the main database.
       ["swEvent", row.swEvent],
       ["pending", row.pending],
+      // t480: those transactions by mode, store names and age in ms, oldest first.
+      ["txs", row.txs],
     ]
       .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
       .join("");
