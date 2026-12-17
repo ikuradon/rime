@@ -22,6 +22,7 @@ import type { SasStage } from "./device-sheets.ts";
 import { describeError } from "./messages.ts";
 import { attemptAdded, type BrowserOffer } from "./qr-offer.ts";
 import { SasEnded, type SasControls, type SasUi } from "./sas-flow.ts";
+import { REGISTRATION_BUSY_TEXT } from "./registration-busy.ts";
 import { ignore, sleep } from "./time.ts";
 
 /** 段階の順（2.1。前にしか進まない）。 */
@@ -116,7 +117,7 @@ function knownFailure(cause: unknown, closed: boolean): string | undefined {
     };
     return messages[cause.reason];
   }
-  if (cause instanceof RegistrationBusy) return "別のタブで端末の登録が進行中です。";
+  if (cause instanceof RegistrationBusy) return REGISTRATION_BUSY_TEXT;
   if (cause instanceof QrRetainedClosed)
     return "保持していた登録の終了を確認しました。新しい照合を始めてください。";
   if (cause instanceof Error && cause.message === "recovery_lock_unavailable")

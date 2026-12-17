@@ -31,6 +31,7 @@ import {
   type Observed,
   type Sent,
 } from "./sas-integration/integration-support.ts";
+import { REGISTRATION_BUSY_TEXT } from "./registration-busy.ts";
 import { sleep } from "./time.ts";
 
 /*
@@ -487,7 +488,7 @@ test.skipIf(!available)(
       await first.controlled;
       const second = d1Attempt(later, sid);
       await second.attempt.ran;
-      expect(second.attempt.failure).toBe("別のタブで端末の登録が進行中です。");
+      expect(second.attempt.failure).toBe(REGISTRATION_BUSY_TEXT);
       expect(laterNet.sent).toHaveLength(0);
       first.stopAndClose();
       const measured = await measure(owner, net, first);

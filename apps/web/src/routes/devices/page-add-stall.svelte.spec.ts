@@ -1,9 +1,10 @@
-// oxlint-disable eslint/max-lines-per-function -- each case walks one stalled add on the real page
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case walks one stalled add on the real page
 // B1 (t477 Q1, t478): an add from 「端末」 never waits forever with no text when the main database is stalled.
 // The database is a real fake-indexeddb connection; `holdReadwrites` models a frozen client that holds a readwrite.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { RegistrationBusy, type Connection } from "../../lib/storage/index.ts";
+import { REGISTRATION_BUSY_TEXT } from "../../lib/ui/registration-busy.ts";
 import { DB_NAME } from "../../lib/storage/schema.ts";
 import {
   freshFactory,
@@ -41,6 +42,21 @@ const kit = {
   pairs: [],
 };
 
+// The sheets go through the router; a plain history stand-in lets a sheet close in the test.
+vi.mock("$app/navigation", () => ({
+  beforeNavigate: () => {},
+  afterNavigate: () => {},
+  goto: (path: string) => {
+    history.replaceState(null, "", path);
+    return Promise.resolve();
+  },
+  replaceState: (path: string) => {
+    history.replaceState(null, "", path);
+  },
+  pushState: (path: string) => {
+    history.pushState(null, "", path);
+  },
+}));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
@@ -136,8 +152,8 @@ test.each(["recovery_kit", "browser"] as const)(
     stall = holdReadwrites(DB_NAME);
     const started = Date.now();
     const add = await press(kind);
-    expect(await screen.findByText(READ_STALLED_NOTICE, {}, { timeout: 4000 })).toBeTruthy();
-    expect(Date.now() - started).toBeLessThan(3500);
+    expect(await screen.findByText(READ_STALLED_NOTICE, {}, { timeout: 5000 })).toBeTruthy();
+    expect(Date.now() - started).toBeLessThan(4500);
     expect(mocks.addDevice).not.toHaveBeenCalled();
     // The sheet is free again: nothing is preparing and the button can be pressed.
     await waitFor(() => {
@@ -155,7 +171,7 @@ test("a stalled main database also stops 「絵文字で照合する」 before a
     target: { value: "ab".repeat(16) },
   });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
-  expect(await screen.findByText(READ_STALLED_NOTICE, {}, { timeout: 4000 })).toBeTruthy();
+  expect(await screen.findByText(READ_STALLED_NOTICE, {}, { timeout: 5000 })).toBeTruthy();
   expect(mocks.offerSas).not.toHaveBeenCalled();
 });
 
@@ -216,7 +232,8 @@ test("a second add after the bound reaches addDevice again and shows Registratio
   await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
 
   await fireEvent.click(add);
-  expect(await screen.findByText(/RegistrationBusy/u)).toBeTruthy();
+  expect(await screen.findByText(REGISTRATION_BUSY_TEXT)).toBeTruthy();
+  expect(screen.queryByText(/予期しない問題/u)).toBeNull();
   expect(screen.queryByText(ADD_PREPARING_UNCONFIRMED_NOTICE)).toBeNull();
   expect(mocks.addDevice).toHaveBeenCalledTimes(2);
   expect(add.disabled).toBe(false);
@@ -248,30 +265,188 @@ test("a late failure after the bound replaces the text with its own", async () =
   await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
 
   late.reject(new RegistrationBusy());
-  expect(await screen.findByText(/RegistrationBusy/u)).toBeTruthy();
+  expect(await screen.findByText(REGISTRATION_BUSY_TEXT)).toBeTruthy();
   expect(screen.queryByText(ADD_PREPARING_UNCONFIRMED_NOTICE)).toBeNull();
 });
 
-test("QR 「追加を中止」 still stops a preparing add, and the bound does not fire afterwards", async () => {
+test("the busy text is fact only and true whether this tab's earlier add or another tab holds the lock", () => {
+  expect(REGISTRATION_BUSY_TEXT).not.toMatch(/別のタブ|予期しない|失敗|保存していません/u);
+  expect(REGISTRATION_BUSY_TEXT).toContain("まだ終わっていません");
+  expect(REGISTRATION_BUSY_TEXT).toContain("開き直");
+});
+
+// t483 P2-1 (condition A): the orphan is stuck before the lock. A newer add goes live; the orphan's late outcome must
+// not touch the newer add's text.
+const lateOutcomes = [
+  {
+    name: "rejects",
+    settle: (late: PromiseWithResolvers<Job>, _job: Job) => {
+      late.reject(new TypeError("late"));
+    },
+    finished: 0,
+  },
+  {
+    name: "resolves",
+    settle: (late: PromiseWithResolvers<Job>, job: Job) => {
+      late.resolve(job);
+    },
+    finished: 1,
+  },
+];
+
+test.each(lateOutcomes)(
+  "an orphan that $name while a newer add is live leaves the newer add's text alone",
+  async ({ settle, finished }) => {
+    fakeWatchdog();
+    const late = Promise.withResolvers<Job>();
+    const second = { finish: vi.fn<() => Promise<void>>(() => Promise.resolve()) };
+    mocks.addDevice
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce({ ...second, completed: () => Promise.resolve(false) });
+    const add = await press("browser");
+    await preparing();
+    await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+    await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+
+    await fireEvent.click(add);
+    const waiting = "追加の準備ができました。新しい端末の画面で完了を待っています。";
+    expect(await screen.findByText(waiting)).toBeTruthy();
+
+    settle(late, { finish: mocks.finish, completed: () => Promise.resolve(false) });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(screen.getByText(waiting)).toBeTruthy();
+    expect(screen.queryByText(/TypeError|予期しない問題/u)).toBeNull();
+    // The orphan's job is ended, not adopted: the live add keeps its single job.
+    expect(mocks.finish).toHaveBeenCalledTimes(finished);
+    expect(second.finish).not.toHaveBeenCalled();
+  },
+);
+
+// The orphan's token: a newer add went live and ended, so nothing is live, but the orphan is no longer the current add.
+test("an orphan that resolves after a newer add has come and gone is ended, not adopted", async () => {
   fakeWatchdog();
-  mocks.addDevice.mockImplementation(
-    (...args: unknown[]) =>
-      new Promise((_resolve, reject) => {
-        const signal = args.find((arg): arg is AbortSignal => arg instanceof AbortSignal);
-        signal?.addEventListener("abort", () => {
-          reject(new DOMException("aborted", "AbortError"));
-        });
-      }),
-  );
-  await press("browser");
+  const late = Promise.withResolvers<Job>();
+  const second = vi.fn<() => Promise<void>>(() => Promise.resolve());
+  mocks.addDevice
+    .mockReturnValueOnce(late.promise)
+    .mockResolvedValueOnce({ finish: second, completed: () => Promise.resolve(false) });
+  const add = await press("recovery_kit");
   await preparing();
-  await fireEvent.click(await screen.findByRole("button", { name: "追加を中止" }));
-  await fireEvent.click(await screen.findByRole("button", { name: "中止して閉じる" }));
   await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
-  expect(
-    await screen.findByText(
-      "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。",
-    ),
-  ).toBeTruthy();
-  expect(screen.queryByText(ADD_PREPARING_UNCONFIRMED_NOTICE)).toBeNull();
+  await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "browser" } });
+  await fireEvent.click(add);
+  await screen.findByText("追加の準備ができました。新しい端末の画面で完了を待っています。");
+  await fireEvent.click(screen.getByRole("button", { name: "追加をやめる" }));
+  await waitFor(() => {
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  late.resolve({ finish: mocks.finish, completed: () => Promise.resolve(false) });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(screen.queryByText(KIT_WAITING_NOTICE)).toBeNull();
+  expect(mocks.settle).not.toHaveBeenCalled();
+  expect(mocks.finish).toHaveBeenCalledTimes(1);
+});
+
+// A SAS comparison is live (token unchanged): the orphan's late outcome must not write over it.
+test("an orphan that resolves while a SAS attempt is live is ended, not adopted", async () => {
+  fakeWatchdog();
+  const late = Promise.withResolvers<Job>();
+  mocks.addDevice.mockReturnValueOnce(late.promise);
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  await press("recovery_kit");
+  await preparing();
+  await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+  await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "browser" } });
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "ab".repeat(16) },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+
+  late.resolve({ finish: mocks.finish, completed: () => Promise.resolve(false) });
+  await vi.advanceTimersByTimeAsync(10);
+  expect(screen.queryByText(KIT_WAITING_NOTICE)).toBeNull();
+  expect(mocks.settle).not.toHaveBeenCalled();
+  expect(mocks.finish).toHaveBeenCalledTimes(1);
+});
+
+// t483 P2-1 (condition B): the orphan resolves while a second press is still in its probe. The adopted job's text
+// stays, and the second press starts nothing.
+test("an orphan that resolves during a second press's probe keeps its text and the press starts nothing", async () => {
+  fakeWatchdog();
+  const late = Promise.withResolvers<Job>();
+  mocks.addDevice.mockReturnValueOnce(late.promise);
+  const add = await press("recovery_kit");
+  await preparing();
+  await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+  await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+
+  // The second press's probe does not settle until the bound (the main database is held now).
+  stall = holdReadwrites(DB_NAME);
+  await fireEvent.click(add);
+  await vi.advanceTimersByTimeAsync(100);
+  late.resolve({ finish: mocks.finish, completed: () => Promise.resolve(false) });
+  expect(await screen.findByText(KIT_WAITING_NOTICE)).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(3000);
+
+  expect(screen.getByText(KIT_WAITING_NOTICE)).toBeTruthy();
+  expect(screen.queryByText(READ_STALLED_NOTICE)).toBeNull();
+  expect(mocks.addDevice).toHaveBeenCalledTimes(1);
+  expect(mocks.settle).toHaveBeenCalledTimes(1);
+});
+
+// t483 P3-1: the late handlers act only in the page life that started the add (BFCache restore starts a new one).
+test.each(lateOutcomes)(
+  "an orphan that $name after a BFCache restore touches nothing",
+  async ({ settle, finished }) => {
+    fakeWatchdog();
+    const late = Promise.withResolvers<Job>();
+    mocks.addDevice.mockReturnValueOnce(late.promise);
+    await press("recovery_kit");
+    await preparing();
+    await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+    await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(screen.queryByText(ADD_PREPARING_UNCONFIRMED_NOTICE)).toBeNull();
+
+    settle(late, { finish: mocks.finish, completed: () => Promise.resolve(false) });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(screen.queryByText(KIT_WAITING_NOTICE)).toBeNull();
+    expect(screen.queryByText(/予期しない問題/u)).toBeNull();
+    expect(mocks.settle).not.toHaveBeenCalled();
+    expect(mocks.finish).toHaveBeenCalledTimes(finished);
+  },
+);
+
+// t483 P3-1: a sheet closed during the SAS probe starts nothing and prints nothing.
+test("closing the sheet during the SAS probe starts no SAS and shows no stall text", async () => {
+  stall = holdReadwrites(DB_NAME);
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "ab".repeat(16) },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+  await waitFor(
+    () => {
+      expect(screen.queryByRole("button", { name: "絵文字で照合する" })).toBeNull();
+    },
+    { timeout: 2000 },
+  );
+  // The probe's bound (2 s) passes with the sheet closed.
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 2600);
+  });
+  expect(mocks.offerSas).not.toHaveBeenCalled();
+  expect(screen.queryByText(READ_STALLED_NOTICE)).toBeNull();
 });

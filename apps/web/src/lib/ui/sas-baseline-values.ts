@@ -39,7 +39,7 @@ export interface FlowObserved {
    * - `page-ended`: ページの寿命が止まった（文は出さない。文書を離れた）。
    * - `ended:<理由>`: `SasEnded`（照合の画面の理由の文。`cancelled` は「この端末で中止しました。」）。
    * - `rejected:<理由>`: `SasStartRejected`（`used` は「使用済みの照合コードです。…」）。
-   * - `busy`: `RegistrationBusy`（「別のタブで端末の登録が進行中です。」）。
+   * - `busy`: `RegistrationBusy`（`REGISTRATION_BUSY_TEXT`）。
    */
   outcome: string;
   /** D1 の照合の記録（1 日の枠を使った数。`recordSasStart` の確定）。 */
