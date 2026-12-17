@@ -22,8 +22,9 @@
  *   (`WorkerDiagnostics.persist`), with the `sw-event-start`/`sw-event-end` rows of the device check. While an event is
  *   not over after `PERSIST_MS`, the rows so far are also written every `PERSIST_MS` (the diagnostics database only),
  *   so an SW that iOS ends while it holds an event leaves them (a message event's start row is then due as well).
- * - The end row carries the main database's open transactions; if the event then has to wait for them,
- *   `sw-event-released` follows once they have settled.
+ * - The end row carries the main database's open transactions (`pending`, and `txs`: up to five of them, oldest first,
+ *   each with its mode, store names and age); if the event then has to wait for them, `sw-event-released` follows once
+ *   they have settled.
  * - A hold is a main-database transaction of this realm that has been stuck for `HOLD_MS` (see
  *   `TransactionCensus.heldSince`); a momentary wait is not one. Each hold has one `sw-event-held` row, rewritten
  *   while it lasts (`pending` > 0, `durationMs` = age of the hold) and when it ends (`pending` 0). Events that open
@@ -31,7 +32,7 @@
  *   and job already written during the hold is only counted (`count` of the held row), so a long hold does not push
  *   the rows that started it out of the ring. The released row counts the events that opened during the hold.
  */
-import type { TransactionCensus } from "../storage/index.ts";
+import { pendingField, type TransactionCensus } from "../storage/index.ts";
 import type { WorkerDiagnostics } from "./diagnostics.ts";
 import { HoldTracker, type Hold, type SwEventType } from "./event-hold.ts";
 
@@ -216,7 +217,7 @@ export class EventScopes {
 
   /** The end row, after the start row if it is not written yet. */
   private endRows(closing: Closing, drained: boolean, open: number): void {
-    const { run, diagnostics, census } = this.options;
+    const { run, diagnostics, census, database } = this.options;
     const { type, attempt, at, before } = closing;
     this.startRow(closing);
     diagnostics.local("sw-event-end", {
@@ -226,6 +227,8 @@ export class EventScopes {
       durationMs: Math.max(0, Date.now() - at),
       count: Math.max(0, (census?.settled() ?? 0) - before),
       pending: open,
+      // t480: which main-database transactions the event leaves open.
+      ...pendingField(census, database, open),
       result: drained ? "ok" : "timeout",
     });
   }
