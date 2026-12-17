@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
+import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 
 const now = 2_000_000;
@@ -16,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
+  /** The account's main database: a real fake-indexeddb connection, so the add's probe really runs. */
+  db: undefined as unknown,
 }));
 
 const kit = (state: "revocation_pending" | "active", at: number) => ({
@@ -35,6 +38,9 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     account: {
       api: { now: () => now, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
+      get rt() {
+        return { db: mocks.db };
+      },
     },
     get list() {
       return mocks.list;
@@ -95,6 +101,7 @@ const listWith = (device: ReturnType<typeof kit>) => ({
 
 beforeEach(() => {
   restoreDialog = installDialogShim();
+  mocks.db = tab(freshFactory());
   camera = fakeCamera();
   mocks.addDevice.mockResolvedValue({ finish: mocks.finish });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();

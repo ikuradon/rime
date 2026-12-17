@@ -480,7 +480,7 @@ export function harnessDeviceEnv(
         },
       };
       const steps: Partial<Record<SasPoint, () => void>> = {
-        // リース（本物の Web Lock）を取る。取れなければ「別のタブで…」。
+        // リース（本物の Web Lock）を取る。取れなければ「この端末で、別の追加や登録の準備がまだ終わっていません。…」。
         P0: () => {
           void navigator.locks
             .request(SAS_LOCK, { ifAvailable: true }, (lock) => {
@@ -690,6 +690,8 @@ export function harnessDeviceEnv(
       change(key, { state: "active" });
     },
     cancelTransfer: () => Promise.reject(new Error("ui-harness: no transfers")),
+    // B1（t478）: 作り物の環境にはメインのデータベースが無い。追加の前の確かめは、いつも通る。
+    databaseAnswers: () => Promise.resolve(true),
     // 閉じた後の読み直し（docs/ui-s5-plan.md 2.5）。作り物の「サーバ」の一覧を、選んだ答えに直して返す。
     devices: async () => {
       log.readCalls += 1;

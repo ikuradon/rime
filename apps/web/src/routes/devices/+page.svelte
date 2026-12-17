@@ -28,6 +28,8 @@
   } from "../../lib/ui/sheet/controller.svelte.ts";
   import type { SheetTarget } from "../../lib/ui/sheet/sheet-url.ts";
   import {
+    ADD_PREPARING_UNCONFIRMED_NOTICE,
+    ADD_PREPARING_WATCHDOG_MS,
     ADD_STARTING_GUARD,
     ADD_WAITING_GUARD,
     definiteFailure,
@@ -56,6 +58,9 @@
   } from "../../lib/ui/devices.ts";
   import { describeError, describeKitFailure, failureCode } from "../../lib/ui/messages.ts";
   import { KIT_STORAGE_LOST } from "../../lib/ui/storage-lost.ts";
+  import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
+  import { REGISTRATION_BUSY_TEXT } from "../../lib/ui/registration-busy.ts";
+  import { RegistrationBusy } from "../../lib/storage/index.ts";
   import { parseLogBasis, verifyLogBasis } from "../../lib/sync/log-basis.ts";
   import type { Account } from "../../lib/ui/account-flow.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
@@ -323,10 +328,23 @@
     const account = app.account;
     if (account === undefined || busy || shown !== undefined || sasPending) return;
     if (qrJob !== undefined || qrStarting !== undefined || kitJob !== undefined) return;
-    messages.add.error = "";
-    messages.add.notice = "";
-    formError = "";
-    formNotice = "";
+    const life = pageLifetime;
+    // B1（t478）: 照合の開始も、メインのデータベースが書き込みに答えるかを先に確かめる（約 2 秒）。確かめの間は
+    // `busy`（入力と開始を止める）。答えなければ何も始めない。
+    void guarded(async () => {
+      const answers = await deviceEnv().databaseAnswers(account);
+      // 確かめの間にシートを閉じた・ページを離れた・別の追加が始まった: 何も始めず、文も出さない。
+      if (life !== pageLifetime || !addOpen || shown !== undefined || sasPending) return;
+      if (qrJob !== undefined || qrStarting !== undefined || kitJob !== undefined) return;
+      if (!answers) {
+        messages.add.error = READ_STALLED_NOTICE;
+        return;
+      }
+      beginSas(account, sid);
+    }, "add");
+  }
+
+  function beginSas(account: Account, sid: string): void {
     // 新しい試行を始めたら、前の試行の閉じた後の文は一覧の上から消し、前の試行の読み直しと一覧の更新も捨てる
     // （2.1。直し 1 の F2）。
     retireSettled();
@@ -417,6 +435,31 @@
     };
   });
 
+  function failureText(cause: unknown): string {
+    // 登録のロックを持つのが、この画面の前の追加か別のタブかは分からない: どちらでも言える事実だけを書く。
+    if (cause instanceof RegistrationBusy) return REGISTRATION_BUSY_TEXT;
+    return failureCode(cause) === "conflict" && load?.full === true
+      ? `既知の検証点が上限（${MAX_KNOWN_SHARES}）に達しているため、端末を追加できません。`
+      : describeError(cause);
+  }
+
+  // 追加（QR・貼り付け・復旧キット）の通し番号。準備を引き継いだ（`adopt`）追加ごとに進める。約 1 分で見切った前の追加の
+  // 遅い結果は、その後に別の追加が準備を引き継いでいない（番号が同じ）間で、ほかに追加も照合も動いていないときだけ
+  // 画面に触る（t483 の P2-1）。登録のロックで止まっただけの追加（`RegistrationBusy`）や確かめで止まった追加は、準備を
+  // 引き継いでいないので番号を進めず、前の追加の遅い結果をその後も引き継げる（t483 の P2-3）。
+  let addToken = 0;
+  /** 追加・照合のどれかが、画面の状態を持っている（遅い結果が文を上書きしてはならない）。 */
+  function addLive(): boolean {
+    return (
+      qrJob !== undefined ||
+      kitJob !== undefined ||
+      qrStarting !== undefined ||
+      kitPreparing ||
+      shown !== undefined ||
+      sasPending
+    );
+  }
+
   async function guarded(action: () => Promise<void>, channel: Channel = "page"): Promise<void> {
     if (busy) return;
     // BFCache から戻った後は、前の寿命の操作の結果を書かない（F2）。
@@ -433,10 +476,7 @@
       await action();
     } catch (cause) {
       if (life !== pageLifetime) return;
-      target.error =
-        failureCode(cause) === "conflict" && load?.full === true
-          ? `既知の検証点が上限（${MAX_KNOWN_SHARES}）に達しているため、端末を追加できません。`
-          : describeError(cause);
+      target.error = failureText(cause);
     } finally {
       if (life === pageLifetime) busy = false;
     }
@@ -461,54 +501,115 @@
         kind === "recovery_kit"
           ? deviceEnv().pairingInvite(invite.trim(), account.api.origin).device_key
           : null;
+      const life = pageLifetime;
+      // B1（t478）: メインのデータベースが書き込みに答えないとき、登録の確保（書き込み）は永久に返らない。何も始めずに
+      // 文を出す。判断の画面と同じ確かめ（約 2 秒）。
+      const answers = await deviceEnv().databaseAnswers(account);
+      if (life !== pageLifetime) return;
+      // 確かめの間に、前の追加の遅い結果が引き継がれた・照合が始まった: その文を上書きせず、何も始めない（`startSas` と同じ）。
+      if (addLive()) return;
+      if (!answers) {
+        messages.add.error = READ_STALLED_NOTICE;
+        return;
+      }
+      const token = addToken;
       const starting = kitKey === null ? new AbortController() : undefined;
       qrStarting = starting;
       kitPreparing = kitKey !== null;
       if (starting) messages.add.notice = "追加の準備中です。";
-      const life = pageLifetime;
       const signal = starting ? AbortSignal.any([life.signal, starting.signal]) : life.signal;
-      let job: Awaited<ReturnType<typeof addDevice>>;
-      try {
+      const submitted = { invite: invite.trim(), name: name.trim() };
+      // 準備の全体（ログの照合と `addDevice`）。画面が待つのをやめても続け、遅れて終われば `adopt` が引き継ぐ。
+      const preparing = (async () => {
         await checkLogBasis(account, signal);
-        job = await deviceEnv().addDevice(
+        return deviceEnv().addDevice(
           account,
-          invite.trim(),
-          name.trim() === "" ? "新しい端末" : name.trim(),
+          submitted.invite,
+          submitted.name === "" ? "新しい端末" : submitted.name,
           kind,
           signal,
         );
+      })();
+      const expired = Promise.withResolvers<"expired">();
+      const watchdog = setTimeout(() => {
+        expired.resolve("expired");
+      }, ADD_PREPARING_WATCHDOG_MS);
+      let job: Awaited<ReturnType<typeof addDevice>> | "expired";
+      try {
+        job = await Promise.race([preparing, expired.promise]);
       } catch (cause) {
         if (life !== pageLifetime) return;
         messages.add.notice = "";
         if (starting?.signal.aborted === true) {
-          invite = "";
-          messages.add.notice =
-            "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+          stopped();
           return;
         }
         throw cause;
       } finally {
+        clearTimeout(watchdog);
         if (life === pageLifetime) {
           qrStarting = undefined;
           kitPreparing = false;
         }
       }
       if (life !== pageLifetime) return;
-      invite = "";
-      name = "";
-      if (kitKey === null) {
-        qrJob = job;
-        messages.add.notice = job.retryingSigner
-          ? "残りの追加の準備ができました。新しい端末の画面で完了を待っています。"
-          : "追加の準備ができました。新しい端末の画面で完了を待っています。";
-        void settle(job);
-      } else {
-        const jobToPublish = { key: kitKey, finish: job.finish };
-        kitJob = jobToPublish;
-        messages.add.notice = KIT_WAITING_NOTICE;
-        void settleKit(jobToPublish);
+      if (job === "expired") {
+        // 約 1 分たっても返らない: シートと操作を空ける。登録が始まったかは分からない（確認できていない）と言い、
+        // 処理は止めない。遅れて返れば、今の文に置き換えて続ける（`adopt`）。
+        messages.add.notice = "";
+        messages.add.error = ADD_PREPARING_UNCONFIRMED_NOTICE;
+        void (async () => {
+          try {
+            const late = await preparing;
+            // この画面の寿命が続き、今の追加が自分で、ほかに動いているものが無いときだけ、今の流れに進む。そうで
+            // なければ画面に触らず、預かった追加を終える（登録のロックを放す。サーバに出した分はそのまま一覧に出る）。
+            if (life === pageLifetime && token === addToken && !addLive())
+              adopt(late, kitKey, submitted);
+            else void late.finish().catch(ignore);
+          } catch (cause) {
+            if (life !== pageLifetime || token !== addToken || addLive()) return;
+            messages.add.notice = "";
+            if (starting?.signal.aborted === true) stopped();
+            else messages.add.error = failureText(cause);
+          }
+        })();
+        return;
       }
+      adopt(job, kitKey, submitted);
     }, "add");
+  }
+
+  /** 中止した準備が終わった（遅れて終わった場合も）。 */
+  function stopped(): void {
+    invite = "";
+    messages.add.error = "";
+    messages.add.notice =
+      "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+  }
+
+  /** 準備が終わった: 入力を空にし、QR は完了待ちへ、キットは公開の待ちへ移る。前の文（待ちが長引いた文）は置き換える。 */
+  function adopt(
+    job: Awaited<ReturnType<typeof addDevice>>,
+    kitKey: string | null,
+    submitted: { invite: string; name: string },
+  ): void {
+    addToken += 1;
+    // 待つ間に入れ直した入力は消さない。
+    if (invite.trim() === submitted.invite) invite = "";
+    if (name.trim() === submitted.name) name = "";
+    messages.add.error = "";
+    if (kitKey === null) {
+      qrJob = job;
+      messages.add.notice = job.retryingSigner
+        ? "残りの追加の準備ができました。新しい端末の画面で完了を待っています。"
+        : "追加の準備ができました。新しい端末の画面で完了を待っています。";
+      void settle(job);
+    } else {
+      const jobToPublish = { key: kitKey, finish: job.finish };
+      kitJob = jobToPublish;
+      messages.add.notice = KIT_WAITING_NOTICE;
+      void settleKit(jobToPublish);
+    }
   }
 
   function startScan(): void {

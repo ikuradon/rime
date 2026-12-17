@@ -314,10 +314,12 @@ export const SAS_PAGE_BASELINE_S5A: Record<
     sas: { records: 1, relay: 1, relayCancel: 0, starts: 0, stopped: 0 },
     point: "waiting",
   },
-  // 後のタブは「別のタブで端末の登録が進行中です。」。記録・中継なし。
+  // 後のタブは登録のロックが取られている旨の文（`registration-busy.ts`）。記録・中継なし。
   "N10-later": {
     sheet: true,
-    alert: ["別のタブで端末の登録が進行中です。"],
+    alert: [
+      "この端末で、別の追加や登録の準備がまだ終わっていません。終わってから、もう一度お試しください。終わらないときは、アプリを終了して開き直してください。",
+    ],
     status: [],
     buttons: ["閉じる", "照合画面を閉じる"],
     calls: { sasCalls: 1, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },

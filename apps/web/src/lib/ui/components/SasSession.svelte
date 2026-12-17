@@ -3,6 +3,7 @@
   import type { SasView } from "../../pairing/sas-driver.ts";
   import { SasEnded, type SasControls, type SasUi } from "../sas-flow.ts";
   import { describeError } from "../messages.ts";
+  import { REGISTRATION_BUSY_TEXT } from "../registration-busy.ts";
   import { RegistrationBusy, SasStartRejected } from "../../storage/index.ts";
   import { QrRetainedClosed } from "../../account/qr-pin.ts";
   import SasComparison from "./SasComparison.svelte";
@@ -35,7 +36,7 @@
   function failure(cause: unknown): string {
     if (local.signal.aborted) return "この端末で追加の待機を中止しました。";
     if (cause instanceof SasEnded) return "";
-    if (cause instanceof RegistrationBusy) return "別のタブで端末の登録が進行中です。";
+    if (cause instanceof RegistrationBusy) return REGISTRATION_BUSY_TEXT;
     if (cause instanceof QrRetainedClosed)
       return "保持していた登録の終了を確認しました。新しい照合を始めてください。";
     if (cause instanceof Error && cause.message === "recovery_lock_unavailable")

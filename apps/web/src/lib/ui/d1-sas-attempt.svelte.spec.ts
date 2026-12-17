@@ -283,7 +283,11 @@ test.each([
     new SasEnded("relay-rejected"),
     "中継に受け付けられませんでした。最初からやり直してください。",
   ],
-  ["another tab", new RegistrationBusy(), "別のタブで端末の登録が進行中です。"],
+  [
+    "a held registration lock",
+    new RegistrationBusy(),
+    "この端末で、別の追加や登録の準備がまだ終わっていません。終わってから、もう一度お試しください。終わらないときは、アプリを終了して開き直してください。",
+  ],
 ])(
   "contract 3: a stop raced by %s gives that reason's closed text",
   async (_label, cause, text) => {
