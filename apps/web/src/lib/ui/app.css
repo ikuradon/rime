@@ -429,6 +429,11 @@ textarea {
   min-height: 2.9rem;
 }
 
+/* type を書かない入力欄（SasCodeEntry の古い形）は text として働くが、上の規則に当たらない。見た目は変えず、字の下限だけを足す。 */
+input:not([type]) {
+  font-size: max(16px, 1em);
+}
+
 input[type="checkbox"],
 input[type="radio"] {
   margin-top: 0.3rem;
