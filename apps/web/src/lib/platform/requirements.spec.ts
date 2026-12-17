@@ -2,7 +2,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   REQUIREMENTS,
+  SAFARI_TAB_ROUTES,
   UNSUPPORTED_BODY,
+  allowedInSafariTab,
   isAppleMobile,
   isStandalone,
   missingFeatures,
@@ -338,5 +340,39 @@ describe("unsupportedReason", () => {
     };
     expect(isStandalone(g)).toBe(false);
     expect(unsupportedReason(g)).toBe("install");
+  });
+});
+
+// t460: キットで復旧した Safari のタブが開ける画面。完全一致で比べる（前方一致・後ろの文字・末尾の / を許さない）。
+describe("allowedInSafariTab", () => {
+  it.each(["/recover", "/devices"])("%s は開ける", (path) => {
+    expect(allowedInSafariTab(path)).toBe(true);
+  });
+
+  it.each([
+    "/",
+    "",
+    "/confirm",
+    "/connect",
+    "/clients",
+    "/history",
+    "/join",
+    "/register",
+    "/settings",
+    "/settings/notifications",
+    "/diagnostics",
+    "/recover/x",
+    "/recover/",
+    "/devices/",
+    "/devicesx",
+    "/recoverx",
+    "/x/devices",
+    "/Devices",
+  ])("%s は開けない", (path) => {
+    expect(allowedInSafariTab(path)).toBe(false);
+  });
+
+  it("一覧は復旧と端末の画面だけ", () => {
+    expect(SAFARI_TAB_ROUTES).toEqual(["/recover", "/devices"]);
   });
 });

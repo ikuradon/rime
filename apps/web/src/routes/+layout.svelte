@@ -36,13 +36,18 @@
   import Icon from "../lib/ui/components/Icon.svelte";
   import RepairStatus from "../lib/ui/components/RepairStatus.svelte";
   import type { IconName } from "../lib/ui/icons.ts";
-  import { unsupportedReason } from "../lib/platform/requirements.ts";
+  import { allowedInSafariTab, unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
   // 必要な機能が足りない環境では、画面・登録・承認・SW の登録のどれも始めない。
   const reason = unsupportedReason(globalThis);
   const unsupported = reason !== null;
+  // Safari のタブ（ホーム画面に追加していないだけ）。キットで復旧したタブは、復旧と「端末」の画面だけを開ける。
+  // それでも SW・通知・承認の見張り・署名の画面は始めない（下の onMount は `unsupported` のまま返す）。
+  const tab = reason === "install";
+  // 画面を出さないか。ページの移動のたびに決め直す（タブで「端末」から別の画面へ移ると、追加の案内に戻る）。
+  const blocked = $derived(reason === "version" || (tab && !allowedInSafariTab(page.url.pathname)));
   let approvalBanner = $state<{ count: number; query: string; head?: SurfaceHead }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
@@ -99,8 +104,9 @@
   const harnessGate = RIME_UI_HARNESS ? import("./ui-harness/RestackGate.svelte") : undefined;
 
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
+  // Safari のタブで起動するのは「端末」の画面だけ。
   $effect(() => {
-    if (unsupported || page.url.pathname === "/recover") return;
+    if (blocked || page.url.pathname === "/recover") return;
     if (harnessApp === undefined) void app.init();
     else void harnessApp.then(({ startHarnessApp }) => startHarnessApp(app));
   });
@@ -108,8 +114,9 @@
   $effect(() => {
     const account = app.account;
     // シートの開き始めから閉じる確定まで自動遷移を止め、閉じる確定で見直す（docs/ui-sheets.md 3.4）。
+    // Safari のタブでは承認を見張らない（確認ページへ自動で移らず、バナーも出さない）。
     approvalWatcher =
-      app.phase === "ready" && account?.api.protocol === 2
+      !tab && app.phase === "ready" && account?.api.protocol === 2
         ? watchApprovalsForSheets(
             account,
             (url) => {
@@ -219,6 +226,7 @@
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- the app shell owns these listeners and their cleanup
   onMount(() => {
+    // `blocked` ではなく `unsupported`: Safari のタブで開ける画面でも、SW の登録と通知・診断の受け口は始めない。
     if (unsupported) return;
     observer = startPageObserver();
     const worker = navigator.serviceWorker;
@@ -280,7 +288,7 @@
   });
 </script>
 
-{#if unsupported}
+{#if blocked}
   <Unsupported reason={reason ?? "version"} />
 {:else}
   <div class="shell">
@@ -349,7 +357,7 @@
     {#if harnessGate !== undefined}
       {#await harnessGate then gate}<gate.default />{/await}
     {/if}
-    {#if app.phase === "ready" && !focused}
+    {#if app.phase === "ready" && !focused && !tab}
       <nav class="tabbar" aria-label="メインメニュー">
         {#each tabs as tab (tab.href)}
           <a
