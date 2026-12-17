@@ -126,6 +126,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "aae760f2009f8e86c753064f12745d5f45d74aa56e6ba0258132f7367d6bde39",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t480（B1 の診断）: SW の止まった取引を診断の行で名指すため、取引の層に操作の名前（ラベル）を通す。db.ts の write が持つ既存の操作名を runTransaction（transaction.ts）の任意の引数 label として渡し、runTransaction は db.transaction を呼ぶ一回の同期の呼び出しを transaction-census.ts の labelled で包んで、取引の記録（census）にだけ名前を読ませる。取引の範囲・種類・durability・順序・エラーと abort の扱い・body の呼び出し・保存する値は変えない（名前の無い取引は名前なしと記録）。transaction-census.ts は他に何も読み込まず、検証の閉包に加わる。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、core・WASM・境目の型・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験、取引の結果・エラー・abort・db.transaction への引数がラベルの有無で同じことの試験（transaction-label.spec.ts）。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

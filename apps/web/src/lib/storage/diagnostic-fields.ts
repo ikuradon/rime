@@ -1,5 +1,6 @@
 import { STORES } from "./schema.ts";
 import { STALL_OPS } from "./stall.ts";
+import { PENDING_LIST_LIMIT } from "./transaction-census.ts";
 
 export const diagnosticUuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -98,6 +99,44 @@ export interface DiagnosticFields {
   swEvent?: (typeof swEvents)[number];
   /** B1: transactions of this SW global still open in the main database when the row was written. */
   pending?: number;
+  /**
+   * t480: the open main-database transactions behind `pending`, oldest first (`describePending`): the operation's code
+   * name (`-` if none), `rw|ro`, the store names joined with `+`, the age in ms, and `rest=<n>` for those not listed.
+   * Code names and numbers only.
+   */
+  txs?: string;
+}
+
+/**
+ * `job-fence:rw:meta+approval_mailbox:792870,-:ro:approval_mailbox:3100,rest=2` (at most the listed entries, then the
+ * rest). The first part is a storage operation's code name (lower-case words joined by `-`), or `-` for none.
+ */
+function pendingList(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 1280) return false;
+  const parts = value.split(",");
+  const last = parts.at(-1);
+  if (last?.startsWith("rest=") === true) {
+    if (!/^rest=[1-9][0-9]{0,8}$/u.test(last)) return false;
+    parts.pop();
+  }
+  return (
+    parts.length > 0 &&
+    parts.length <= PENDING_LIST_LIMIT &&
+    parts.every((entry) => {
+      const [label, mode, stores, age, ...extra] = entry.split(":");
+      return (
+        extra.length === 0 &&
+        label !== undefined &&
+        /^(?:-|[a-z][a-z0-9]*(?:-[a-z0-9]+){0,5})$/u.test(label) &&
+        label.length <= 40 &&
+        (mode === "rw" || mode === "ro") &&
+        stores !== undefined &&
+        (stores === "-" || stores.split("+").every((name) => storeNames.has(name))) &&
+        age !== undefined &&
+        /^[0-9]{1,15}$/u.test(age)
+      );
+    })
+  );
 }
 
 function nonNegativeInteger(value: number | undefined): value is number {
@@ -109,7 +148,7 @@ function nonNegativeInteger(value: number | undefined): value is number {
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
   const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
-  const { errorName, swEvent, pending } = fields;
+  const { errorName, swEvent, pending, txs } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -133,5 +172,6 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(errorName !== undefined && errorNames.includes(errorName) && { errorName }),
     ...(swEvent !== undefined && swEvents.includes(swEvent) && { swEvent }),
     ...(nonNegativeInteger(pending) && { pending }),
+    ...(pendingList(txs) && { txs }),
   };
 }
