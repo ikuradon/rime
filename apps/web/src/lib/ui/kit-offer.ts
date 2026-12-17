@@ -1,4 +1,5 @@
 import { devices } from "../account/devices.ts";
+import { offerAnchor } from "../account/offer-anchor.ts";
 import { offerDevice, pairingInvite, reshareOperation, storedSource } from "../account/reshare.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import { ApiFailure } from "../api/index.ts";
@@ -30,13 +31,15 @@ export async function addKit(
   const { writer } = lease;
   const api = registrationClient(client, writer);
   try {
-    await snapshotOf(log, true);
+    const snapshot = await snapshotOf(log, true);
     const selected = await observeCurrentPairing(writer, rt.origin, {
       key: key.publicKey,
       account: accountId,
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
-    const source = storedSource(rt.wasm, writer, key, accountId, selected.identity.anchor);
+    // 復旧の後は、ペアリングのアンカー（P 以前）ではなく、越えた H+1 のアンカーを渡す。
+    const anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
+    const source = storedSource(rt.wasm, writer, key, accountId, anchor);
     const operations = { user: reshareOperation(), signer: reshareOperation() };
     const pairs = await offerDevice(
       rt.wasm,

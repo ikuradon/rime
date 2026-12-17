@@ -51,6 +51,13 @@ export interface LocalLog {
    * 「権限と一回性」）。復旧を越えていない行には無い（今の形のまま）。
    */
   repair?: SyncHead;
+  /**
+   * `repair` の位置（H+1）のアンカー。`repair` を置くところで必ず一緒に置き、アンカーの head は常に `repair` と同じ。
+   * 復旧の後にこの端末が新しい端末やキットへ渡す起点にする（受け手は X の世代の鍵を持たないので、P 以前のアンカーからは
+   * H+1 を越えられない。docs/i6-log-repair.md の「新しい端末とキットに渡すアンカー」）。この項目を足す前に復旧を越えた行には
+   * 無い（その行からは渡さない）。
+   */
+  repairAnchor?: Uint8Array;
 }
 
 export interface Candidate {

@@ -54,14 +54,15 @@ function successorIn(row: LocalLog, after: SyncHead): VerifiedSuccessor | undefi
 }
 
 /** 共有の状態の写しに、検証済みの確定の履歴を足す（版 2）。 */
-/** スナップショットに写す、行のメンバー情報と、越えた最新の復旧（設定の写しの束縛に使う）。 */
+/** スナップショットに写す、行のメンバー情報と、越えた最新の復旧（設定の写しの束縛と、新しい端末やキットに渡すアンカーに使う）。 */
 function membership(
   row: LocalLog,
-): Pick<PermissionSnapshot, "memberVersion" | "members" | "repair"> {
+): Pick<PermissionSnapshot, "memberVersion" | "members" | "repair" | "repairAnchor"> {
   return {
     ...(row.memberVersion === undefined ? {} : { memberVersion: row.memberVersion }),
     ...(row.members === undefined ? {} : { members: [...row.members] }),
     ...(row.repair === undefined ? {} : { repair: { ...row.repair } }),
+    ...(row.repairAnchor === undefined ? {} : { repairAnchor: row.repairAnchor.slice() }),
   };
 }
 

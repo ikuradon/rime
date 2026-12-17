@@ -115,6 +115,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "9a6dbf794d5d146d0b570ea50af0f8921b4413985f7f403d8206f582c8636fe1",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t468（C6 F-7 の F9）: 復旧の後に端末が新しい端末やキット（キットの画面・QR・復旧の後の新しいキット）へ封入するアンカーを、行が越えた H+1 のアンカーにする。保存の行（LocalLog）に任意の repairAnchor を足し、repair を置くところ（read.ts の R-c の越え・firstReadLog、repair-publish.ts の N の最初の行、membership.ts の 4.7 の受け手）で、アンカーの head から repair と一緒に置く（markRepair。head は常に repair と同じ）。スナップショット（PermissionSnapshot.repairAnchor）に写し、送り手の共通の口（account/offer-anchor.ts の offerAnchor）は、repair がペアリングのアンカーより後のときだけ repairAnchor を、そうでなければペアリングのアンカーを返す。repairAnchor の無い前の版の行は渡さずに止める。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、R-c の越える条件と越えた後の行の検証済みの状態は変えない（読み手が足すのは保存の欄だけ）。core・WASM・境目の型・サーバ・アンカーの形式は変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }
