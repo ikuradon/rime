@@ -1,6 +1,8 @@
 import { expect, test } from "vite-plus/test";
 import { ApiFailure } from "../api/index.ts";
 import { InvalidLog } from "../sync/wire.ts";
+import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
+import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 import { recoveryError } from "./recovery-runtime.ts";
 
 const unconfirmed =
@@ -29,4 +31,18 @@ test("other failures after the retiring step keep the interrupted-recovery guida
   expect(recoveryError(new ApiFailure("network"))).toBe(
     "サーバーに接続できません。接続を確認して再試行してください。",
   );
+});
+
+test("an interrupted publication and a failure reported by the other window say only what is known", () => {
+  const interrupted = recoveryError(new MembershipPublishInterrupted());
+  expect(interrupted).toBe(
+    "権限ログの公開が中断されました。復旧キットのページから、もう一度お試しください。",
+  );
+  // Not the registration conflict text, and no claim about a device stored in this browser.
+  expect(interrupted).not.toContain("競合");
+  expect(interrupted).not.toContain("保存されています");
+  const peer = recoveryError(new RecoveryPeerFailed());
+  expect(peer).not.toContain("閉じた");
+  expect(recoveryError(new Error("recovery_channel"))).toContain("閉じたか");
+  expect(recoveryError(new ApiFailure("conflict"))).toContain("競合");
 });

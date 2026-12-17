@@ -78,8 +78,8 @@ export function device(list: DeviceList, id: string) {
   return list.devices.find((entry) => entry.device_key === id);
 }
 
-export async function recover(server: DeviceServer, file: Uint8Array) {
-  const attempt = await beginRecovery(server, file);
+export async function recover(server: DeviceServer, file: Uint8Array, fetcher = server.forward) {
+  const attempt = await beginRecovery(server, file, fetcher);
   const { browser, kit, kitDb } = attempt;
   try {
     await browser.activate();
