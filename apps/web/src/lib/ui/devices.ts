@@ -6,9 +6,18 @@ export const MAX_BROWSERS_NOTE = "現役のブラウザは 128 台、復旧キ�
 /** 設計書 10 章: 再共有の開始時に既知の検証点が上限に達していると conflict になる。 */
 export const MAX_KNOWN_SHARES = 1024;
 
-/** 設計書 4.6 の文面。キットの失効が 72 時間の猶予に入っているときに見せる。 */
+/** サーバ時刻が分かっているか。分かる前の `now`（0 など）で残り時間を言わない（L73）。 */
+function serverTimeKnown(now: number): boolean {
+  return Number.isFinite(now) && now > 0;
+}
+
+/**
+ * 設計書 4.6 の文面。キットの失効が 72 時間の猶予に入っているときに見せる。
+ * サーバ時刻がまだ分からないときは、残りを推し量らず何も言わない（`undefined`）。
+ */
 export function kitGraceMessage(device: DeviceInfo, now: number): string | undefined {
   if (device.kind !== "recovery_kit" || device.state !== "revocation_pending") return undefined;
+  if (!serverTimeKnown(now)) return undefined;
   if (kitGraceEnded(device, now)) return undefined;
   const left = Math.max(0, (device.revocation_at ?? now) - now);
   const days = Math.ceil(left / 86_400);
@@ -16,9 +25,13 @@ export function kitGraceMessage(device: DeviceInfo, now: number): string | undef
   return `キットの失効が ${when} に効きます。心当たりがなければ取り消してください`;
 }
 
-/** 猶予の期限（サーバ時刻）に達したのに、取得済みの一覧がまだ「猶予中」のままか。 */
+/**
+ * 猶予の期限（サーバ時刻）に達したのに、取得済みの一覧がまだ「猶予中」のままか。
+ * サーバ時刻が分からないうちは `false`（達したとも言わない）。
+ */
 export function kitGraceEnded(device: DeviceInfo, now: number): boolean {
   return (
+    serverTimeKnown(now) &&
     device.kind === "recovery_kit" &&
     device.state === "revocation_pending" &&
     (device.revocation_at ?? Number.POSITIVE_INFINITY) <= now

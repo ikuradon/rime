@@ -21,6 +21,26 @@ test("the grace message names the days left and tells the user to cancel", () =>
   expect(kitGraceMessage(kit("active", now), now)).toBeUndefined();
 });
 
+test("the grace message says nothing while the server time is unknown", () => {
+  const pending = kit("revocation_pending", 1_000_000 + 3 * 86_400);
+  expect(kitGraceMessage(pending, 0)).toBeUndefined();
+  expect(kitGraceMessage(pending, -1)).toBeUndefined();
+  expect(kitGraceMessage(pending, Number.NaN)).toBeUndefined();
+  expect(kitGraceMessage(pending, Number.POSITIVE_INFINITY)).toBeUndefined();
+});
+
+test("the grace message gives days and hours once the server time is known", () => {
+  const now = 1_000_000;
+  expect(kitGraceMessage(kit("revocation_pending", now + 3 * 86_400), now)).toContain("3 日後");
+  expect(kitGraceMessage(kit("revocation_pending", now + 5 * 3600), now)).toContain("あと 5 時間");
+  expect(kitGraceMessage(kit("revocation_pending", now + 1), now)).toContain("あと 1 時間");
+});
+
+test("an unknown server time does not claim that the grace has ended", () => {
+  expect(kitGraceEnded(kit("revocation_pending", 1_000_000), 0)).toBe(false);
+  expect(kitGraceEnded(kit("revocation_pending", 0), 0)).toBe(false);
+});
+
 const pairsOf = (count: number, purpose: "user" | "signer") =>
   Array.from({ length: count }, (_, index) => ({
     pair_id: `${purpose}${index}`.padStart(64, "0"),
