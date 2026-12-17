@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 
 const mocks = vi.hoisted(() => ({
@@ -7,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
+  db: undefined as unknown,
 }));
 
 const kit = {
@@ -26,6 +28,9 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     account: {
       api: { now: () => 2_000_000, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
+      get rt() {
+        return { db: mocks.db };
+      },
     },
     get list() {
       return mocks.list;
@@ -55,6 +60,7 @@ const reload = vi.fn<() => void>();
 
 beforeEach(() => {
   restoreDialog = installDialogShim();
+  mocks.db = tab(freshFactory());
   mocks.list = {
     account_id: "aa".repeat(32),
     user_key: "bb".repeat(32),

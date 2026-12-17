@@ -16,6 +16,8 @@ import {
   transfers,
 } from "../account/index.ts";
 import { ApiFailure } from "../api/index.ts";
+import { probeMainDatabase, type Connection } from "../storage/index.ts";
+import type { Account } from "./account-flow.ts";
 import { addDevice } from "./device-flow.ts";
 import { offerSas } from "./sas-flow.ts";
 import type { SheetGuard, SheetQuestion } from "./sheet/controller.svelte.ts";
@@ -31,6 +33,8 @@ export interface DeviceEnv {
   cancelTransfer: typeof cancelTransfer;
   transfers: typeof transfers;
   pairingInvite: typeof pairingInvite;
+  /** B1（t478）: 追加を始める前の、メインのデータベースが書き込みに答えるかの確かめ（`mainDatabaseAnswers`）。 */
+  databaseAnswers: (account: Account) => Promise<boolean>;
   /** 照合済みで閉じた試行の読み直し（docs/ui-s5-plan.md 2.5。副作用の無い取得）。 */
   devices: typeof devices;
 }
@@ -44,6 +48,7 @@ const pageEnv: DeviceEnv = {
   cancelTransfer: (...args) => cancelTransfer(...args),
   transfers: (...args) => transfers(...args),
   pairingInvite: (...args) => pairingInvite(...args),
+  databaseAnswers: (account) => mainDatabaseAnswers(account.rt.db),
   devices: (...args) => devices(...args),
 };
 
@@ -87,13 +92,31 @@ export const ADD_WAITING_GUARD: SheetGuard = {
   leave: "閉じる",
 };
 
+/**
+ * B1（t478）: 追加を始める前に、この端末のメインのデータベースが書き込みに答えるかを確かめる（`probeMainDatabase`。
+ * 判断の画面と同じ約 2 秒の上限）。答えなければ追加は何も始めず、`READ_STALLED_NOTICE` を出す。
+ */
+export async function mainDatabaseAnswers(db: Connection): Promise<boolean> {
+  return (await probeMainDatabase(db)).result !== "timeout";
+}
+
+/** 追加の準備（`addDevice` の非同期）を、画面が待つ上限（t478）。越えても処理は止めない。 */
+export const ADD_PREPARING_WATCHDOG_MS = 60_000;
+
+/**
+ * 準備が上限を越えても終わらないときの文。確かめられていることだけを言う: 準備が終わっていないこと、登録が始まったか
+ * はまだ確認できていないこと。失敗とも、何も保存していないとも言わない（遅れて終わることがある）。
+ */
+export const ADD_PREPARING_UNCONFIRMED_NOTICE =
+  "追加の準備が終わっていません。登録が始まったかは、まだ確認できていません。アプリを終了して開き直し、端末の一覧を確かめてください。";
+
 /** 復旧キットの登録の準備（`addDevice` の非同期）。中止の手段は無い（「閉じますか？」）。 */
 export const KIT_PREPARING_GUARD: SheetGuard = {
   stage: "kit-preparing",
   reason: "キットの登録の準備中は、下に引いても外を押しても閉じません。",
   closeLabel: "閉じる…",
   title: "閉じますか？",
-  body: "閉じても、この画面（端末）を開いている間は、キットの登録の準備を続けます。結果はこの画面の一覧の上に出ます。",
+  body: "閉じても、この画面（端末）を開いている間は、キットの登録の準備を続けます。結果はこの画面の一覧の上に出ます。約 1 分たっても終わらないときは、終わっていないことを一覧の上に出します。",
   stay: "シートに戻る",
   leave: "閉じる",
 };

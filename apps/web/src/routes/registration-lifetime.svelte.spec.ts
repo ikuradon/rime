@@ -27,6 +27,8 @@ type Before = (event: {
 const route = vi.hoisted(() => ({
   before: [] as Before[],
   path: "",
+  /** The main database the /devices add probes before it starts (t478). */
+  db: undefined as unknown,
   begin: vi.fn<(signal: AbortSignal) => Promise<never>>(),
   cancel: vi.fn<() => void>(),
 }));
@@ -57,7 +59,13 @@ vi.mock("../lib/ui/app.svelte.ts", () => ({
     info: { registration: "open" },
     rt: {},
     boot: { kind: "none" },
-    account: { api: { origin: "https://rime.example", now: () => 1 }, key: { publicKey: "key" } },
+    account: {
+      api: { origin: "https://rime.example", now: () => 1 },
+      key: { publicKey: "key" },
+      get rt() {
+        return { db: route.db };
+      },
+    },
     refreshDevices: () => Promise.resolve(),
   },
 }));
@@ -178,11 +186,13 @@ test.each(scenarios)(
 // UI-S4（docs/ui-sheets.md 3.2）: 端末のページの寿命は、取り消せる通知（beforeNavigate）ではなく、実際にルートを
 // 離れたときに終える。追加のシートのガードがアプリの中の遷移を取り消しても、追加の Writer は無効にしない。実際に
 // 離れた（ルートの部品が外れた）ときは、その場で（同期で）無効にし、遅れた書き込みを受け付けない。
+// oxlint-disable-next-line eslint/max-lines-per-function -- the add probes the account's database first (t478)
 test("/devices: a cancelled same-document goto keeps the offer Writer; leaving the route invalidates it synchronously", async () => {
   route.path = "/devices";
   vi.stubGlobal("navigator", { locks });
   const restoreDialog = installDialogShim();
   const db = tab(freshFactory());
+  route.db = db;
   const entered = Promise.withResolvers<RegistrationLease>();
   const delayed = Promise.withResolvers<void>();
   const result = Promise.withResolvers<unknown>();
