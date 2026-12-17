@@ -39,10 +39,12 @@ test("every text control is at least 16px, and no later rule lowers it", () => {
     selector
       .split(",")
       .some((part) =>
-        /^(?:input\[type="(?:text|password|number)"\]|select|textarea)$/u.test(part.trim()),
+        /^(?:input\[type="(?:text|password|number)"\]|input:not\(\[type\]\)|select|textarea)$/u.test(
+          part.trim(),
+        ),
       ),
   );
-  expect(controls.length).toBeGreaterThanOrEqual(2);
+  expect(controls.length).toBeGreaterThanOrEqual(3);
   for (const { body } of controls) {
     const size = /font-size:\s*([^;]+);/u.exec(body)?.[1];
     // 字の大きさを決める規則は、すべて 16px 以上の下限を持つ。
@@ -50,6 +52,9 @@ test("every text control is at least 16px, and no later rule lowers it", () => {
   }
   const combined = controls.find(({ selector }) => selector.includes("select"));
   expect(floor(combined?.body ?? "")).toContain("max(16px, 1em)");
+  // type を書かない <input>（SasCodeEntry の古い形）も 16px 以上の下限を持つ。
+  const untyped = controls.find(({ selector }) => selector === "input:not([type])");
+  expect(floor(untyped?.body ?? "")).toContain("max(16px, 1em)");
   const area = controls.find(({ selector }) => selector === "textarea");
   expect(floor(area?.body ?? "")).toContain("max(16px, 0.85rem)");
 });
@@ -59,6 +64,28 @@ test("the viewport keeps user zoom enabled", () => {
   expect(html).toContain("width=device-width, initial-scale=1");
   expect(html).not.toMatch(/maximum-scale|user-scalable/u);
 });
+
+// <input ...> の開始タグを、属性値の中の {...} と引用符を数えて最後まで読む。式の中の ">"（=> など）や複数行で切れない。
+function inputTags(source: string): string[] {
+  const tags: string[] = [];
+  for (const start of source.matchAll(/<input\b/gu)) {
+    let depth = 0;
+    let quote = "";
+    let end = start.index + start[0].length;
+    for (; end < source.length; end += 1) {
+      const char = source[end];
+      if (quote !== "") {
+        if (char === quote) quote = "";
+      } else if (char === '"' || char === "'") {
+        if (depth === 0 || source[end - 1] !== "\\") quote = char;
+      } else if (char === "{") depth += 1;
+      else if (char === "}") depth -= 1;
+      else if (char === ">" && depth === 0) break;
+    }
+    tags.push(source.slice(start.index, end + 1));
+  }
+  return tags;
+}
 
 test("every text-entry control in the app is covered by the 16px rule", async () => {
   const { readdirSync, statSync } = await import("node:fs");
@@ -75,17 +102,27 @@ test("every text-entry control in the app is covered by the 16px rule", async ()
   walk(root);
   const covered = new Set(["text", "password", "number"]);
   const exempt = new Set(["checkbox", "radio"]);
+  // type を書かない欄は、app.css の input:not([type]) の下限で覆われている。
+  const untypedCovered = blocks().some(
+    ({ selector, body }) => selector === "input:not([type])" && floor(body) !== undefined,
+  );
+  let scanned = 0;
+  let untyped = 0;
   for (const file of files) {
-    const source = readFileSync(file, "utf8");
-    for (const match of source.matchAll(/<input\b([^>]*)>/gu)) {
-      const attrs = match[1] ?? "";
-      const type = /\btype="([^"]+)"/u.exec(attrs)?.[1];
-      if (/\bclass="[^"]*\bsw\b/u.test(attrs) || (type !== undefined && exempt.has(type))) continue;
-      // 型を静的に書いていない欄（SasCodeEntry は text 相当で、自前の 16px 以上の字を持つ）も数える。
-      if (type === undefined && file.endsWith("SasCodeEntry.svelte")) continue;
-      expect(type !== undefined && covered.has(type), `${file}: ${attrs.trim().slice(0, 60)}`).toBe(
-        true,
-      );
+    for (const tag of inputTags(readFileSync(file, "utf8"))) {
+      scanned += 1;
+      const type = /\btype="([^"]+)"/u.exec(tag)?.[1];
+      // 型が {...} で決まる欄は静的に確かめられないので、覆われていないものとして落とす。
+      if (type === undefined && !/\btype=/u.test(tag)) {
+        untyped += 1;
+        expect(untypedCovered, `${file}: no 16px floor for an input without type`).toBe(true);
+        continue;
+      }
+      if (/\bclass="[^"]*\bsw\b/u.test(tag) || (type !== undefined && exempt.has(type))) continue;
+      expect(type !== undefined && covered.has(type), `${file}: ${tag.slice(0, 80)}`).toBe(true);
     }
   }
+  // 走査が空振りしていない（複数行の欄も数える）ことと、型なしの欄を見つけていること。
+  expect(scanned).toBeGreaterThanOrEqual(15);
+  expect(untyped).toBeGreaterThanOrEqual(1);
 });

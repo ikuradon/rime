@@ -7,10 +7,13 @@
     RecoveryKit,
   } from "../../../web/src/lib/account/recovery-kit.ts";
   import { RecoveryChannel } from "../../../web/src/lib/account/recovery-channel.ts";
+  import { RecoveryPeerFailed } from "../../../web/src/lib/account/recovery-peer-failed.ts";
   import {
     kitOrigin,
     loadKitWasm,
     recoveryError,
+    replacementRegisteredMessage,
+    replacementUnconfirmedMessage,
     storageBlockedMessage,
     webOrigin,
   } from "../../../web/src/lib/account/recovery-runtime.ts";
@@ -62,7 +65,7 @@
   let channel: RecoveryChannel | undefined;
   let disposed = false;
 
-  let replacement: (KitAttempt & { offered: boolean }) | undefined;
+  let replacement: (KitAttempt & { offered: boolean; activated: boolean }) | undefined;
   let creating = $state(false);
   let saveKit: SaveKit | undefined;
 
@@ -293,7 +296,11 @@
         peer,
         async () => {
           const wasm = await loadKitWasm();
-          replacement ??= { ...(await newAttempt(wasm, storage)), offered: false };
+          replacement ??= {
+            ...(await newAttempt(wasm, storage)),
+            offered: false,
+            activated: false,
+          };
           status = "復旧済みの WebApp 端末を確認しています。";
           return {
             invite: replacement.offered ? null : replacement.recipient.invite(),
@@ -306,16 +313,16 @@
       done = true;
       status = "新しいキットを確認しました。ファイルは安全な場所に保管してください。";
     } catch (cause) {
+      const closed = cause instanceof ApiFailure && cause.code === "enrollment_closed";
+      // The same attempt (and so the same saved file) stays only if it was offered and its enrollment is open.
+      const retained = replacement?.offered === true && !closed;
       if (!disposed) {
         status = "";
-        error = `${recoveryError(cause)} 検証が完了するまで保存したファイルを使わず、作成を再試行してください。`;
+        // After the server activated the new kit, "do not use the file, create again" would be false.
+        error = `${recoveryError(cause)} ${replacementAdvice(cause, retained && replacement?.activated === true)}`;
       }
-      peer.send("failure", null);
-      if (
-        !replacement?.offered ||
-        (cause instanceof ApiFailure && cause.code === "enrollment_closed")
-      )
-        clearReplacement();
+      peer.reportFailure(cause);
+      if (!retained) clearReplacement();
     } finally {
       saveKit?.clearReadBack();
       if (ready || disposed) clearReplacement();
@@ -346,10 +353,20 @@
         return saveKit.saveAndRead(file, generation, peer.signal);
       },
       async () => {
+        // The server activated the new kit before this runs. A failure from here on does not undo that.
+        attempt.activated = true;
         status = "新しいキットの権限ログを確認しています。";
         await publish();
       },
     );
+  }
+
+  /** The sentence after the cause: facts only once the server activated the new kit, else the old advice. */
+  function replacementAdvice(cause: unknown, activated: boolean): string {
+    if (!activated) return "検証が完了するまで保存したファイルを使わず、作成を再試行してください。";
+    return cause instanceof RecoveryPeerFailed && cause.interrupted
+      ? replacementUnconfirmedMessage
+      : replacementRegisteredMessage;
   }
 
   function clearReplacement() {

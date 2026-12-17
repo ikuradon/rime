@@ -8,6 +8,8 @@ import {
 import { isRepairCapsule, type RepairCapsule } from "../sync/repair-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
+import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
+import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 
 export const recoveryNonce = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
@@ -47,7 +49,8 @@ type Data = {
   "repair-offered": { result: "offered" } | { result: "cancelled" };
   /** F9: `cancelled` を受けた N が、この試みの保存（鍵・識別・予約）を片付けた。 */
   "repair-retired": null;
-  failure: "stale-head" | "recovery-in-progress" | null;
+  /** `failed`: the sender stopped for a reason it does not name. `null`: it left, or its reason is not known. */
+  failure: "stale-head" | "recovery-in-progress" | "failed" | "publish-interrupted" | null;
 };
 
 type Kind = keyof Data;
@@ -133,7 +136,12 @@ const validate = {
   "repair-offered": (value) =>
     isRecord(value) && (value["result"] === "offered" || value["result"] === "cancelled"),
   "repair-retired": (value) => value === null,
-  failure: (value) => value === null || value === "stale-head" || value === "recovery-in-progress",
+  failure: (value) =>
+    value === null ||
+    value === "stale-head" ||
+    value === "recovery-in-progress" ||
+    value === "failed" ||
+    value === "publish-interrupted",
 } satisfies Record<Kind, (value: unknown) => boolean>;
 
 export class RecoveryChannel {
@@ -186,15 +194,18 @@ export class RecoveryChannel {
   }
 
   reportFailure(cause: unknown): void {
-    let reason: Data["failure"] = null;
+    let reason: Data["failure"] = "failed";
     if (cause instanceof StaleRecoveryHead) reason = "stale-head";
     if (cause instanceof RecoveryInProgress) reason = "recovery-in-progress";
+    if (cause instanceof MembershipPublishInterrupted) reason = "publish-interrupted";
     this.send("failure", reason);
   }
 
   private receiveFailure(reason: Data["failure"]): void {
     if (reason === "stale-head") this.failure = new StaleRecoveryHead();
     if (reason === "recovery-in-progress") this.failure = new RecoveryInProgress();
+    if (reason === "failed") this.failure = new RecoveryPeerFailed();
+    if (reason === "publish-interrupted") this.failure = new RecoveryPeerFailed(true);
     this.close();
   }
 

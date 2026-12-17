@@ -4,6 +4,8 @@ import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
 import { InvalidLog, permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
+import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
+import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 
 declare const RIME_WEB_ORIGIN: string;
@@ -49,6 +51,21 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
   conflict: "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
 };
 
+/**
+ * 新しいキットの有効化（サーバの登録）が済んだ後の失敗に、キットのページが続けて出す文。
+ * 有効化の前は、保存したファイルを使わず作成をやり直す文のまま（キットのページ）。
+ * 前のキットが有効だったかは、ページには分からないので言わない。
+ */
+export const replacementRegisteredMessage =
+  "新しいキットは登録済みです。保存したファイルの確認は終わっていません。このページを開いたまま「復旧済みのブラウザで新しいキットを作成」をもう一度押すと、同じファイルのまま続けられます。確認が終わるまでは、保存したファイルを削除しないでください。";
+
+/**
+ * 有効化の後で、相手が権限ログの公開をやり直しの上限まで続けても終えられなかったとき。競合の負けか、新しいキットが
+ * 失効した後の確認の失敗かは分からないので、キットの状態については何も言わない。
+ */
+export const replacementUnconfirmedMessage =
+  "新しいキットの権限ログの確認は終わっていません。このページを開いたまま「復旧済みのブラウザで新しいキットを作成」をもう一度押すと、同じファイルのまま続けられます。確認が終わるまでは、保存したファイルを削除しないでください。";
+
 /** 失効の段の後は、キットが既に失効していても受取側の WebApp で再開できる（L118 の N1）。 */
 const resumeAfterRetire = "使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
 
@@ -72,6 +89,12 @@ function recoveryMessage(error: unknown, retiring: boolean): string {
   if (error instanceof Error && error.message === "recovery_lock_unavailable")
     return "このブラウザでは復旧に必要な Web Locks を利用できません。対応ブラウザで開いてください。";
   if (retiring) return `復旧が中断されました。キットを選び直すか、${resumeAfterRetire}`;
+  if (error instanceof MembershipPublishInterrupted)
+    return error.step === "receipt"
+      ? `権限ログの公開が中断されました。${resumeAfterRetire}`
+      : "権限ログの公開が中断されました。復旧キットのページから、もう一度お試しください。";
+  if (error instanceof RecoveryPeerFailed)
+    return "相手のウィンドウで処理を完了できませんでした。そちらの表示を確認してください。";
   if (error instanceof Error && error.message === "recovery_channel")
     return "相手のウィンドウが閉じたか、接続が中断されました。もう一度お試しください。";
   if (!(error instanceof ApiFailure)) return "復旧データの検証を完了できませんでした。";
