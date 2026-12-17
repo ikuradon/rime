@@ -3,6 +3,7 @@
 // The database is a real fake-indexeddb connection; `holdReadwrites` models a frozen client that holds a readwrite.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { ApiFailure } from "../../lib/api/index.ts";
 import { RegistrationBusy, type Connection } from "../../lib/storage/index.ts";
 import { REGISTRATION_BUSY_TEXT } from "../../lib/ui/registration-busy.ts";
 import { DB_NAME } from "../../lib/storage/schema.ts";
@@ -321,6 +322,71 @@ test.each(lateOutcomes)(
     expect(second.finish).not.toHaveBeenCalled();
   },
 );
+
+// t483 P2-3: a press that only ends in RegistrationBusy took nothing over from the orphan, so the orphan's later
+// outcome still counts: a success is adopted (no ticket is cancelled) and replaces the busy text.
+test.each([
+  {
+    kind: "recovery_kit" as const,
+    waiting: KIT_WAITING_NOTICE,
+    settles: 1,
+  },
+  {
+    kind: "browser" as const,
+    waiting: "追加の準備ができました。新しい端末の画面で完了を待っています。",
+    settles: 0,
+  },
+])(
+  "a busy press, then the orphan resolves ($kind): it is adopted and replaces the busy text",
+  async ({ kind, waiting, settles }) => {
+    fakeWatchdog();
+    const late = Promise.withResolvers<Job>();
+    mocks.addDevice.mockReturnValueOnce(late.promise).mockRejectedValueOnce(new RegistrationBusy());
+    const add = await press(kind);
+    await preparing();
+    await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+    await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+    await fireEvent.click(add);
+    await screen.findByText(REGISTRATION_BUSY_TEXT);
+
+    late.resolve({ finish: mocks.finish, completed: () => Promise.resolve(false) });
+    expect(await screen.findByText(waiting)).toBeTruthy();
+    expect(screen.queryByText(REGISTRATION_BUSY_TEXT)).toBeNull();
+    // Not ended: ending a QR job cancels its offered tickets.
+    expect(mocks.finish).not.toHaveBeenCalled();
+    expect(mocks.settle).toHaveBeenCalledTimes(settles);
+  },
+);
+
+test("a busy press, then the orphan rejects: its own text replaces the busy text", async () => {
+  fakeWatchdog();
+  const late = Promise.withResolvers<Job>();
+  mocks.addDevice.mockReturnValueOnce(late.promise).mockRejectedValueOnce(new RegistrationBusy());
+  const add = await press("recovery_kit");
+  await preparing();
+  await vi.advanceTimersByTimeAsync(ADD_PREPARING_WATCHDOG_MS);
+  await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
+  await fireEvent.click(add);
+  await screen.findByText(REGISTRATION_BUSY_TEXT);
+
+  late.reject(new ApiFailure("network"));
+  expect(
+    await screen.findByText("サーバーに接続できません。接続を確認して、もう一度試してください。"),
+  ).toBeTruthy();
+  expect(screen.queryByText(REGISTRATION_BUSY_TEXT)).toBeNull();
+});
+
+// t483 question: a kit add retried with the same invite while the earlier enrollment is still pending on the
+// server. The server answers `conflict` (it holds one open enrollment per recipient and purpose), which the page
+// states in its own words, not as an unexpected problem.
+test("a retried kit add that the server refuses as a conflict shows the conflict text", async () => {
+  mocks.addDevice.mockRejectedValueOnce(new ApiFailure("conflict"));
+  await press("recovery_kit");
+  expect(
+    await screen.findByText("ほかの操作と重なりました。一覧を更新して、もう一度試してください。"),
+  ).toBeTruthy();
+  expect(screen.queryByText(/予期しない問題/u)).toBeNull();
+});
 
 // The orphan's token: a newer add went live and ended, so nothing is live, but the orphan is no longer the current add.
 test("an orphan that resolves after a newer add has come and gone is ended, not adopted", async () => {

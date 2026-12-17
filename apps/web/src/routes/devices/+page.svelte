@@ -443,8 +443,10 @@
       : describeError(cause);
   }
 
-  // 追加（QR・貼り付け・復旧キット）の通し番号。確かめの後に実際に始めた追加ごとに進める。約 1 分で見切った前の追加の
-  // 遅い結果は、今の追加が自分である間で、ほかに追加も照合も動いていないときだけ画面に触る（t483 の P2-1）。
+  // 追加（QR・貼り付け・復旧キット）の通し番号。準備を引き継いだ（`adopt`）追加ごとに進める。約 1 分で見切った前の追加の
+  // 遅い結果は、その後に別の追加が準備を引き継いでいない（番号が同じ）間で、ほかに追加も照合も動いていないときだけ
+  // 画面に触る（t483 の P2-1）。登録のロックで止まっただけの追加（`RegistrationBusy`）や確かめで止まった追加は、準備を
+  // 引き継いでいないので番号を進めず、前の追加の遅い結果をその後も引き継げる（t483 の P2-3）。
   let addToken = 0;
   /** 追加・照合のどれかが、画面の状態を持っている（遅い結果が文を上書きしてはならない）。 */
   function addLive(): boolean {
@@ -510,7 +512,7 @@
         messages.add.error = READ_STALLED_NOTICE;
         return;
       }
-      const token = ++addToken;
+      const token = addToken;
       const starting = kitKey === null ? new AbortController() : undefined;
       qrStarting = starting;
       kitPreparing = kitKey !== null;
@@ -591,6 +593,7 @@
     kitKey: string | null,
     submitted: { invite: string; name: string },
   ): void {
+    addToken += 1;
     // 待つ間に入れ直した入力は消さない。
     if (invite.trim() === submitted.invite) invite = "";
     if (name.trim() === submitted.name) name = "";
