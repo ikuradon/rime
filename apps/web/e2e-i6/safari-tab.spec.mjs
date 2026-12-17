@@ -10,7 +10,7 @@ import { button, createKit, recover, register, replaceKit } from "./browser.mjs"
 
 const INSTALL_TITLE = "ホーム画面に追加してから開いてください";
 const TAB_NOTICE =
-  "この Safari のタブでは、署名と通知は使えません。ホーム画面の Rime を、この画面の「端末を追加する」で追加してください。ホーム画面の Rime が使えるようになったら、ホーム画面の Rime からこの端末を失効させてください。";
+  "この Safari のタブでは、署名と通知は使えません。まだなら先に、キットのページの「復旧済みのブラウザで新しいキットを作成」で新しい復旧キットを作って保管してください。次にホーム画面の Rime を、この画面の「端末を追加する」で追加してください。ホーム画面の Rime が使えるようになったら、ホーム画面の Rime からこの端末を失効させてください。";
 const RECOVERED = "Recovered browser";
 const HOME = "Home screen app";
 
