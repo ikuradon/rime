@@ -45,9 +45,11 @@
   const unsupported = reason !== null;
   // Safari のタブ（ホーム画面に追加していないだけ）。キットで復旧したタブは、復旧と「端末」の画面だけを開ける。
   // それでも SW・通知・承認の見張り・署名の画面は始めない（下の onMount は `unsupported` のまま返す）。
-  const tab = reason === "install";
+  const safariTab = reason === "install";
   // 画面を出さないか。ページの移動のたびに決め直す（タブで「端末」から別の画面へ移ると、追加の案内に戻る）。
-  const blocked = $derived(reason === "version" || (tab && !allowedInSafariTab(page.url.pathname)));
+  const blocked = $derived(
+    reason === "version" || (safariTab && !allowedInSafariTab(page.url.pathname)),
+  );
   let approvalBanner = $state<{ count: number; query: string; head?: SurfaceHead }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
@@ -116,7 +118,7 @@
     // シートの開き始めから閉じる確定まで自動遷移を止め、閉じる確定で見直す（docs/ui-sheets.md 3.4）。
     // Safari のタブでは承認を見張らない（確認ページへ自動で移らず、バナーも出さない）。
     approvalWatcher =
-      !tab && app.phase === "ready" && account?.api.protocol === 2
+      !safariTab && app.phase === "ready" && account?.api.protocol === 2
         ? watchApprovalsForSheets(
             account,
             (url) => {
@@ -357,7 +359,7 @@
     {#if harnessGate !== undefined}
       {#await harnessGate then gate}<gate.default />{/await}
     {/if}
-    {#if app.phase === "ready" && !focused && !tab}
+    {#if app.phase === "ready" && !focused && !safariTab}
       <nav class="tabbar" aria-label="メインメニュー">
         {#each tabs as tab (tab.href)}
           <a
