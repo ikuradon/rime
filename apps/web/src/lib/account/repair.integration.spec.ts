@@ -15,8 +15,10 @@ import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { LogStore } from "../sync/store.ts";
 import { available, fixtureRecipient, launchDeviceServer } from "./integration-support.ts";
-import { devices, KitEnrollment, type RecipientEnrollment } from "./index.ts";
+import { devices, KitEnrollment, pairingInvite, type RecipientEnrollment } from "./index.ts";
 import { addKit } from "../ui/kit-offer.ts";
+import { addQrDevice } from "../ui/qr-offer.ts";
+import { startJoining } from "../ui/device-flow.ts";
 import type { PermissionLog } from "../sync/types.ts";
 import { offerAnchor, RepairAnchorMissing, RepairMovedDuringAdd } from "./offer-anchor.ts";
 import { activateReplacementKit, verifySavedKit, type KitWasm } from "./recovery-kit.ts";
@@ -49,9 +51,11 @@ async function allowClient(owner: Account) {
   return client;
 }
 
-test.skipIf(!available)(
-  "the kit repairs a stopped log through a new browser bound to the round",
-  async () => {
+// t489 P3-3: the add that spans the repair goes through the kit page or a QR pairing (one registration per browser,
+// so one sender per run).
+test.skipIf(!available).each(["kit page", "QR"] as const)(
+  "the kit repairs a stopped log through a new browser bound to the round (an add through the %s spans it)",
+  async (sender) => {
     const ca = loopbackPushCa();
     const server = await launchDeviceServer(2, kitOrigin, {
       RIME_JOB_PROTOCOL: "shared",
@@ -78,8 +82,9 @@ test.skipIf(!available)(
         });
       }
       const previous = before.snapshot.head;
-      // t485 P2-1: T の外の X 以前の端末（second）がキットの追加を始め、ログを P で読んだ後・端末一覧の取得の前で止まる。
-      const spanning = await pausedKitAdd(server, second);
+      // t485 P2-1: T の外の X 以前の端末（second）が追加（キットの画面か QR）を始め、ログを P で読んだ後・端末一覧の
+      // 取得の前で止まる。
+      const spanning = await pausedAdd(server, second, sender);
       const failed = await appendMarked(owner, previous, Uint8Array.of(0x7b));
       const x = await headAfter(owner);
       expect(x.seq).toBe(failed.seq);
@@ -303,15 +308,41 @@ function required<T>(value: T | undefined): T {
   return value;
 }
 
+/** 止める追加の受け手：キットの画面のキット、または QR で参加する新しいブラウザ。 */
+async function spanRecipient(server: Server, sender: "kit page" | "QR") {
+  if (sender === "kit page") {
+    const wasm = await kitWasm();
+    const key = wasm.DeviceKey.generate();
+    const db = tab(freshFactory());
+    const recipient = await fixtureRecipient(wasm, db, v2(server, key), key, "recovery_kit");
+    return {
+      key: key.publicKey,
+      add: (account: Account) => addKit(account, recipient.invite(), "Kit"),
+      free() {
+        recipient.free();
+        key.free();
+        db.close();
+      },
+    };
+  }
+  const joiner = await browser(server);
+  const joining = required((await startJoining(joiner)) ?? undefined);
+  return {
+    key: pairingInvite(joining.invite, server.publicOrigin).device_key,
+    add: (account: Account) => addQrDevice(account, joining.invite, "Phone"),
+    free() {
+      joining.attempt.free();
+      joiner.db.close();
+    },
+  };
+}
+
 /**
- * t485 P2-1: `adder` のキットの画面の追加を始め、最初のログの読取り（P）の後・端末一覧の取得の前で止める。`resume` は
- * その後の復旧を挟んで再開し、封の前の読み直しで止まること（新しいキットの用途が一つも有効にならないこと）を確かめる。
+ * t485 P2-1: `adder` の追加（キットの画面か QR）を始め、最初のログの読取り（P）の後・端末一覧の取得の前で止める。`resume`
+ * はその後の復旧を挟んで再開し、封の前の読み直しで止まること（新しい端末やキットの用途が一つも有効にならないこと）を確かめる。
  */
-async function pausedKitAdd(server: Server, adder: Account) {
-  const wasm = await kitWasm();
-  const key = wasm.DeviceKey.generate();
-  const db = tab(freshFactory());
-  const recipient = await fixtureRecipient(wasm, db, v2(server, key), key, "recovery_kit");
+async function pausedAdd(server: Server, adder: Account, sender: "kit page" | "QR") {
+  const recipient = await spanRecipient(server, sender);
   let release!: () => void;
   const paused = new Promise<void>((resolve) => {
     release = resolve;
@@ -334,9 +365,9 @@ async function pausedKitAdd(server: Server, adder: Account) {
     },
     diagnostic: () => log.diagnostic?.(),
   };
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the kit add reads the log only through catchUp
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the adds read the log only through catchUp
   const held = pausedLog as unknown as PermissionLog;
-  const adding = addKit({ ...adder, log: held }, recipient.invite(), "Kit");
+  const adding: Promise<unknown> = recipient.add({ ...adder, log: held });
   adding.catch(() => {});
   await read;
   return {
@@ -344,14 +375,13 @@ async function pausedKitAdd(server: Server, adder: Account) {
       release();
       try {
         await expect(adding).rejects.toThrow(RepairMovedDuringAdd);
-        // ticket は取れた（登録中の端末がある）が、どちらの用途も有効にならない。
-        const entry = (await devices(api)).devices.find((d) => d.device_key === key.publicKey);
-        expect(entry?.state).toBe("enrolling");
+        // ticket は取れた（登録中の端末がある）が、どの用途も有効にならない。QR は止まった後に donor の片付けが走る。
+        const entry = (await devices(api)).devices.find((d) => d.device_key === recipient.key);
+        expect(entry).toBeDefined();
+        expect(entry?.state).not.toBe("active");
         expect(entry?.pairs.some((pair) => pair.state === "active")).toBe(false);
       } finally {
         recipient.free();
-        key.free();
-        db.close();
       }
     },
   };
