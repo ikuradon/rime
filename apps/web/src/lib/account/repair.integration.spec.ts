@@ -16,7 +16,9 @@ import { syncMembership } from "../ui/membership.ts";
 import { LogStore } from "../sync/store.ts";
 import { available, fixtureRecipient, launchDeviceServer } from "./integration-support.ts";
 import { devices, KitEnrollment, type RecipientEnrollment } from "./index.ts";
-import { offerAnchor, RepairAnchorMissing } from "./offer-anchor.ts";
+import { addKit } from "../ui/kit-offer.ts";
+import type { PermissionLog } from "../sync/types.ts";
+import { offerAnchor, RepairAnchorMissing, RepairMovedDuringAdd } from "./offer-anchor.ts";
 import { activateReplacementKit, verifySavedKit, type KitWasm } from "./recovery-kit.ts";
 import type { RecoveryBrowser } from "./recovery.ts";
 import { RepairKit } from "./repair-kit.ts";
@@ -76,6 +78,8 @@ test.skipIf(!available)(
         });
       }
       const previous = before.snapshot.head;
+      // t485 P2-1: T の外の X 以前の端末（second）がキットの追加を始め、ログを P で読んだ後・端末一覧の取得の前で止まる。
+      const spanning = await pausedKitAdd(server, second);
       const failed = await appendMarked(owner, previous, Uint8Array.of(0x7b));
       const x = await headAfter(owner);
       expect(x.seq).toBe(failed.seq);
@@ -170,6 +174,10 @@ test.skipIf(!available)(
           expect(state(second.key.publicKey)).toBe("active");
           expect(after.repair_target_count).toBeUndefined();
 
+          // 復旧の全体（X・回・N の公開）が終わった後に、止めていた追加を再開する。端末一覧と ticket は復旧の後のもの
+          // だが、封の前にログを読み直して H+1 を越え、P 以前のアンカーを封入せず、寄与も送らずに止まる。
+          await spanning.resume(nApi);
+
           // H+1 は読めた block を保ち、範囲内の logout と縮小の前に許した用途も再開しない（設計 478–479、734–736）。
           const identity = await loadPairingIdentity(webDb, server.publicOrigin, n.key.publicKey);
           if (!identity) throw new Error("no identity");
@@ -240,6 +248,26 @@ test.skipIf(!available)(
             const listed = (await devices(nApi)).devices.map((d) => d.device_key);
             expect(listed).not.toContain(kitKey);
           });
+
+          // t485 P3-1: 古い版の読み手が前の repairAnchor を残したまま repair だけを進めた行（head の違うアンカー）も、
+          // アンカーが無い行と同じに扱い、同じ拒否で止める。
+          const stale = required(await store.read());
+          stale.repairAnchor = identity.anchor.slice();
+          expect(await store.save(stale.head, stale)).toBe(true);
+          const mixed = await log.catchUp();
+          if (mixed.result !== "current") throw new Error(`stale row: ${mixed.result}`);
+          expect(mixed.snapshot.repair).toEqual(published);
+          expect(mixed.snapshot.repairAnchor).toEqual(identity.anchor);
+          expect(() => offerAnchor(wasm, identity.anchor, mixed.snapshot)).toThrow(
+            RepairAnchorMissing,
+          );
+          await withKitRecipient(server, wasm, async (recipient, kitKey) => {
+            await expect(n.opened.offerReplacement(recipient.invite())).rejects.toThrow(
+              RepairAnchorMissing,
+            );
+            const listed = (await devices(nApi)).devices.map((d) => d.device_key);
+            expect(listed).not.toContain(kitKey);
+          });
         } finally {
           n.key.free();
           await n.opened.release();
@@ -273,6 +301,60 @@ function headOf(wasm: KitWasm, bytes: Uint8Array): SyncHead {
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("missing");
   return value;
+}
+
+/**
+ * t485 P2-1: `adder` のキットの画面の追加を始め、最初のログの読取り（P）の後・端末一覧の取得の前で止める。`resume` は
+ * その後の復旧を挟んで再開し、封の前の読み直しで止まること（新しいキットの用途が一つも有効にならないこと）を確かめる。
+ */
+async function pausedKitAdd(server: Server, adder: Account) {
+  const wasm = await kitWasm();
+  const key = wasm.DeviceKey.generate();
+  const db = tab(freshFactory());
+  const recipient = await fixtureRecipient(wasm, db, v2(server, key), key, "recovery_kit");
+  let release!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reached!: () => void;
+  const read = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  let first = true;
+  const { log } = adder;
+  const pausedLog = {
+    async catchUp(minimumSeq?: number) {
+      const result = await log.catchUp(minimumSeq);
+      if (first) {
+        first = false;
+        reached();
+        await paused;
+      }
+      return result;
+    },
+    diagnostic: () => log.diagnostic?.(),
+  };
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the kit add reads the log only through catchUp
+  const held = pausedLog as unknown as PermissionLog;
+  const adding = addKit({ ...adder, log: held }, recipient.invite(), "Kit");
+  adding.catch(() => {});
+  await read;
+  return {
+    async resume(api: Parameters<typeof devices>[0]) {
+      release();
+      try {
+        await expect(adding).rejects.toThrow(RepairMovedDuringAdd);
+        // ticket は取れた（登録中の端末がある）が、どちらの用途も有効にならない。
+        const entry = (await devices(api)).devices.find((d) => d.device_key === key.publicKey);
+        expect(entry?.state).toBe("enrolling");
+        expect(entry?.pairs.some((pair) => pair.state === "active")).toBe(false);
+      } finally {
+        recipient.free();
+        key.free();
+        db.close();
+      }
+    },
+  };
 }
 
 /** キットの受け手（キットの画面の招待）。 */
