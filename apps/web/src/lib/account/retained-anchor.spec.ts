@@ -56,3 +56,9 @@ test("bytes the core cannot open are refused", () => {
     new ApiFailure("invalid_response"),
   );
 });
+
+test("a module that cannot open anchors is refused", () => {
+  expect(() => retainedAnchor({ TrustAnchor: {} }, p, h1)).toThrow(
+    new ApiFailure("invalid_response"),
+  );
+});

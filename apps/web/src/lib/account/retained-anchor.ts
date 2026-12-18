@@ -7,6 +7,11 @@ interface AnchorWasm {
   TrustAnchor: { fromBytes(bytes: Uint8Array): { readonly head: SyncHead; free(): void } };
 }
 
+/** The account's wasm module also opens anchors (`TrustAnchor.fromBytes`); AccountWasm does not declare it. */
+function readsAnchors(wasm: { TrustAnchor: object }): wasm is AnchorWasm {
+  return "fromBytes" in wasm.TrustAnchor && typeof wasm.TrustAnchor.fromBytes === "function";
+}
+
 function headOf(wasm: AnchorWasm, bytes: Uint8Array): SyncHead {
   const anchor = wasmCall(() => wasm.TrustAnchor.fromBytes(bytes), "invalid_response");
   try {
@@ -31,10 +36,11 @@ function headOf(wasm: AnchorWasm, bytes: Uint8Array): SyncHead {
  * - 同じ seq で hash が違えば一つの履歴ではないので受けない（invalid_response）。
  */
 export function retainedAnchor(
-  wasm: AnchorWasm,
+  wasm: { TrustAnchor: object },
   pinned: Uint8Array,
   sealed: Uint8Array,
 ): Uint8Array {
+  if (!readsAnchors(wasm)) invalidReply();
   const kept = headOf(wasm, pinned);
   const offered = headOf(wasm, sealed);
   if (offered.seq > kept.seq) return sealed;
