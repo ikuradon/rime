@@ -10,6 +10,7 @@ import { DB_NAME } from "../../lib/storage/schema.ts";
 import {
   freshFactory,
   holdReadwrites,
+  stallTransactions,
   tab,
   type TransactionStall,
 } from "../../lib/storage/test-support.ts";
@@ -80,7 +81,10 @@ vi.mock("../../lib/account/index.ts", () => ({
   cancelRevocation: vi.fn<() => Promise<void>>(),
   cancelTransfer: vi.fn<() => Promise<void>>(),
   revokeDevice: vi.fn<() => Promise<void>>(),
-  pairingInvite: () => ({ device_key: "11".repeat(32) }),
+  // The key follows the invite it is given, so a kit key derived from another invite is visible.
+  pairingInvite: (invite: string) => ({
+    device_key: invite === "rime-pair:test" ? "11".repeat(32) : "22".repeat(32),
+  }),
   transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
 }));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
@@ -515,4 +519,265 @@ test("closing the sheet during the SAS probe starts no SAS and shows no stall te
   });
   expect(mocks.offerSas).not.toHaveBeenCalled();
   expect(screen.queryByText(READ_STALLED_NOTICE)).toBeNull();
+});
+
+// t487 (Codex re-gate t484, P2): one device-add submission uses one version of the form. The inputs stay editable
+// while the probe runs; the key, the check, the dispatch and the settlement all come from what was pressed.
+type Form = { kind: "recovery_kit" | "browser"; name: string };
+
+/**
+ * Press 「追加する」 while the main database's readwrite is held (the real probe waits), and return once the probe's
+ * transaction is held. `release` lets it finish within the probe's bound, so the add proceeds.
+ */
+async function pressDuringProbe({ kind, name }: Form): Promise<{ release: () => void }> {
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  if (name !== "")
+    await fireEvent.input(screen.getByLabelText("名前"), { target: { value: name } });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: kind } });
+  const held = stallTransactions(
+    "late",
+    (mode, database) => mode === "readwrite" && database === DB_NAME,
+  );
+  stall = held;
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  await waitFor(() => {
+    expect(held.stalled).toBeGreaterThan(0);
+  });
+  expect(mocks.addDevice).not.toHaveBeenCalled();
+  return {
+    release: () => {
+      held.release();
+    },
+  };
+}
+
+const QR_WAITING = "追加の準備ができました。新しい端末の画面で完了を待っています。";
+
+test("a blank name stays 新しい端末 when a name is typed during the probe, and the typed name is kept", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "browser", name: "" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとで入れた名前" } });
+  probe.release();
+  expect(await screen.findByText(QR_WAITING)).toBeTruthy();
+  expect(mocks.addDevice.mock.calls[0]?.slice(1, 4)).toEqual([
+    "rime-pair:test",
+    "新しい端末",
+    "browser",
+  ]);
+  // The later edit is for the next add: the finished add does not wipe it.
+  expect(screen.getByLabelText<HTMLInputElement>("名前").value).toBe("あとで入れた名前");
+});
+
+test("a typed name is not replaced by a later edit during the probe", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "browser", name: "押した時の名前" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとの名前" } });
+  probe.release();
+  await screen.findByText(QR_WAITING);
+  expect(mocks.addDevice.mock.calls[0]?.[2]).toBe("押した時の名前");
+  expect(screen.getByLabelText<HTMLInputElement>("名前").value).toBe("あとの名前");
+});
+
+test("an invite edited during the probe does not replace the submitted invite", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "browser", name: "" });
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:later" },
+  });
+  probe.release();
+  await screen.findByText(QR_WAITING);
+  expect(mocks.addDevice.mock.calls[0]?.[1]).toBe("rime-pair:test");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe("rime-pair:later");
+});
+
+test("a recovery kit stays a kit when the select changes to browser during the probe", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "recovery_kit", name: "" });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "browser" } });
+  probe.release();
+  expect(await screen.findByText(KIT_WAITING_NOTICE)).toBeTruthy();
+  expect(mocks.addDevice.mock.calls[0]?.[3]).toBe("recovery_kit");
+  expect(mocks.settle).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(QR_WAITING)).toBeNull();
+  // The later choice stays in the form for the next add.
+  expect(screen.getByLabelText<HTMLSelectElement>("種類").value).toBe("browser");
+});
+
+test("a browser add stays a browser add when the select changes to kit during the probe", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "browser", name: "" });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  probe.release();
+  expect(await screen.findByText(QR_WAITING)).toBeTruthy();
+  expect(mocks.addDevice.mock.calls[0]?.[3]).toBe("browser");
+  expect(mocks.settle).not.toHaveBeenCalled();
+  expect(screen.queryByText(KIT_WAITING_NOTICE)).toBeNull();
+  expect(screen.getByLabelText<HTMLSelectElement>("種類").value).toBe("recovery_kit");
+});
+
+test("a log basis typed during the probe is not checked for the submitted add", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "browser", name: "" });
+  // Not a valid basis: read live after the probe, it would fail the add before `addDevice`.
+  await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+    target: { value: "not-a-basis" },
+  });
+  probe.release();
+  expect(await screen.findByText(QR_WAITING)).toBeTruthy();
+  expect(mocks.addDevice).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { kind: "recovery_kit" as const, settles: 1 },
+  { kind: "browser" as const, settles: 0 },
+])(
+  "closing the sheet during the probe does not change the submitted add ($kind)",
+  async ({ kind, settles }) => {
+    mocks.addDevice.mockResolvedValue({
+      finish: mocks.finish,
+      completed: () => Promise.resolve(false),
+    });
+    const probe = await pressDuringProbe({ kind, name: "押した時の名前" });
+    // Closing clears the fields and puts the form back to the browser kind.
+    await fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("招待コード")).toBeNull();
+    });
+    probe.release();
+    await waitFor(() => {
+      expect(mocks.addDevice).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.addDevice.mock.calls[0]?.slice(1, 4)).toEqual([
+      "rime-pair:test",
+      "押した時の名前",
+      kind,
+    ]);
+    // The kit's key comes from the submitted invite, not from the (now empty) field.
+    const settled = (mocks.settle.mock.calls as unknown[][]).map(([job]) => job);
+    expect(settled).toHaveLength(settles);
+    for (const job of settled) expect(job).toMatchObject({ key: "11".repeat(32) });
+  },
+);
+
+// t487 rework 1 (review t488, P3-1): the kit key follows the submitted invite.
+test("a kit's key is the submitted invite's, not a later edit's", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "recovery_kit", name: "" });
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:later" },
+  });
+  probe.release();
+  expect(await screen.findByText(KIT_WAITING_NOTICE)).toBeTruthy();
+  expect(mocks.addDevice.mock.calls[0]?.[1]).toBe("rime-pair:test");
+  expect((mocks.settle.mock.calls as unknown[][])[0]?.[0]).toMatchObject({ key: "11".repeat(32) });
+});
+
+// t487 rework 1 (review t488, P2-1): 「絵文字で照合する」 also probes first, with the inputs editable. It uses the name
+// and the log basis from the press.
+const VALID_BASIS = `${"aa".repeat(32)}:1:${"bb".repeat(32)}`;
+
+/** Press 「絵文字で照合する」 while the main database's readwrite is held; return once the probe is held. */
+async function pressSasDuringProbe(form: { name: string; basis: string }): Promise<{
+  release: () => void;
+}> {
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  if (form.name !== "")
+    await fireEvent.input(screen.getByLabelText("名前"), { target: { value: form.name } });
+  if (form.basis !== "")
+    await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+      target: { value: form.basis },
+    });
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "ab".repeat(16) },
+  });
+  const held = stallTransactions(
+    "late",
+    (mode, database) => mode === "readwrite" && database === DB_NAME,
+  );
+  stall = held;
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(held.stalled).toBeGreaterThan(0);
+  });
+  expect(mocks.offerSas).not.toHaveBeenCalled();
+  return {
+    release: () => {
+      held.release();
+    },
+  };
+}
+
+test("a SAS add sends the name from the press, not one edited during the probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "押した時の名前", basis: "" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとの名前" } });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.offerSas.mock.calls[0]?.[2]).toBe("押した時の名前");
+});
+
+test("a SAS add with a blank name stays 新しい端末 when a name is typed during the probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: "" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとの名前" } });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.offerSas.mock.calls[0]?.[2]).toBe("新しい端末");
+});
+
+test("a log basis typed during the SAS probe is not checked for the press", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: "" });
+  // Not a valid basis: read after the probe, it would fail the attempt before `offerSas`.
+  await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+    target: { value: "not-a-basis" },
+  });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+});
+
+test("a log basis present at the press is still checked when it is cleared during the SAS probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: VALID_BASIS });
+  await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+    target: { value: "" },
+  });
+  probe.release();
+  // The check ran (this account is not the basis's account, so it fails): the SAS is never offered.
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 800);
+  });
+  expect(mocks.offerSas).not.toHaveBeenCalled();
 });
