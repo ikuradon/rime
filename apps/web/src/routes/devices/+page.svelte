@@ -329,6 +329,8 @@
     if (account === undefined || busy || shown !== undefined || sasPending) return;
     if (qrJob !== undefined || qrStarting !== undefined || kitJob !== undefined) return;
     const life = pageLifetime;
+    // t487: 押した時点の名前と照合情報を写す。確かめの間も欄は編集でき、その後の値を照合に使わない（追加の `add` と同じ）。
+    const form = { name: name.trim(), logBasis };
     // B1（t478）: 照合の開始も、メインのデータベースが書き込みに答えるかを先に確かめる（約 2 秒）。確かめの間は
     // `busy`（入力と開始を止める）。答えなければ何も始めない。
     void guarded(async () => {
@@ -340,17 +342,17 @@
         messages.add.error = READ_STALLED_NOTICE;
         return;
       }
-      beginSas(account, sid);
+      beginSas(account, sid, form);
     }, "add");
   }
 
-  function beginSas(account: Account, sid: string): void {
+  function beginSas(account: Account, sid: string, form: { name: string; logBasis: string }): void {
     // 新しい試行を始めたら、前の試行の閉じた後の文は一覧の上から消し、前の試行の読み直しと一覧の更新も捨てる
     // （2.1。直し 1 の F2）。
     retireSettled();
     const attempt = new D1SasAttempt(account, pageLifetime.signal, attemptEnv);
     shown = attempt;
-    const deviceName = name.trim() || "新しい端末";
+    const deviceName = form.name || "新しい端末";
     void attempt.run((ui, signal, offered) =>
       runD1Sas(
         account,
@@ -358,7 +360,7 @@
         deviceName,
         {
           offerSas: (...args) => deviceEnv().offerSas(...args),
-          before: (wait) => checkLogBasis(account, logBasis, wait),
+          before: (wait) => checkLogBasis(account, form.logBasis, wait),
           after: () => app.refreshMembership(),
           pollMs: 3000,
         },

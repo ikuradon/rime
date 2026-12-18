@@ -81,7 +81,10 @@ vi.mock("../../lib/account/index.ts", () => ({
   cancelRevocation: vi.fn<() => Promise<void>>(),
   cancelTransfer: vi.fn<() => Promise<void>>(),
   revokeDevice: vi.fn<() => Promise<void>>(),
-  pairingInvite: () => ({ device_key: "11".repeat(32) }),
+  // The key follows the invite it is given, so a kit key derived from another invite is visible.
+  pairingInvite: (invite: string) => ({
+    device_key: invite === "rime-pair:test" ? "11".repeat(32) : "22".repeat(32),
+  }),
   transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
 }));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
@@ -671,6 +674,110 @@ test.each([
       "押した時の名前",
       kind,
     ]);
-    expect(mocks.settle).toHaveBeenCalledTimes(settles);
+    // The kit's key comes from the submitted invite, not from the (now empty) field.
+    const settled = (mocks.settle.mock.calls as unknown[][]).map(([job]) => job);
+    expect(settled).toHaveLength(settles);
+    for (const job of settled) expect(job).toMatchObject({ key: "11".repeat(32) });
   },
 );
+
+// t487 rework 1 (review t488, P3-1): the kit key follows the submitted invite.
+test("a kit's key is the submitted invite's, not a later edit's", async () => {
+  mocks.addDevice.mockResolvedValue({
+    finish: mocks.finish,
+    completed: () => Promise.resolve(false),
+  });
+  const probe = await pressDuringProbe({ kind: "recovery_kit", name: "" });
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:later" },
+  });
+  probe.release();
+  expect(await screen.findByText(KIT_WAITING_NOTICE)).toBeTruthy();
+  expect(mocks.addDevice.mock.calls[0]?.[1]).toBe("rime-pair:test");
+  expect((mocks.settle.mock.calls as unknown[][])[0]?.[0]).toMatchObject({ key: "11".repeat(32) });
+});
+
+// t487 rework 1 (review t488, P2-1): 「絵文字で照合する」 also probes first, with the inputs editable. It uses the name
+// and the log basis from the press.
+const VALID_BASIS = `${"aa".repeat(32)}:1:${"bb".repeat(32)}`;
+
+/** Press 「絵文字で照合する」 while the main database's readwrite is held; return once the probe is held. */
+async function pressSasDuringProbe(form: { name: string; basis: string }): Promise<{
+  release: () => void;
+}> {
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  if (form.name !== "")
+    await fireEvent.input(screen.getByLabelText("名前"), { target: { value: form.name } });
+  if (form.basis !== "")
+    await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+      target: { value: form.basis },
+    });
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "ab".repeat(16) },
+  });
+  const held = stallTransactions(
+    "late",
+    (mode, database) => mode === "readwrite" && database === DB_NAME,
+  );
+  stall = held;
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(held.stalled).toBeGreaterThan(0);
+  });
+  expect(mocks.offerSas).not.toHaveBeenCalled();
+  return {
+    release: () => {
+      held.release();
+    },
+  };
+}
+
+test("a SAS add sends the name from the press, not one edited during the probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "押した時の名前", basis: "" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとの名前" } });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.offerSas.mock.calls[0]?.[2]).toBe("押した時の名前");
+});
+
+test("a SAS add with a blank name stays 新しい端末 when a name is typed during the probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: "" });
+  await fireEvent.input(screen.getByLabelText("名前"), { target: { value: "あとの名前" } });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.offerSas.mock.calls[0]?.[2]).toBe("新しい端末");
+});
+
+test("a log basis typed during the SAS probe is not checked for the press", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: "" });
+  // Not a valid basis: read after the probe, it would fail the attempt before `offerSas`.
+  await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+    target: { value: "not-a-basis" },
+  });
+  probe.release();
+  await waitFor(() => {
+    expect(mocks.offerSas).toHaveBeenCalledTimes(1);
+  });
+});
+
+test("a log basis present at the press is still checked when it is cleared during the SAS probe", async () => {
+  mocks.offerSas.mockReturnValue(new Promise(() => {}));
+  const probe = await pressSasDuringProbe({ name: "", basis: VALID_BASIS });
+  await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
+    target: { value: "" },
+  });
+  probe.release();
+  // The check ran (this account is not the basis's account, so it fails): the SAS is never offered.
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 800);
+  });
+  expect(mocks.offerSas).not.toHaveBeenCalled();
+});
