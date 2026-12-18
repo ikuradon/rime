@@ -221,7 +221,10 @@ describe("the refusal text", () => {
     expect(recoveryError(new RepairAnchorMissing())).toBe(REPAIR_ANCHOR_MISSING);
     expect(describeError(new RepairMovedDuringAdd())).toBe(REPAIR_MOVED_DURING_ADD);
     expect(recoveryError(new RepairMovedDuringAdd())).toBe(REPAIR_MOVED_DURING_ADD);
-    // L73: no claim about the other device, a kit's safety, or that the next attempt succeeds.
+    // t489 P3-2: the QR retry for the signer keeps the earlier attempt's user pair at the peer, so the text speaks of
+    // this attempt only. L73: no claim about the other device, a kit's safety, or that the next attempt succeeds.
+    expect(REPAIR_MOVED_DURING_ADD).toContain("今回の追加では相手に何も渡さずに止めました");
+    expect(REPAIR_MOVED_DURING_ADD).not.toContain("何も渡す前に追加を止めました");
     for (const word of ["安全", "成功", "必ず", "失効"])
       expect(REPAIR_MOVED_DURING_ADD).not.toContain(word);
   });

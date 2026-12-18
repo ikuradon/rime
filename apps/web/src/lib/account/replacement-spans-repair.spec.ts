@@ -19,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   saved: 0,
   reached: undefined as (() => void) | undefined,
   resume: Promise.resolve(),
+  // Holds the signer purpose before its ticket (t489 P3-1: the gate waits for every purpose of the attempt).
+  signerTicket: Promise.resolve(),
 }));
 
 vi.mock("../sync/log.ts", () => ({
@@ -41,6 +43,7 @@ vi.mock("../storage/index.ts", async (original) => ({
 async function purposeOffer(source: ReshareSource, purpose: string) {
   mocks.reached?.();
   await mocks.resume;
+  if (purpose === "signer") await mocks.signerTicket;
   mocks.tickets.push(purpose);
   await source.gate?.arrive();
   mocks.sealed.push(source.anchor.slice());
@@ -131,6 +134,7 @@ beforeEach(() => {
   mocks.saved = 0;
   mocks.reached = undefined;
   mocks.resume = Promise.resolve();
+  mocks.signerTicket = Promise.resolve();
 });
 
 test("a later repair completed while the offer waits stops both purposes before sealing", async () => {
@@ -162,4 +166,28 @@ test("a re-read that cannot be written stops both purposes before sealing", asyn
     PermissionLogStopped,
   );
   expect(mocks.sealed).toEqual([]);
+});
+
+// t489 P3-1: the gate waits for both purposes. A gate sized for one would re-read the log (and let the user purpose
+// seal) as soon as the first ticket arrives.
+test("re-reads the log only after both purposes have their tickets", async () => {
+  mocks.reads.push(afterRepair, afterRepair);
+  let releaseSigner!: () => void;
+  mocks.signerTicket = new Promise((resolve) => {
+    releaseSigner = resolve;
+  });
+  const result = offerReplacement();
+  result.catch(() => {});
+  await vi.waitFor(() => {
+    expect(mocks.tickets).toEqual(["user"]);
+  });
+  await new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
+  expect(mocks.reads).toHaveLength(1);
+  expect(mocks.sealed).toEqual([]);
+  releaseSigner();
+  await result;
+  expect(mocks.reads).toHaveLength(0);
+  expect(mocks.sealed).toEqual([hPlus1, hPlus1]);
 });

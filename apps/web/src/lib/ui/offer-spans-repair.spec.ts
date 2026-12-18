@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   retained: false,
   reached: undefined as (() => void) | undefined,
   resume: Promise.resolve(),
+  // Holds the signer purpose before its ticket (t489 P3-1: the gate waits for every purpose of the attempt).
+  signerTicket: Promise.resolve(),
 }));
 
 vi.mock("./client-settings.ts", () => ({
@@ -74,6 +76,7 @@ vi.mock("../account/qr-cleanup.ts", async (original) => ({
 async function purposeOffer(source: ReshareSource, purpose: string) {
   mocks.reached?.();
   await mocks.resume;
+  if (purpose === "signer") await mocks.signerTicket;
   mocks.tickets.push(purpose);
   await source.gate?.arrive();
   mocks.sealed.push(source.anchor.slice());
@@ -205,6 +208,7 @@ beforeEach(() => {
   mocks.retained = false;
   mocks.reached = undefined;
   mocks.resume = Promise.resolve();
+  mocks.signerTicket = Promise.resolve();
 });
 
 describe.each(senders)("$name", ({ reads, retained, start }) => {
@@ -234,4 +238,52 @@ describe.each(senders)("$name", ({ reads, retained, start }) => {
     await spanning(start, afterRepair);
     expect(mocks.sealed).toEqual(purposes.map(() => hPlus1));
   });
+});
+
+/** Lets pending promise chains and timers run, so a gate that checked too early would have read the log by now. */
+function settle(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
+}
+
+// t489 P3-1: the gate's party count. With both purposes, the re-read waits for the second purpose's ticket; a gate
+// sized for one would check (and let the first purpose seal) as soon as the first ticket arrives.
+describe.each(senders.filter((sender) => sender.retained !== true))(
+  "$name with a late second ticket",
+  ({ reads, start }) => {
+    test("re-reads the log only after both purposes have their tickets", async () => {
+      mocks.snapshots.push(...reads.map(() => afterRepair), afterRepair);
+      let releaseSigner!: () => void;
+      mocks.signerTicket = new Promise((resolve) => {
+        releaseSigner = resolve;
+      });
+      const result = start();
+      result.catch(() => {});
+      await vi.waitFor(() => {
+        expect(mocks.tickets).toEqual(["user"]);
+      });
+      await settle();
+      expect(mocks.reads).toBe(reads.length);
+      expect(mocks.sealed).toEqual([]);
+      releaseSigner();
+      await result;
+      expect(mocks.reads).toBe(reads.length + 1);
+      expect(mocks.sealed).toEqual([hPlus1, hPlus1]);
+    });
+  },
+);
+
+test("the QR retry for the signer re-reads the log as soon as its one ticket arrives", async () => {
+  mocks.retained = true;
+  mocks.snapshots.push(afterRepair, afterRepair);
+  const result = offerBrowser(account, "Browser", select);
+  result.catch(() => {});
+  // A gate sized for two would wait for a purpose this attempt never offers.
+  await vi.waitFor(() => {
+    expect(mocks.reads).toBe(2);
+  });
+  await result;
+  expect(mocks.tickets).toEqual(["signer"]);
+  expect(mocks.sealed).toEqual([hPlus1]);
 });
