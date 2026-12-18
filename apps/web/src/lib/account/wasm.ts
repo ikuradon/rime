@@ -2,6 +2,7 @@ import type { KeyPurpose, NewDeviceBundle, SealedBox } from "@rime/api-types";
 import type { RequestSigner } from "../api/client.ts";
 import { ApiFailure } from "../api/error.ts";
 import type { JsShareStore } from "../storage/share-store.ts";
+import type { SyncWasm } from "../sync/wasm.ts";
 
 interface Handle {
   free(): void;
@@ -136,7 +137,9 @@ export interface AccountWasm {
       commitment: Uint8Array,
     ): [SasAttempt, SasMessage];
   };
-  TrustAnchor: { first(account: string, key: string): Handle & { toBytes(): Uint8Array } };
+  TrustAnchor: {
+    first(account: string, key: string): Handle & { toBytes(): Uint8Array };
+  } & Pick<SyncWasm["TrustAnchor"], "fromBytes">;
   importNsec(
     nsec: string,
     account: string,
