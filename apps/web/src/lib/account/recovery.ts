@@ -45,7 +45,23 @@ import {
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
-import { offerAnchor } from "./offer-anchor.ts";
+import { confirmOfferAnchor, offerAnchor, sealGate } from "./offer-anchor.ts";
+
+/**
+ * 新しいキットに渡すアンカーを選ぶための、最新まで読んだスナップショット。読み終えても書けない（`writeBlocked`）
+ * スナップショットは、ほかの追加（`snapshotOf(log, true)`）と同じく使わない。権限ログの公開は有効化の後なので、
+ * その前に止める（t485 P3-3）。
+ */
+async function writableSnapshot(log: PermissionLogOptions) {
+  const read = await openPermissionLog(log).catchUp();
+  if (read.result !== "current")
+    throw read.result === "unavailable"
+      ? new PermissionLogStopped(read.reason)
+      : new ApiFailure("invalid_request");
+  if (read.snapshot.writeBlocked !== undefined)
+    throw new PermissionLogStopped(read.snapshot.writeBlocked);
+  return read.snapshot;
+}
 
 interface ReplacementOffer {
   enrollmentId: string;
@@ -248,14 +264,13 @@ export class RecoveryBrowser {
     const recipient = pairingInvite(invite, api.origin).device_key;
     if (expectedKey !== undefined && expectedKey !== recipient) failure();
     // この端末の権限ログを最新まで読み、復旧の後なら越えた H+1 のアンカーを渡す（N のペアリングのアンカーは P 以前）。
-    const read = await openPermissionLog(log).catchUp();
-    if (read.result !== "current")
-      throw read.result === "unavailable"
-        ? new PermissionLogStopped(read.reason)
-        : new ApiFailure("invalid_request");
-    const anchor = offerAnchor(wasm, log.anchor, read.snapshot);
+    const anchor = offerAnchor(wasm, log.anchor, await writableSnapshot(log));
     const ops = { user: reshareOperation(), signer: reshareOperation() };
-    const source = storedSource(wasm, db, key, log.accountId, anchor);
+    // 両方の用途が ticket を得た後、封の前にログを読み直す。途中で次の復旧が終わっていれば、どちらも封をせずに止める。
+    const gate = sealGate(2, () =>
+      confirmOfferAnchor(wasm, log.anchor, anchor, () => writableSnapshot(log)),
+    );
+    const source = storedSource(wasm, db, key, log.accountId, anchor, gate);
     const offered = await offerDevice(
       wasm,
       db,

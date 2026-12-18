@@ -4,7 +4,12 @@ import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
 import { InvalidLog, permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
-import { REPAIR_ANCHOR_MISSING, RepairAnchorMissing } from "./offer-anchor.ts";
+import {
+  REPAIR_ANCHOR_MISSING,
+  REPAIR_MOVED_DURING_ADD,
+  RepairAnchorMissing,
+  RepairMovedDuringAdd,
+} from "./offer-anchor.ts";
 import { RecoveryPeerFailed } from "./recovery-peer-failed.ts";
 import { MembershipPublishInterrupted } from "./membership-interrupted.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
@@ -81,6 +86,7 @@ function recoveryMessage(error: unknown, retiring: boolean): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
   if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof RepairAnchorMissing) return REPAIR_ANCHOR_MISSING;
+  if (error instanceof RepairMovedDuringAdd) return REPAIR_MOVED_DURING_ADD;
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
   if (error instanceof ApiFailure && error.code === "protocol_mismatch") return versionMismatch;

@@ -21,6 +21,7 @@ import {
   type DbSource,
 } from "../storage/index.ts";
 import { devices, knownSharesForReshare } from "./devices.ts";
+import type { SealGate } from "./offer-anchor.ts";
 import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
 import { expectStep } from "./responses.ts";
 import { wasmCall, type AccountWasm, type DeviceKey, type DeviceShare } from "./wasm.ts";
@@ -52,6 +53,11 @@ export interface ReshareSource {
   key: DeviceKey;
   /** A verified trust anchor, supplied by initial setup or the permission log. */
   anchor: Uint8Array;
+  /**
+   * `anchor` を選び直す確かめ（t485 P2-1）。各用途は登録の ticket を得た後・封の前にここを通り、落ちたら何も封をせず、
+   * 寄与も送らない。
+   */
+  gate?: SealGate;
   share(purpose: KeyPurpose, list: DeviceList): Promise<DeviceShare>;
 }
 
@@ -61,11 +67,13 @@ export function storedSource(
   key: DeviceKey,
   accountId: string,
   anchor: Uint8Array,
+  gate?: SealGate,
 ): ReshareSource {
   return {
     accountId,
     key,
     anchor,
+    ...(gate !== undefined && { gate }),
     async share(purpose, list) {
       const pair = list.devices
         .find((device) => device.device_key === key.publicKey)
@@ -267,7 +275,6 @@ export async function offerReshare(
   );
 }
 
-// oxlint-disable-next-line eslint/max-lines-per-function -- The share stays open through start, sealing and contribution.
 export async function offerReshareOn(
   wasm: AccountWasm,
   db: DbSource,
@@ -277,6 +284,37 @@ export async function offerReshareOn(
   name: string,
   kind: DeviceKind,
   purpose: KeyPurpose,
+  operation: ReshareOperation,
+  tracking?: ReshareTracking,
+  retainedUser?: string,
+): Promise<ResharedPair> {
+  try {
+    return await offerOn(
+      wasm,
+      db,
+      api,
+      source,
+      channel,
+      { name, kind, purpose },
+      operation,
+      tracking,
+      retainedUser,
+    );
+  } catch (error) {
+    // 関門の前に止まった用途は、待っているほかの用途も封の前に止める（関門の後なら何もしない）。
+    source.gate?.leave(error);
+    throw error;
+  }
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- The share stays open through start, sealing and contribution.
+async function offerOn(
+  wasm: AccountWasm,
+  db: DbSource,
+  api: ApiClient,
+  source: ReshareSource,
+  channel: ReshareChannel,
+  { name, kind, purpose }: { name: string; kind: DeviceKind; purpose: KeyPurpose },
   operation: ReshareOperation,
   tracking?: ReshareTracking,
   retainedUser?: string,
@@ -308,6 +346,8 @@ export async function offerReshareOn(
     );
     await tracking?.ticket(ticket.enrollment_id, ticket.expires_at);
     limitRegistration(db, api.millisecondsUntil(ticket.expires_at));
+    // 封の前に、選んだアンカーを読み直したログで確かめる（追加の途中で復旧が終わっていれば、どの用途も封をしない）。
+    await source.gate?.arrive();
     const id = ticket.enrollment_id;
     const context = wasmCall(() =>
       wasm.reshareContext(share, source.accountId, id, channel.recipientKey, known),
