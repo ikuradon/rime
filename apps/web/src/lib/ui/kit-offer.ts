@@ -1,5 +1,5 @@
 import { devices } from "../account/devices.ts";
-import { offerAnchor } from "../account/offer-anchor.ts";
+import { confirmOfferAnchor, offerAnchor, sealGate } from "../account/offer-anchor.ts";
 import { offerDevice, pairingInvite, reshareOperation, storedSource } from "../account/reshare.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import { ApiFailure } from "../api/index.ts";
@@ -38,8 +38,13 @@ export async function addKit(
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
     // 復旧の後は、ペアリングのアンカー（P 以前）ではなく、越えた H+1 のアンカーを渡す。
-    const anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
-    const source = storedSource(rt.wasm, writer, key, accountId, anchor);
+    const pairing = selected.identity.anchor;
+    const anchor = offerAnchor(rt.wasm, pairing, snapshot);
+    // 両方の用途が ticket を得た後、封の前にログを読み直す。途中で復旧が終わっていれば、どちらも封をせずに止める。
+    const gate = sealGate(2, () =>
+      confirmOfferAnchor(rt.wasm, pairing, anchor, () => snapshotOf(log, true)),
+    );
+    const source = storedSource(rt.wasm, writer, key, accountId, anchor, gate);
     const operations = { user: reshareOperation(), signer: reshareOperation() };
     const pairs = await offerDevice(
       rt.wasm,

@@ -49,7 +49,11 @@ test("an interrupted publication and a failure reported by the other window say 
   expect(recoveryError(new MembershipPublishInterrupted("receipt"))).toBe(
     `権限ログの公開が中断されました。${resume}`,
   );
+  // t485 P3-2: the peer's own failure has its own guidance (not the closed-window or generic verification text).
   const peer = recoveryError(new RecoveryPeerFailed());
+  expect(peer).toBe(
+    "相手のウィンドウで処理を完了できませんでした。そちらの表示を確認してください。",
+  );
   expect(peer).not.toContain("閉じた");
   expect(recoveryError(new Error("recovery_channel"))).toContain("閉じたか");
   expect(recoveryError(new ApiFailure("conflict"))).toContain("競合");

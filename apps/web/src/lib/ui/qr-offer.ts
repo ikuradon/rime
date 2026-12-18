@@ -14,7 +14,7 @@ import {
   storedSource,
   type ReshareChannel,
 } from "../account/reshare.ts";
-import { offerAnchor } from "../account/offer-anchor.ts";
+import { confirmOfferAnchor, offerAnchor, sealGate } from "../account/offer-anchor.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import {
   acquireRegistration,
@@ -133,11 +133,12 @@ export async function offerBrowser(
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
     // 復旧の後は、ペアリングのアンカー（P 以前）ではなく、越えた H+1 のアンカーを渡す。渡せなければ相手を待つ前に止める。
-    let anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
+    const pairing = selected.identity.anchor;
+    let anchor = offerAnchor(rt.wasm, pairing, snapshot);
     const channel = await select(lease, api);
     if (mode === "sas") {
       snapshot = await snapshotOf(account.log, true);
-      anchor = offerAnchor(rt.wasm, selected.identity.anchor, snapshot);
+      anchor = offerAnchor(rt.wasm, pairing, snapshot);
     }
     const scope = {
       origin: rt.origin,
@@ -161,7 +162,13 @@ export async function offerBrowser(
       throw new QrChecking("saved");
     if (target?.pairs.some((pair) => pair.state === "pending") === true)
       throw new QrChecking("pending");
-    const source = storedSource(rt.wasm, writer, key, accountId, anchor);
+    // この試みの用途（二用途、または保ったユーザー用の後の署名用だけ）が ticket を得た後、封の前にログを読み直す。
+    // 相手の選択や donor の片付けの間に復旧が終わっていれば、どの用途も封をせずに止める。
+    const selectedAnchor = anchor;
+    const gate = sealGate(retained === undefined ? 2 : 1, () =>
+      confirmOfferAnchor(rt.wasm, pairing, selectedAnchor, () => snapshotOf(account.log, true)),
+    );
+    const source = storedSource(rt.wasm, writer, key, accountId, anchor, gate);
     cleanupScope = scope;
     const offer = async (purpose: "user" | "signer", userPair?: string) => {
       const operation = reshareOperation();
