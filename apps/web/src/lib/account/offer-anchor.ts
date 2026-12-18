@@ -103,7 +103,9 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  * （`RepairAnchorMissing` など）や止まったログの例外は、そのまま投げる。
  *
  * サーバは復旧の回の間と公開の確定の待ちの間は通常の登録の開始を受けない。ticket を得たなら、それより前に終わった
- * 復旧の H+1 はこの読み直しに現れる。ticket の後に始まった復旧は、登録の用途の版を進めるので、その登録は有効化できない。
+ * 復旧の H+1 はこの読み直しに現れる。ticket の後に始まった復旧は失効と N の有効化で用途の版を進めるので、その回の失効の時点で
+ * まだ有効化されていない登録は有効化できない。X の後・`begin` の前に確定した有効化は拒まれず、その端末とキットは H+1 を越えられない
+ * （既知の制限、`docs/i6-log-repair.md` の「X の後・`begin` の前に有効化した端末とキット」）。
  */
 export async function confirmOfferAnchor(
   wasm: Pick<SyncWasm, "TrustAnchor">,
