@@ -1,7 +1,8 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, vitest/no-conditional-in-test -- The F9 flow composes a real account, kit, incident, new browser and a retained QR recipient; narrowing results is a type guard, not a branch.
+// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, eslint/max-statements, vitest/no-conditional-in-test -- The F9 flow composes a real account, kit, incident, new browser and a retained QR recipient; narrowing results is a type guard, and the variant only inserts the refused attempt.
 // t492（#198 の Codex ゲート t490 P2-1）: T の外の X 以前の端末から QR で追加し、user（A）だけが確定した受け手が、F9 の
 // 復旧（X、開始、失効、N、公開、終了）の後に保持した A のまま signer（B）だけを受け直す。B の封のアンカーは H+1。受け手が前回の
-// A のアンカー（P 以前）を保つと、加わった後の権限ログの読取りが H+1 を越えられずに止まった。
+// A のアンカー（P 以前）を保つと、加わった後の権限ログの読取りが H+1 を越えられずに止まった。ゲートの二つの手順（間に #198 の
+// RepairMovedDuringAdd で止まった受け直しを挟む／挟まない）を通す。
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { SyncHead } from "@rime/api-types";
 import { freshFactory, tab } from "../storage/test-support.ts";
@@ -10,8 +11,10 @@ import { boot, type Account } from "../ui/account-flow.ts";
 import { addDevice, pollJoining, startJoining } from "../ui/device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
+import type { PermissionLog } from "../sync/index.ts";
 import { available, launchDeviceServer, observePost } from "./integration-support.ts";
 import { devices } from "./index.ts";
+import { RepairMovedDuringAdd } from "./offer-anchor.ts";
 import type { KitWasm } from "./recovery-kit.ts";
 import { runRepair } from "./repair-reread.integration-support.ts";
 import {
@@ -93,9 +96,41 @@ async function repair(server: Server, owner: Account, file: Uint8Array) {
   }
 }
 
-test.skipIf(!available)(
-  "a retained-user QR retry after an F9 repair keeps the signer's H+1 anchor and reads the log",
-  async () => {
+/**
+ * repair.integration.spec.ts の pausedAdd と同じ止め方: `adder` の QR の追加を、最初のログの読取り（P）の後で止める。
+ * `resume` で再開すると、封の前の読み直しが復旧を見て RepairMovedDuringAdd で止まる。
+ */
+async function pausedAdd(adder: Account, invite: string) {
+  const paused = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<void>();
+  let first = true;
+  const { log } = adder;
+  const pausedLog = {
+    async catchUp(minimumSeq?: number) {
+      const result = await log.catchUp(minimumSeq);
+      if (first) {
+        first = false;
+        read.resolve();
+        await paused.promise;
+      }
+      return result;
+    },
+    diagnostic: () => log.diagnostic?.(),
+  };
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the add reads the log only through catchUp
+  const held = pausedLog as unknown as PermissionLog;
+  const adding = addDevice({ ...adder, log: held }, invite, "B only", "browser");
+  adding.catch(() => {});
+  await read.promise;
+  return async () => {
+    paused.resolve();
+    await expect(adding).rejects.toThrow(RepairMovedDuringAdd);
+  };
+}
+
+test.skipIf(!available).each(["without", "after"] as const)(
+  "a retained-user QR retry %s a refused attempt across an F9 repair keeps the signer's H+1 anchor and reads the log",
+  async (refused) => {
     const server = await launchDeviceServer(2, kitOrigin, { RIME_JOB_PROTOCOL: "shared" });
     stubStorage();
     const runtime = { ...(await browser(server)), protocol: 2 as const };
@@ -109,9 +144,14 @@ test.skipIf(!available)(
       // T の外の second が QR で追加し、A だけが確定した受け手。
       const { rt, key, candidate } = await retainedUser(server, second);
       const p = headOf(wasm, candidate.anchor);
+      const retry = required(await startJoining(rt, key), "retained invite");
+      expect(retry.attempt.retainedUserPair()).toBe(candidate.user.pairId);
+      // "after": 保持した受け直しを P の読取りの後で止め、F9 の全体を通してから再開する（#198 の止め方で止まる）。
+      const resume = refused === "after" ? await pausedAdd(second, retry.invite) : undefined;
       const published = await repair(server, owner, file);
+      await resume?.();
       expect(p.seq).toBeLessThan(published.seq);
-      // F9 は A を失効させない（受け手は T の外で enrolling のまま）。
+      // F9 は A を失効させない（受け手は T の外で enrolling のまま、有効なのは A だけ）。
       const kept = (await devices(second.api)).devices.find((d) => d.device_key === key.publicKey);
       expect(kept?.state).toBe("enrolling");
       expect(
@@ -122,9 +162,8 @@ test.skipIf(!available)(
       if (crossed.result !== "current") throw new Error(`second: ${crossed.result}`);
       expect(crossed.snapshot.repair).toEqual(published);
 
-      const retry = required(await startJoining(rt, key), "retained invite");
       try {
-        expect(retry.attempt.retainedUserPair()).toBe(candidate.user.pairId);
+        // 同じ保持した招待で、もう一度追加する。
         const offer = await addDevice(second, retry.invite, "B only", "browser");
         let joined;
         try {
