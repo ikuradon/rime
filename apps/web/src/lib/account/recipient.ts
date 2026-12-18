@@ -31,6 +31,7 @@ import { pendingEnrollments, restartPairingState, restartRepairPairing } from ".
 import { checked, isBundle } from "./responses.ts";
 import { probeQrUser, QrRetainedClosed, confirmQrCompletion, verifyQrUser } from "./qr-pin.ts";
 import { QrChecking } from "./qr-cleanup.ts";
+import { retainedAnchor } from "./retained-anchor.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
   wasmCall,
@@ -215,7 +216,10 @@ export class RecipientEnrollment {
     return {
       accountId: signer.result.accountId,
       senderKey: signer.result.senderKey,
-      anchor: this.pin?.anchor ?? signer.result.anchor,
+      // 保持した A の前回のアンカーと B の封のアンカーのうち、先にある方（ピンの検査は openBundle で済んでいる）。
+      anchor: this.pin
+        ? retainedAnchor(this.wasm, this.pin.anchor, signer.result.anchor)
+        : signer.result.anchor,
       user: userPair,
       signer: pairOf(signer),
     };
@@ -325,7 +329,7 @@ export class RecipientEnrollment {
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
     if (this.qrWriter === undefined)
       await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
-    else await saveQrCandidate(this.qrWriter, this.qrScope(), identity);
+    else await saveQrCandidate(this.qrWriter, this.qrScope(), identity, this.pin?.anchor);
     const opened = this.required(purpose);
     const pair = identity[purpose];
     const store =

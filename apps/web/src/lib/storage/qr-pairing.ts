@@ -9,11 +9,34 @@ import { isShareRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
 import type { Writer } from "./writer-source.ts";
 
-/** Only authenticated boxes in this generation can supply a new candidate. */
+/** What the stored candidate must equal. A retained A also keeps its anchor unless `compared` is that anchor. */
+function storedExpectation(
+  prior: PairingIdentity,
+  candidate: PairingIdentity,
+  compared: Uint8Array | undefined,
+): PairingIdentity {
+  if (prior.qr?.retained !== true) return candidate;
+  const moved = compared !== undefined && sameBytes(prior.anchor, compared);
+  return {
+    ...candidate,
+    anchor: moved ? prior.anchor : candidate.anchor,
+    signer: prior.signer,
+    qr: prior.qr,
+  };
+}
+
+/**
+ * Only authenticated boxes in this generation can supply a new candidate.
+ *
+ * A retained-A candidate keeps its anchor, except that the caller may move it to the new B box's
+ * anchor when it passes the exact stored anchor it compared against (`compared`; the rule is
+ * `account/retained-anchor.ts`). Any other anchor change is refused as before.
+ */
 export async function saveQrCandidate(
   writer: Writer,
   scope: QrScope,
   identity: PairingIdentity,
+  compared?: Uint8Array,
 ): Promise<void> {
   const { state } = scopeFor(writer, scope);
   if (state.kind !== "join") throw new TypeError("QR recipient Writer required");
@@ -28,10 +51,7 @@ export async function saveQrCandidate(
         qr: { owner: state.owner, generation: state.generation, retained },
       };
       if (prior !== undefined) {
-        const expected =
-          prior.qr?.retained === true
-            ? { ...candidate, signer: prior.signer, qr: prior.qr }
-            : candidate;
+        const expected = storedExpectation(prior, candidate, compared);
         if (
           !samePairingIdentity(prior, expected) ||
           prior.signer.groupKey !== candidate.signer.groupKey
