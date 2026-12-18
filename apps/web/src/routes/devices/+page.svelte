@@ -358,7 +358,7 @@
         deviceName,
         {
           offerSas: (...args) => deviceEnv().offerSas(...args),
-          before: (wait) => checkLogBasis(account, wait),
+          before: (wait) => checkLogBasis(account, logBasis, wait),
           after: () => app.refreshMembership(),
           pollMs: 3000,
         },
@@ -497,9 +497,17 @@
       }
       // 次の追加（QR・貼り付け・復旧キット）を受け付けた: 前の SAS の結果の文を消す（一か所だけ。直し 1 の F3）。
       retireSettled();
+      // t487: 押した時点の入力を一度だけ写す。確かめ（約 2 秒）の間も欄は編集でき、シートを閉じれば欄は空になる。
+      // 鍵・照合・呼び出し・精算は、すべてこの写しだけから決める（生の欄をその後に読まない）。
+      const submitted = {
+        invite: invite.trim(),
+        name: name.trim(),
+        kind,
+        logBasis,
+      };
       const kitKey =
-        kind === "recovery_kit"
-          ? deviceEnv().pairingInvite(invite.trim(), account.api.origin).device_key
+        submitted.kind === "recovery_kit"
+          ? deviceEnv().pairingInvite(submitted.invite, account.api.origin).device_key
           : null;
       const life = pageLifetime;
       // B1（t478）: メインのデータベースが書き込みに答えないとき、登録の確保（書き込み）は永久に返らない。何も始めずに
@@ -518,15 +526,14 @@
       kitPreparing = kitKey !== null;
       if (starting) messages.add.notice = "追加の準備中です。";
       const signal = starting ? AbortSignal.any([life.signal, starting.signal]) : life.signal;
-      const submitted = { invite: invite.trim(), name: name.trim() };
       // 準備の全体（ログの照合と `addDevice`）。画面が待つのをやめても続け、遅れて終われば `adopt` が引き継ぐ。
       const preparing = (async () => {
-        await checkLogBasis(account, signal);
+        await checkLogBasis(account, submitted.logBasis, signal);
         return deviceEnv().addDevice(
           account,
           submitted.invite,
           submitted.name === "" ? "新しい端末" : submitted.name,
-          kind,
+          submitted.kind,
           signal,
         );
       })();
@@ -620,9 +627,10 @@
 
   async function checkLogBasis(
     { rt, api, key, accountId, identity }: Account,
+    rawBasis: string,
     signal: AbortSignal,
   ) {
-    const basis = parseLogBasis(logBasis);
+    const basis = parseLogBasis(rawBasis);
     if (basis !== undefined)
       await verifyLogBasis(
         {

@@ -129,7 +129,8 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     await add.getByLabel("招待コード", { exact: true }).fill(await code.inputValue());
     await add.getByLabel("名前", { exact: true }).fill(HOME);
     await button(add, "追加する").click();
-    // N publishes the new membership before it says so. H cannot sign until then.
+    // The text says the add is done in this tab. It does not prove that the new membership is published (another
+    // device may publish first, and the tab ignores a refresh error). S5's signature check is the proof.
     await expect(
       add.getByRole("status").filter({ hasText: "端末が追加されました。" }),
     ).toBeVisible();
