@@ -17,6 +17,7 @@ import { syncMembership } from "./membership.ts";
 import { recordStorageLost } from "./storage-lost.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
+import { ServerStatus } from "./server-status.svelte.ts";
 import { ApiFailure } from "../api/error.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
 import type { PermissionLogDiagnostic } from "../sync/types.ts";
@@ -46,6 +47,7 @@ export class AppState {
   /** persist() の結果。まだ分からなければ null。 */
   persistent = $state<boolean | null>(null);
   push = $state<PushStatus>();
+  readonly server = new ServerStatus();
   rt: Runtime | undefined;
   private channel: BroadcastChannel | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -64,6 +66,9 @@ export class AppState {
         this.loadingMessage = storageBlockedMessage;
       });
       this.rt = rt;
+      this.server.start(rt, this.page.signal, () => {
+        this.serverRecovered();
+      });
       const info = await apiFor(rt)
         .server()
         .catch((error: unknown) => {
@@ -92,6 +97,15 @@ export class AppState {
           : describeError(error);
       this.phase = "failed";
     }
+  }
+
+  /** サーバーの異常のために起動できなかった画面は、直ったら起動し直す。 */
+  private serverRecovered(): void {
+    if (this.phase !== "failed") return;
+    this.started = false;
+    this.phase = "loading";
+    this.failure = "";
+    void this.init();
   }
 
   /**

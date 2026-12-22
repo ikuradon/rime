@@ -69,7 +69,7 @@ export function requestUrl(input: string | URL | Request): string {
   return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 }
 
-function listening(server: ChildProcess): Promise<string> {
+function listening(server: ChildProcess, log: Buffer[]): Promise<string> {
   return new Promise((done, fail) => {
     let output = "";
     server.on("error", () => {
@@ -79,8 +79,9 @@ function listening(server: ChildProcess): Promise<string> {
       fail(new Error("Integration server exited before binding"));
     });
     server.stdout?.on("data", (chunk: Buffer) => {
+      log.push(chunk);
       output = (output + chunk.toString()).slice(-4096);
-      const match = /addr=(127\.0\.0\.1:\d+)/u.exec(output);
+      const match = /addr(?:=|":")(127\.0\.0\.1:\d+)/u.exec(output);
       if (match?.[1] !== undefined) done(`http://${match[1]}`);
     });
   });
@@ -113,6 +114,39 @@ function seedBrowsers(directory: string, account: string, keys: string[]): void 
   db.exec("BEGIN");
   for (const key of keys) insert.run(Buffer.from(key, "hex"), Buffer.from(account, "hex"));
   db.exec("COMMIT");
+}
+
+/** Counts the intents in `local.db` whose write to `main.db` never completed. */
+function unfinishedWrites(directory: string) {
+  using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+  db.exec(`ATTACH '${join(directory, "data", "main.db")}' AS main_db`);
+  const count = (table: string, operation: string) =>
+    Number(
+      db
+        .prepare(
+          `SELECT count(*) AS n FROM main.${table}
+           WHERE ${operation} NOT IN (SELECT op_uuid FROM main_db.applied_ops)`,
+        )
+        .get()?.["n"],
+    );
+  return {
+    binding: count("job_binding_intents", "operation"),
+    terminal: count("job_terminal_intents", "operation"),
+    log: count("intent", "op_uuid"),
+  };
+}
+
+/** Whether `local.db` has not confirmed the last commit of `main.db`. */
+function unconfirmed(directory: string): boolean {
+  using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+  db.exec(`ATTACH '${join(directory, "data", "main.db")}' AS main_db`);
+  const row = db
+    .prepare(
+      `SELECT (SELECT commit_seq FROM main_db.store_state)
+            > (SELECT commit_seq FROM main.ratchet) AS behind`,
+    )
+    .get();
+  return row?.["behind"] === 1;
 }
 
 function outboundDatabase(directory: string) {
@@ -161,10 +195,12 @@ function fixture(
   wasm: AccountWasm,
   directory: string,
   address: string,
-  server: ChildProcess,
+  start: { server: ChildProcess; again: () => Promise<ChildProcess> },
   invites: string[],
   apiProtocol: 1 | 2,
+  log: Buffer[],
 ) {
+  let { server } = start;
   return {
     wasm,
     publicOrigin,
@@ -173,6 +209,14 @@ function fixture(
       new ApiClient(publicOrigin, apiProtocol, key, fetcher, address),
     forward: ((input, options) =>
       fetch(address + new URL(requestUrl(input)).pathname, options)) satisfies typeof fetch,
+    /** Everything the server has written to its log so far. */
+    log: () => Buffer.concat(log).toString(),
+    /** Stops the server and starts it again with the same data and address. */
+    async restart(stopped: () => void = () => {}): Promise<void> {
+      await stop(server);
+      stopped();
+      server = await start.again();
+    },
     seedBrowsers(account: string, keys: string[]): void {
       seedBrowsers(directory, account, keys);
     },
@@ -232,6 +276,19 @@ function fixture(
       if (result.changes !== 1) throw new Error("No such pending kit");
     },
     ...outboundDatabase(directory),
+    unfinishedWrites: () => unfinishedWrites(directory),
+    unconfirmed: () => unconfirmed(directory),
+    /** Moves the deadline and the lease of a job into the past. */
+    expireJob(job: string): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          `UPDATE jobs SET deadline = unixepoch() - 1,
+             lease_expires_at = min(lease_expires_at, unixepoch() - 1) WHERE id = ?`,
+        )
+        .run(Buffer.from(job, "hex"));
+      if (result.changes !== 1) throw new Error("No such job");
+    },
     /**
      * 受付の行（`job_client_sessions`）の最後の変更を、サーバの今の時刻から `secondsAgo` 秒前にする（30 日の整理の境界の
      * 試験。サーバは 1 秒ごとの保守で、`logged_out` かつ `changed_at <= 今 − 30 日` の行を消す）。
@@ -261,7 +318,8 @@ export async function launchDeviceServer(
       | "RIME_RELAY_ALLOW"
       | "RIME_PUSH_DEV_LOOPBACK_CA_FILE"
       | "LD_PRELOAD"
-      | "SLOW_SYNC_FILE",
+      | "STORAGE_FAULT_FILE"
+      | "RIME_JSON_LOGS",
       string
     >
   > & { RIME_JOB_PROTOCOL?: "legacy" | "shared" | undefined } = {},
@@ -300,13 +358,24 @@ export async function launchDeviceServer(
     const serverEnv = { ...env, RIME_VAPID_PUBLIC_KEY: vapidPublicKey };
     const invites = Array.from({ length: inviteCount }, () => invite(serverEnv));
     server = spawn(binary, { env: serverEnv, stdio: ["ignore", "pipe", "ignore"] });
+    const log: Buffer[] = [];
+    const address = await listening(server, log);
+    const again = async () => {
+      const next = spawn(binary, {
+        env: { ...serverEnv, RIME_ADDR: new URL(address).host },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      await listening(next, log);
+      return next;
+    };
     return fixture(
       wasm,
       directory,
-      await listening(server),
-      server,
+      address,
+      { server, again },
       invites,
       protocol === "legacy" ? 1 : 2,
+      log,
     );
   } catch (error) {
     if (server) await stop(server);

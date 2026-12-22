@@ -627,7 +627,7 @@ impl Database {
     Ok(entries)
   }
 
-  fn maintain_jobs(&mut self, now: u64) -> JobResult<()> {
+  pub(in crate::store) fn maintain_jobs(&mut self, now: u64) -> JobResult<()> {
     self.warn_unreconciled_job_intents();
     if self.in_safe_mode() {
       return Err(JobError::Unavailable);

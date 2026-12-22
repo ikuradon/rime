@@ -364,7 +364,15 @@ impl Store {
     clock: Arc<dyn Clock>,
     work: impl FnOnce(&mut Database, u64) -> JobResult<T> + Send + 'static,
   ) -> JobResult<T> {
-    self.run(move |db| Ok(work(db, clock.now()))).await?
+    self
+      .run(move |db| {
+        let result = work(db, clock.now());
+        if let Err(JobError::Storage(error)) = &result {
+          db.storage.note(error);
+        }
+        Ok(result)
+      })
+      .await?
   }
 
   /// Inserts an incoming job or merges observed relays for the same event.

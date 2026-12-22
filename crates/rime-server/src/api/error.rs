@@ -44,6 +44,35 @@ impl From<(ErrorCode, Option<u64>)> for Failure {
   }
 }
 
+/// The readiness answer. Asking for it is not a failed API call, so it is not reported as one.
+pub(super) fn not_ready() -> Response {
+  body(
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+    "service unavailable",
+    None,
+  )
+}
+
+fn body(
+  status: StatusCode,
+  code: ErrorCode,
+  message: &str,
+  retry_after_ms: Option<u64>,
+) -> Response {
+  (
+    status,
+    Json(ApiError {
+      error: ErrorBody {
+        code,
+        message: message.into(),
+        retry_after_ms,
+      },
+    }),
+  )
+    .into_response()
+}
+
 impl IntoResponse for Failure {
   fn into_response(self) -> Response {
     let Self(code, retry_after_ms) = self;
@@ -76,16 +105,6 @@ impl IntoResponse for Failure {
       }
       _ => {}
     }
-    (
-      status,
-      Json(ApiError {
-        error: ErrorBody {
-          code,
-          message: message.into(),
-          retry_after_ms,
-        },
-      }),
-    )
-      .into_response()
+    body(status, code, message, retry_after_ms)
   }
 }
