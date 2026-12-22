@@ -9,7 +9,6 @@ import { deferredResult } from "./shared-job.ts";
 const connect = (secret: string | null): Nip46Request => ({
   id: "1",
   method: "connect",
-  signer: "a".repeat(64),
   secret,
   requestedPermissions: null,
   metadata: null,

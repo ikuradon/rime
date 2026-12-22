@@ -143,7 +143,6 @@ function automaticSignature(
 export function sharedProposal(
   snapshot: PermissionSnapshot,
   client: string,
-  signerKey: string,
   request: Nip46Request,
   context: ProposalContext,
 ): SharedProposal {
@@ -151,7 +150,6 @@ export function sharedProposal(
   if (row?.blocked === true) return { kind: "deny", reason: "blocked" };
   if (request.method === "unsupported") return { kind: "deny", reason: "unsupported" };
   if (request.method === "connect") {
-    if (request.signer !== signerKey) return { kind: "deny", reason: "wrong_signer" };
     if (request.secret === null) return { kind: "deny", reason: "secret_required" };
     if (!snapshot.secrets.has(request.secret)) return { kind: "deny", reason: "secret_used" };
     return { kind: "ask" };

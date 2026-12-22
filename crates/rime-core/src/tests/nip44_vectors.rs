@@ -375,7 +375,8 @@ fn response_binding_uses_stable_keyed_jcs_tags() {
   assert_ne!(edited[1], tags[1]);
   for invalid in [
     r#"{"id":"1","\u0069d":"2","method":"ping","params":[]}"#,
-    r#"{"id":"1","method":"ping","params":[null]}"#,
+    r#"{"id":"1","method":"ping","params":[],"params":[]}"#,
+    r#"{"id":"","method":"ping","params":[]}"#,
     r#"["1","ping",[]]"#,
   ] {
     assert!(
@@ -383,5 +384,44 @@ fn response_binding_uses_stable_keyed_jcs_tags() {
         .response_binding(&account, signer, client, invalid)
         .is_err()
     );
+  }
+}
+
+#[test]
+fn response_binding_separates_unusable_requests_and_ignores_unknown_fields() {
+  let signer =
+    PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+      .unwrap();
+  let client =
+    PublicKey::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+      .unwrap();
+  let key = ConversationKey::from_bytes_for_tests(KeyPurpose::Signer, [17; 32]);
+  let bind = |text: &str| {
+    key
+      .response_binding(&[34; 32], signer, client, text)
+      .unwrap()
+  };
+  let valid = bind(r#"{"id":"r","method":"sign_event","params":["{}"]}"#);
+  assert_eq!(
+    bind(r#"{"v":[{}],"id":"r","method":"sign_event","params":["{}"],"x":null}"#),
+    valid
+  );
+  // Values that a JSON number or map type would merge stay different.
+  let mut digests = vec![valid[1]];
+  for text in [
+    r#"{"id":"r"}"#,
+    r#"{"id":"r","method":"sign_event"}"#,
+    r#"{"id":"r","method":"sign_event","params":null}"#,
+    r#"{"id":"r","method":"sign_event","params":[{}]}"#,
+    r#"{"id":"r","method":"sign_event","params":[{"a":1,"a":2}]}"#,
+    r#"{"id":"r","method":"sign_event","params":[{"a":2}]}"#,
+    r#"{"id":"r","method":"sign_event","params":[9007199254740993000000]}"#,
+    r#"{"id":"r","method":"sign_event","params":[9007199254740993000001]}"#,
+  ] {
+    let tags = bind(text);
+    assert_eq!(tags[0], valid[0], "{text}");
+    assert_eq!(tags, bind(text));
+    assert!(!digests.contains(&tags[1]), "{text}");
+    digests.push(tags[1]);
   }
 }

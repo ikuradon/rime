@@ -1,6 +1,7 @@
 //! Plaintext NIP-46 messages. Transport authentication, authorization and
 //! cryptography belong to the caller.
 
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
@@ -10,6 +11,7 @@ use crate::share::PublicKey;
 
 const MAX_ID_BYTES: usize = 256;
 const MAX_METHOD_BYTES: usize = 64;
+const MAX_PARAMS: usize = 4;
 const MAX_CONNECT_FIELD_BYTES: usize = 4096;
 const MAX_EVENT_DRAFT_BYTES: usize = 256 * 1024;
 const MAX_TAGS: usize = 2048;
@@ -31,8 +33,10 @@ impl std::fmt::Debug for Request {
 
 #[derive(PartialEq, Eq)]
 pub enum Method {
+  /// The first parameter (the remote signer key) is not kept: the event is
+  /// already addressed and encrypted to B, and some clients leave it empty or
+  /// send another key.
   Connect {
-    signer: PublicKey,
     secret: Option<String>,
     requested_permissions: Option<String>,
     metadata: Option<ClientMetadata>,
@@ -91,32 +95,49 @@ fn validate_id(id: &str) -> Result<()> {
   Ok(())
 }
 
-/// Validated wire fields before method interpretation.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BindingRequest {
+/// The outer fields of a decrypted request. The other top-level fields are
+/// ignored.
+pub(crate) struct WireRequest {
   pub id: String,
+  /// `None` when the ID is readable but the method is not a string or the
+  /// params are not an array of strings. Such a request only gets an error.
+  pub call: Option<WireCall>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct WireCall {
   pub method: String,
   pub params: Vec<String>,
 }
 
-pub(crate) fn binding_request(text: &str) -> Result<BindingRequest> {
-  let invalid = || Error::Policy("invalid NIP-46 binding request");
-  if text.len() > MAX_PLAINTEXT {
+/// Reads the ID of a NIP-46 message without interpreting the other values, so
+/// that a message with an unusable value can still be answered. Fails when
+/// `id`, `method` or `params` is repeated: its meaning is ambiguous.
+pub(crate) fn message_id(text: &str) -> Result<String> {
+  #[derive(serde::Deserialize)]
+  struct Envelope {
+    id: String,
+    #[serde(default, rename = "method")]
+    _method: IgnoredAny,
+    #[serde(default, rename = "params")]
+    _params: IgnoredAny,
+  }
+  let invalid = || Error::Policy("not a NIP-46 message");
+  // The derived reader would also take the fields from an array.
+  if text.len() > MAX_PLAINTEXT || !text.trim_start().starts_with('{') {
     return Err(invalid());
   }
-  if !text.trim_start().starts_with('{') {
-    return Err(invalid());
-  }
-  let request: BindingRequest = serde_json::from_str(text).map_err(|_| invalid())?;
-  validate_id(&request.id)?;
-  if request.method.is_empty()
-    || request.method.len() > MAX_METHOD_BYTES
-    || request.params.len() > 4
-  {
-    return Err(invalid());
-  }
-  Ok(request)
+  let envelope: Envelope = serde_json::from_str(text).map_err(|_| invalid())?;
+  Ok(envelope.id)
+}
+
+pub(crate) fn wire_request(text: &str) -> Result<WireRequest> {
+  let id = message_id(text)?;
+  validate_id(&id)?;
+  Ok(WireRequest {
+    id,
+    call: serde_json::from_str(text).ok(),
+  })
 }
 
 fn object(text: &str, max_bytes: usize) -> Result<Map<String, Value>> {
@@ -135,6 +156,14 @@ fn take_string(fields: &mut Map<String, Value>, field: &str) -> Result<Option<St
     Some(Value::String(value)) => Ok(Some(value)),
     _ => Err(Error::Policy("expected a string field")),
   }
+}
+
+/// An optional display hint; null is the same as a missing field.
+fn hint(fields: &mut Map<String, Value>, field: &str) -> Result<Option<String>> {
+  if fields.get(field).is_some_and(Value::is_null) {
+    return Ok(None);
+  }
+  take_string(fields, field)
 }
 
 /// A rejected request. The validated ID is available for an error response
@@ -168,15 +197,12 @@ impl std::fmt::Debug for RequestError {
 /// # Errors
 ///
 /// Fails on invalid types, arity, size, public keys or an event that A
-/// cannot sign.
+/// cannot sign. The error carries the ID unless the ID is unreadable or
+/// invalid, or a request field is repeated.
 pub fn parse_request(text: &str, user: PublicKey) -> std::result::Result<Request, RequestError> {
-  let without_id = |reason| RequestError { id: None, reason };
-  let mut fields = object(text, MAX_PLAINTEXT).map_err(without_id)?;
-  let id = take_string(&mut fields, "id")
-    .map_err(without_id)?
-    .ok_or_else(|| without_id(Error::Policy("missing NIP-46 request id")))?;
-  validate_id(&id).map_err(without_id)?;
-  match parse_method_fields(fields, user) {
+  let WireRequest { id, call } =
+    wire_request(text).map_err(|reason| RequestError { id: None, reason })?;
+  match parse_call(call, user) {
     Ok(method) => Ok(Request { id, method }),
     Err(reason) => Err(RequestError {
       id: Some(id),
@@ -185,18 +211,18 @@ pub fn parse_request(text: &str, user: PublicKey) -> std::result::Result<Request
   }
 }
 
-fn parse_method_fields(mut fields: Map<String, Value>, user: PublicKey) -> Result<Method> {
-  let method = take_string(&mut fields, "method")?
-    .filter(|name| !name.is_empty() && name.len() <= MAX_METHOD_BYTES)
-    .ok_or(Error::Policy("invalid NIP-46 method name"))?;
-  let Some(Value::Array(params)) = fields.remove("params") else {
-    return Err(Error::Policy("NIP-46 params must be an array"));
-  };
-  if params.len() > 4 || !params.iter().all(Value::is_string) {
+fn parse_call(call: Option<WireCall>, user: PublicKey) -> Result<Method> {
+  let call = call.ok_or(Error::Policy(
+    "NIP-46 needs a method name and an array of strings",
+  ))?;
+  if call.method.is_empty() || call.method.len() > MAX_METHOD_BYTES {
+    return Err(Error::Policy("invalid NIP-46 method name"));
+  }
+  if call.params.len() > MAX_PARAMS {
     return Err(Error::Policy("invalid NIP-46 parameters"));
   }
-  let strings: Vec<_> = params.iter().filter_map(Value::as_str).collect();
-  parse_method(&method, &strings, user)
+  let params: Vec<_> = call.params.iter().map(String::as_str).collect();
+  parse_method(&call.method, &params, user)
 }
 
 fn parse_method(name: &str, params: &[&str], user: PublicKey) -> Result<Method> {
@@ -207,8 +233,9 @@ fn parse_method(name: &str, params: &[&str], user: PublicKey) -> Result<Method> 
   let invalid = || Error::Policy("invalid NIP-46 parameters");
   Ok(match name {
     "connect" => parse_connect(params)?,
-    "get_public_key" if params.is_empty() => GetPublicKey,
-    "ping" if params.is_empty() => Ping,
+    // Some clients send one spare parameter with these two.
+    "get_public_key" if params.len() <= 1 => GetPublicKey,
+    "ping" if params.len() <= 1 => Ping,
     "switch_relays" if params.is_empty() => SwitchRelays,
     "logout" if params.is_empty() => Logout,
     "sign_event" => {
@@ -253,29 +280,28 @@ fn parse_method(name: &str, params: &[&str], user: PublicKey) -> Result<Method> 
 }
 
 fn parse_connect(params: &[&str]) -> Result<Method> {
-  let [signer, options @ ..] = params else {
-    return Err(Error::Policy("connect requires the signer public key"));
+  let [_signer, options @ ..] = params else {
+    return Err(Error::Policy("connect requires its first parameter"));
   };
-  if options
+  if params
     .iter()
     .any(|value| value.len() > MAX_CONNECT_FIELD_BYTES)
   {
     return Err(Error::Policy("connect parameter exceeds the length limit"));
   }
-  let signer = PublicKey::from_hex(signer)?;
   let metadata = options
     .get(2)
+    .filter(|text| !text.is_empty())
     .map(|text| -> Result<ClientMetadata> {
       let mut fields = object(text, MAX_CONNECT_FIELD_BYTES)?;
       Ok(ClientMetadata {
-        name: take_string(&mut fields, "name")?,
-        url: take_string(&mut fields, "url")?,
-        image: take_string(&mut fields, "image")?,
+        name: hint(&mut fields, "name")?,
+        url: hint(&mut fields, "url")?,
+        image: hint(&mut fields, "image")?,
       })
     })
     .transpose()?;
   Ok(Method::Connect {
-    signer,
     secret: options
       .first()
       .filter(|value| !value.is_empty())
@@ -289,7 +315,8 @@ fn parse_connect(params: &[&str]) -> Result<Method> {
 }
 
 /// Constructs the actual unsigned event for A. Any input ID or signature
-/// is discarded. Compute the ID with [`UnsignedEvent::id`].
+/// is discarded, and an empty author is the same as a missing one. Compute
+/// the ID with [`UnsignedEvent::id`].
 ///
 /// # Errors
 ///
@@ -297,7 +324,7 @@ fn parse_connect(params: &[&str]) -> Result<Method> {
 pub fn user_event(text: &str, user: PublicKey) -> Result<UnsignedEvent> {
   let mut fields = object(text, MAX_EVENT_DRAFT_BYTES)?;
   let invalid = || Error::Policy("invalid NIP-46 event draft");
-  if let Some(author) = take_string(&mut fields, "pubkey")?
+  if let Some(author) = take_string(&mut fields, "pubkey")?.filter(|key| !key.is_empty())
     && PublicKey::from_hex(&author)? != user
   {
     return Err(Error::Policy("event is not by key A"));

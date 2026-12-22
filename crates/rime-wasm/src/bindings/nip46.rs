@@ -13,7 +13,7 @@ export type Nip46Method =
   | "nip44_encrypt" | "nip44_decrypt" | "nip04_encrypt" | "nip04_decrypt"
   | "switch_relays" | "logout";
 export type Nip46Request = { id: string } & (
-  | { method: "connect"; signer: string; secret: string | null; requestedPermissions: string | null;
+  | { method: "connect"; secret: string | null; requestedPermissions: string | null;
       metadata: { name: string | null; url: string | null; image: string | null } | null }
   | { method: "sign_event"; event: UnsignedNostrEvent }
   | { method: "nip44_encrypt" | "nip04_encrypt"; peer: string; plaintext: string }
@@ -45,7 +45,6 @@ pub fn parse_nip46_request(text: &str, user_pubkey: &str) -> Result<JsNip46Reque
   let id = request.id;
   let output = match request.method {
     Method::Connect {
-      signer,
       secret,
       requested_permissions,
       metadata,
@@ -56,8 +55,8 @@ pub fn parse_nip46_request(text: &str, user_pubkey: &str) -> Result<JsNip46Reque
         })
       });
       json!({
-        "id": id, "method": "connect", "signer": signer.to_hex(),
-        "secret": secret, "requestedPermissions": requested_permissions, "metadata": metadata,
+        "id": id, "method": "connect", "secret": secret,
+        "requestedPermissions": requested_permissions, "metadata": metadata,
       })
     }
     Method::SignEvent(event) => {
