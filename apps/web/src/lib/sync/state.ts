@@ -31,6 +31,7 @@ import {
   approvalKey,
   emptySharedState,
   matchesSource,
+  outcomeRetention,
   sameIdentity,
 } from "./shared-state.ts";
 import { matchingSession } from "./shared-wire.ts";
@@ -209,7 +210,9 @@ export function resolve(
     );
   }
   if (applies && effect !== undefined && policyScopeOf(effect) === undefined) {
-    applyEffect(state, client, effect, pending.originSeq, replacesOnConnect(rulesId));
+    // A version 1 connect applies even after a later restriction (above), so it must not bring its scope back.
+    const replaces = pending.version === 2 && replacesOnConnect(rulesId);
+    applyEffect(state, client, effect, pending.originSeq, replaces);
     if (pending.version === 3 && connects) {
       state.shared?.policy?.scopes.delete(client);
       const applied = state.clients.get(client);
@@ -228,11 +231,33 @@ export function resolve(
   state.pending.delete(id);
 }
 
-/** The user approved a new connection of this app, and the log does not say yet whether it was made. */
-export function connecting(pending: PermissionSnapshot["pending"], client: string): boolean {
-  return [...pending.values()].some(
-    ({ record }) =>
-      record.kind === "decision" && record.client === client && record.effect?.kind === "connect",
+/**
+ * When each unsettled new connection of this app was approved, by the clock that signed the record. Left out are the ones
+ * that end by themselves: a later connection or logout took their place, or a checkpoint dropped their request.
+ */
+export function waitingConnects(state: State, client: string): number[] {
+  const since = state.clients.get(client)?.connectionSeq ?? 0;
+  return [...state.pending.values()].flatMap(({ originSeq, record }) => {
+    if (record.kind !== "decision" || record.client !== client) return [];
+    if (record.effect?.kind !== "connect" || originSeq <= since) return [];
+    const request = currentRequest(state, record);
+    return request?.original.jobId === record.jobId ? [request.createdAt] : [];
+  });
+}
+
+/**
+ * The user approved a new connection of this app, and the log does not say yet whether it was made. This ends 48 hours
+ * after the approval even when nobody can settle it: the server keeps no outcome for longer. `now` is the time of the
+ * server as this device knows it (NaN: unknown, still waiting). A record dated far ahead does not wait either, so a wrong
+ * clock cannot hold the app for more than twice that time.
+ */
+export function connecting(
+  snapshot: Pick<PermissionSnapshot, "waitingConnects">,
+  client: string,
+  now: number,
+): boolean {
+  return (snapshot.waitingConnects?.(client) ?? []).some(
+    (approvedAt) => !(Math.abs(now - approvedAt) >= outcomeRetention),
   );
 }
 

@@ -1,7 +1,10 @@
 // oxlint-disable eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- 承認の共通の流れと再開入口を同じ規則の隣に置く
 import type { ClientSession, SyncHead } from "@rime/api-types";
+import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
+import { Jobs } from "../signer/jobs.ts";
+import { permissionsFor } from "../signer/ledger.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { recordLimit } from "../sync/append-record.ts";
 import { PermissionsTooLarge } from "../sync/failure.ts";
@@ -625,6 +628,24 @@ export function requireRecordable(
   if (bytes.length > recordLimit(true)) throw new PermissionsTooLarge();
 }
 
+/**
+ * 選んだ範囲で新しくつなぐ途中（長くても 48 時間。`connecting`）なら、前の接続の許可を土台にした変更は書かない。
+ * その接続の結果をサーバに確かめてから止める（終わっていれば、ここで片付き、次の操作は通る）。
+ */
+export async function refuseWhileConnecting(
+  settings: ClientSettings,
+  snapshot: PermissionSnapshot,
+  client: string,
+): Promise<void> {
+  if (!connecting(snapshot, client, settings.api.now())) return;
+  // アプリの次の依頼がするのと同じ照合。どの依頼とも重ならない ID で呼ぶ。
+  const asker = { client, requestId: "", requestHash: "", jobId: "" };
+  await permissionsFor(settings.log, new Jobs(settings.api), 0, asker).catch((error: unknown) => {
+    if (!(error instanceof ApiFailure) || error instanceof SyncRulesMismatch) throw error;
+  });
+  throw new ApiFailure("conflict");
+}
+
 /** 開始の要求の基準（R3）。`generation` は利用者に見せた行の世代、`basis` はその一覧の応答から決めた B。 */
 export interface ShownRow {
   generation: number;
@@ -688,13 +709,7 @@ async function startApproval(
     provisionalSeq = await append(settings, provisionalRecord(base), async (snapshot) => {
       bound = snapshot.repair === undefined ? {} : { repair: { ...snapshot.repair } };
       if (shown === undefined) return true;
-      if (connecting(snapshot.pending, client)) {
-        // 選んだ範囲で新しくつなぐ途中。前の接続の許可を土台にした承認し直しは書かず、その接続の結果を先に確かめる。
-        await settings.log.reconcileOutbound?.().catch((error: unknown) => {
-          if (!(error instanceof ApiFailure)) throw error;
-        });
-        throw new ApiFailure("conflict");
-      }
+      await refuseWhileConnecting(settings, snapshot, client);
       if (!unchangedSince(snapshot, client, shown)) throw new ApiFailure("conflict");
       return true;
     });

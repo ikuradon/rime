@@ -27,6 +27,7 @@ export {
   continueApproval,
   copySaved,
   discardUnverifiable,
+  refuseWhileConnecting,
   requireRecordable,
   resumeApprovals,
   type ShownRow,

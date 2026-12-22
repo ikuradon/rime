@@ -74,6 +74,10 @@ const tag = () => id;
 const keys = { requestTag: tag, uniqueTag: tag, secretTag: tag, free };
 const headAt = (seq: number): SyncHead => ({ seq, hash: seq.toString(16).padStart(64, "0") });
 
+/** Records of API 1 carry `permissions` without a scope for each peer. */
+const versionOf = (record: LogRecord): 1 | 2 =>
+  "effect" in record && record.effect !== undefined && "permissions" in record.effect ? 1 : 2;
+
 const anchorAt = (seq: number): object => ({
   head: headAt(seq),
   toBytes: () => new Uint8Array([seq]),
@@ -123,7 +127,7 @@ async function clientAfter(records: LogRecord[], lastRules = added) {
     accountId: id,
     key: { publicKey: id },
     api: { request },
-    wasm: openWith(records.map((record) => encodeLogRecord(record, 2))),
+    wasm: openWith(records.map((record) => encodeLogRecord(record, versionOf(record)))),
   } as unknown as Reader;
   const row: LocalLog = {
     anchor: new Uint8Array(1),
@@ -197,4 +201,26 @@ test("a confirmation signed under the rules before is folded as before", async (
     signKinds: [1, 7],
     crypto: [{ method: "nip44_encrypt", peer }],
   });
+});
+
+test("a version 1 connection confirmed after a revocation brings nothing back", async () => {
+  const legacy: LogRecord = {
+    kind: "decision",
+    client,
+    requestId: job,
+    requestHash: id,
+    jobId: job,
+    decision: { kind: "allow" },
+    effect: {
+      kind: "connect",
+      permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
+    },
+  };
+  const app = await clientAfter([
+    ...connectedWith({ signKinds: [7], crypto: [] }),
+    legacy,
+    { kind: "restrict", client, operationId: id, effect: { kind: "revoke" } },
+    confirm(job),
+  ]);
+  expect(app?.permissions).toEqual({ methods: [], kinds: [] });
 });

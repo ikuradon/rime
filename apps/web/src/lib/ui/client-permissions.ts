@@ -15,6 +15,7 @@ import {
   approveClient,
   copySaved,
   reapprovalOutcome,
+  refuseWhileConnecting,
   requireRecordable,
   type ClientRow,
   type ShownRow,
@@ -229,9 +230,10 @@ function shownOf(row: Row): Permissions | PermissionsV2 {
 
 /**
  * 1 段目: 画面に出した権限・接続のままなら restrict の revoke を書き、その確定位置を返す。送ったが確定したか分からなければ、
- * 送った時点の head の厳密な後続で確かめる（L-c）。
+ * 送った時点の head の厳密な後続で確かめる（L-c）。残す許可があるのに（`keeps`）2 段目が拒否される、つなぎ直しの途中なら、
+ * 取り消しも書かない（許可が一つも無いアプリを残さない）。
  */
-async function revokeFirst(settings: ClientSettings, row: Row): Promise<number> {
+async function revokeFirst(settings: ClientSettings, row: Row, keeps: boolean): Promise<number> {
   const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
   const revoke = {
     kind: "restrict",
@@ -239,11 +241,11 @@ async function revokeFirst(settings: ClientSettings, row: Row): Promise<number> 
     effect: { kind: "revoke" },
     operationId: opId(),
   } as const;
-  const narrowedAt = await append(settings, revoke, (snapshot) =>
-    unchangedSince(snapshot, row.client, shown)
-      ? Promise.resolve(true)
-      : Promise.reject(new ApiFailure("conflict")),
-  ).catch((error: unknown) => {
+  const narrowedAt = await append(settings, revoke, async (snapshot) => {
+    if (!unchangedSince(snapshot, row.client, shown)) throw new ApiFailure("conflict");
+    if (keeps) await refuseWhileConnecting(settings, snapshot, row.client);
+    return true;
+  }).catch((error: unknown) => {
     if (error instanceof AppendUnknown) return settleRevoke(settings, revoke, error);
     throw error;
   });
@@ -272,7 +274,7 @@ export async function narrowTo(
       permissions: next,
       expectedGeneration: shownAt(row).generation,
     });
-  const narrowedAt = await revokeFirst(settings, row);
+  const narrowedAt = await revokeFirst(settings, row, !nothingLeft(next));
   if (nothingLeft(next)) return "revoked";
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
   let op: PendingApproval | undefined;

@@ -9,7 +9,6 @@ import type {
   PermissionSnapshot,
   RequestIdentity,
 } from "../sync/index.ts";
-import { connecting } from "../sync/state.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
 import { hex32, isApiError, type Jobs } from "./jobs.ts";
 
@@ -225,7 +224,11 @@ async function settleNewConnection(
   minimum: number,
   client: string,
 ): Promise<PermissionSnapshot> {
-  if (!connecting(snapshot.pending, client)) return snapshot;
+  const unsettled = [...snapshot.pending.values()].some(
+    ({ record }) =>
+      record.kind === "decision" && record.client === client && record.outbound !== undefined,
+  );
+  if (!unsettled) return snapshot;
   await log.reconcileOutbound?.().catch((error: unknown) => {
     // Without the outcome the app's requests are asked, and the next one tries again.
     if (!(error instanceof ApiFailure) || error instanceof SyncRulesMismatch) throw error;

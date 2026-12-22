@@ -387,7 +387,7 @@ test("t508: DM reading allows decryption for any peer of that app, and neither e
   for (const kind of [1, 13, 1059, 10050]) expect(evaluate(sign(kind), reads).kind).toBe("ask");
 });
 
-test("t508: while a new connection of the app is approved but not settled, its requests are asked", () => {
+test("t508: a new connection that is not settled makes the app ask, for 48 hours by either clock", () => {
   const before = {
     signKinds: [1],
     crypto: [{ method: "nip44_encrypt", peer }],
@@ -398,33 +398,22 @@ test("t508: while a new connection of the app is approved but not settled, its r
     { id, method: "nip44_decrypt", peer, ciphertext: "cipher" },
     { id, method: "nip44_encrypt", peer, plaintext: "text" },
   ];
-  const approved = (app: string): PermissionSnapshot => ({
-    ...snapshot(before),
-    pending: new Map([
-      [
-        id,
-        {
-          originSeq: 9,
-          version: 2,
-          record: {
-            kind: "decision",
-            client: app,
-            requestId: id,
-            requestHash: id,
-            jobId: id,
-            decision: { kind: "allow" },
-            effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
-          },
-        },
-      ],
-    ]),
-  });
-  const context = { now, userKey: user, relays: [] };
-  for (const request of requests) {
-    expect(sharedProposal(snapshot(before), client, request, context).kind).toBe("allow");
-    expect(sharedProposal(approved(client), client, request, context).kind).toBe("ask");
-    expect(sharedProposal(approved(peer), client, request, context).kind).toBe("allow");
-  }
+  const limit = 48 * 3600;
+  const at = limit * 2;
+  const decided = (approvedAt: number[], app = client) => {
+    const waitingConnects = (key: string) => approvedAt.filter(() => key === app);
+    const state = { ...snapshot(before), waitingConnects };
+    const context = { now: at, userKey: user, relays: [] };
+    const kinds = requests.map((request) => sharedProposal(state, client, request, context).kind);
+    return [...new Set(kinds)];
+  };
+  expect(decided([])).toEqual(["allow"]);
+  expect(decided([at])).toEqual(["ask"]);
+  expect(decided([at], peer)).toEqual(["allow"]);
+  expect(decided([at - limit + 1])).toEqual(["ask"]);
+  expect(decided([at - limit])).toEqual(["allow"]);
+  // A record signed by a clock that ran far ahead does not hold the app either.
+  expect(decided([at + limit])).toEqual(["allow"]);
 });
 
 test("session control, unknown methods, and connect keep their policy order", () => {

@@ -136,6 +136,8 @@ export interface PermissionSnapshot {
   lastNarrowing?(client: string): number;
   /** Position of the last connection, logout or block in the verified log. */
   connectionSeq?(client: string): number;
+  /** When each new connection of this app was approved that the log has not settled and that can still take effect. */
+  waitingConnects?(client: string): readonly number[];
   /**
    * The verified entry at `head.seq + 1`, only when this log verified it as the strict successor of `head`
    * (the same position and hash as its parent). A conditional append made after `head` can land nowhere else.

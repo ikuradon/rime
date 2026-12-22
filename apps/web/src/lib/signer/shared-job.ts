@@ -318,9 +318,7 @@ async function proposedDecision(
   const now =
     parsed.request.method === "connect" && parsed.request.secret !== null
       ? await bunkerTime(jobs.api)
-      : request?.method === "sign_event"
-        ? await signatureTime(jobs.api)
-        : Number.NaN;
+      : await decisionTime(jobs.api, request);
   const evaluated = sharedProposal(snapshot, identity.client, parsed.request, {
     now,
     userKey: options.userKey,
@@ -712,6 +710,16 @@ async function bunkerTime(api: SignerOptions["api"]): Promise<number> {
   return fresh === null ? Number.NaN : bunkerNow(api, fresh);
 }
 
+/** The time that the stored permissions of a signature, an encryption or a decryption are judged at. */
+function decisionTime(
+  api: SignerOptions["api"],
+  request: Nip46Request | undefined,
+): Promise<number> {
+  return request !== undefined && (request.method === "sign_event" || "peer" in request)
+    ? signatureTime(api)
+    : Promise.resolve(Number.NaN);
+}
+
 async function signatureTime(api: SignerOptions["api"]): Promise<number> {
   if (!api.hasServerTime()) await api.server().catch(() => null);
   return api.hasServerTime() ? api.now() : Number.NaN;
@@ -732,9 +740,8 @@ async function authorizeLatest(
   if (authorization.kind === "allow" && !sessionActive)
     return { kind: "deny", reason: "not_connected" } as const;
   if (authorization.kind === "deny" || request === undefined) return authorization;
-  const signs = request.method === "sign_event";
-  if (!signs && !("peer" in request)) return authorization;
-  const now = signs ? await signatureTime(jobs.api) : Number.NaN;
+  if (request.method !== "sign_event" && !("peer" in request)) return authorization;
+  const now = await decisionTime(jobs.api, request);
   const evaluated = sharedProposal(snapshot, identity.client, request, {
     now,
     userKey,

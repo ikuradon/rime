@@ -172,7 +172,7 @@ export function sharedProposal(
   }
   if (row?.connected !== true) return { kind: "deny", reason: "not_connected" };
   // A new connection with its own scope is being made: what the old one allowed is asked again until that is settled.
-  const replacing = connecting(snapshot.pending, client);
+  const replacing = connecting(snapshot, client, context.now);
   const permissions = replacing ? undefined : snapshot.permissionsV2?.(client);
   if (request.method === "sign_event") {
     const { kind } = request.event;
