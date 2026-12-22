@@ -347,7 +347,7 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     await harnessCall(page, "revoke");
     await expect(page.locator("dialog.sheet")).toHaveCount(0);
     await expect(page).toHaveURL(/\/devices$/u);
-    await expect(page.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
+    await expect(page.getByText(/^この端末は失効されています。/u)).toBeVisible();
     await expectNoBodyLock(page);
     expect(await page.evaluate(() => history.length)).toBe(before + 1);
     await page.goBack();
@@ -364,8 +364,8 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     // 終わってガードが外れ、シートが閉じる。送信が始まった（作り物の返答を待っている）のを見てから起こす。
     await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
     await harnessCall(page, "revoke");
-    // 失効が画面に届いた（一覧の上は「登録済みの端末でだけ使えます。」）後も、ガード中のシートは閉じない。
-    await expect(page.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
+    // 失効が画面に届いた（一覧の上は「この端末は失効されています。…」）後も、ガード中のシートは閉じない。
+    await expect(page.getByText(/^この端末は失効されています。/u)).toBeVisible();
     await expect(sheet).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
     await devicesHook(page, "finishRevoke");
