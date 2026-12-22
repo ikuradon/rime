@@ -125,6 +125,14 @@ export const KIT_PREPARING_GUARD: SheetGuard = {
 export const KIT_WAITING_NOTICE =
   "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
 
+/** キットが一覧で有効になり、権限ログの公開だけを待つ間の文（利用者がキットのページですることはもう無い）。 */
+export const KIT_REGISTERED_NOTICE =
+  "復旧キットを登録しました。権限ログの公開を待っています。このページを閉じた場合は、開き直すと公開を再開します。";
+
+/** キットが有効で、公開も済んだ文。次の操作は求めない。 */
+export const KIT_ACTIVE_NOTICE =
+  "復旧キットが有効になりました。保存したファイルは安全な場所に保管してください。";
+
 /** 復旧キットの登録と公開の待ち（`settleKit` が走っている間）。公開はページで続く（「閉じますか？」）。 */
 export const KIT_PUBLISHING_GUARD: SheetGuard = {
   stage: "kit-publishing",

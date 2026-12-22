@@ -31,6 +31,7 @@ const WAITING_BODY =
   "閉じても、この画面（端末）を開いている間は、新しい端末の完了を待ち続けます。結果は一覧に出ます。待つのをやめるときは「追加をやめる」を押してください。別の画面へ移ると、この端末は待つのをやめます。";
 const KIT_PREPARING_BODY =
   "閉じても、この画面（端末）を開いている間は、キットの登録の準備を続けます。結果はこの画面の一覧の上に出ます。約 1 分たっても終わらないときは、終わっていないことを一覧の上に出します。";
+const KIT_ACTIVE = "復旧キットが有効になりました。保存したファイルは安全な場所に保管してください。";
 const KIT_WAITING =
   "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
 const KIT_PUBLISHING_BODY = `閉じても、この画面を開いている間は公開を続けます。${KIT_WAITING}`;
@@ -333,9 +334,7 @@ for (const [label, device] of [
         .click();
       await expect(addSheet(page)).toHaveCount(0);
       await devicesHook(page, "publish", "published");
-      await expect(
-        main.getByText("キットの権限ログを公開しました。キットのページで確認を完了してください。"),
-      ).toBeVisible();
+      await expect(main.getByText(KIT_ACTIVE)).toBeVisible();
       expect(await devicesLog(page)).toMatchObject({ aborted: 0, abortedAtStart: 0 });
     });
 

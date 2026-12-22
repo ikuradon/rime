@@ -37,8 +37,10 @@
     DEVICE_SENDING_GUARD,
     deviceEnv,
     devicePrefix,
+    KIT_ACTIVE_NOTICE,
     KIT_PREPARING_GUARD,
     KIT_PUBLISHING_GUARD,
+    KIT_REGISTERED_NOTICE,
     KIT_WAITING_NOTICE,
     revokeQuestion,
     revokeStage,
@@ -102,6 +104,8 @@
   // 復旧キットの登録の準備（「追加する」を押してから公開の待ちに入るまで）。
   let kitPreparing = $state(false);
   let waitingForKit = $state(false);
+  /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの端末鍵。 */
+  let noticeKit = $state<string>();
   // D1 の照合の試行（docs/ui-s5-plan.md 2.1・2.7）。`shown` は追加のシートの照合の欄に出している試行（ガードの元）、
   // `settling` はシートを閉じた後に `run` の終わりを待ち、閉じた後の文を一覧の上に出している試行。BFCache から戻った
   // ときは記録を捨て、返っていない旧 `run` の数（`staleRuns`）だけを残して新しい開始を抑止する。
@@ -190,6 +194,16 @@
   const kitCount = $derived(countKits(list));
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
+  // キットの文は、出した時点ではなく今の一覧の状態に合わせる: 有効になったらキットのページでの操作を求めず、有効で
+  // なくなったら（失効・失効の猶予）「有効になりました」を残さない。
+  const addNotice = $derived.by(() => {
+    const { notice } = messages.add;
+    if (notice !== KIT_WAITING_NOTICE && notice !== KIT_ACTIVE_NOTICE) return notice;
+    const active =
+      list?.devices.find((device) => device.device_key === noticeKit)?.state === "active";
+    if (notice === KIT_WAITING_NOTICE) return active ? KIT_REGISTERED_NOTICE : notice;
+    return active ? notice : "";
+  });
   const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
 
   /** 端末の追加の、長い操作の途中で閉じるときの決まり（4.2 の端末の行）。 */
@@ -616,6 +630,7 @@
     } else {
       const jobToPublish = { key: kitKey, finish: job.finish };
       kitJob = jobToPublish;
+      noticeKit = kitKey;
       messages.add.notice = KIT_WAITING_NOTICE;
       void settleKit(jobToPublish);
     }
@@ -677,8 +692,7 @@
         messages.add.error =
           "キットの登録を確認できませんでした。キットのページからやり直してください。";
       } else {
-        messages.add.notice =
-          "キットの権限ログを公開しました。キットのページで確認を完了してください。";
+        messages.add.notice = KIT_ACTIVE_NOTICE;
       }
     } catch (cause) {
       if (life.signal.aborted) return;
@@ -885,7 +899,7 @@
         >
           再読み込み
         </button>{/if}
-      {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
+      {#if addNotice}<p class="success" role="status">{addNotice}</p>{/if}
       {#if settling?.listLine}
         <!-- 閉じた照合の試行の文（4.3 の契約 3・4。確かめてから。一か所だけ）。 -->
         {@const attempt = settling}
@@ -1079,7 +1093,7 @@
         再読み込み
       </button>{/if}
     {#if formError}<p class="error" role="alert">{formError}</p>{/if}
-    {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
+    {#if addNotice}<p class="success" role="status">{addNotice}</p>{/if}
     {#if formNotice}<p class="success" role="status">{formNotice}</p>{/if}
     <p class="muted">
       新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。

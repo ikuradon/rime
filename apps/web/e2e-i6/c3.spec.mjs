@@ -4,7 +4,7 @@ import { expect } from "@playwright/test";
 import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
 import { requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
-import { button, createKit, recover, replaceKit } from "./browser.mjs";
+import { button, createKit, recover, replaceKit, revokeAndKeepKit } from "./browser.mjs";
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Lifecycle assertions follow the product workflow.
 test("register, pair, sign, revoke and recover from the original kit", async ({ world }) => {
@@ -20,6 +20,7 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
   const { first, second, paired, client, keys } = await twoDevices(world, (ownerDevice) =>
     stage("save and read back the original kit", async () => {
       await createKit(ownerDevice.page, await world.kitPage(), original);
+      await revokeAndKeepKit(ownerDevice.page);
     }),
   );
   const oldKit = server.membership().find(({ kit }) => kit !== null);
