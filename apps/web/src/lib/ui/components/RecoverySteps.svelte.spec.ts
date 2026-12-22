@@ -73,6 +73,7 @@ vi.mock("../../storage/index.ts", async (original) => ({
 
 const { SUBMIT_WATCHDOG_MS } = await import("../storage-stall.ts");
 const { LIST_READ_MS } = await import("../recovery-steps.ts");
+const { default: RecoveryReminder } = await import("./RecoveryReminder.svelte");
 const { default: RecoverySteps } = await import("./RecoverySteps.svelte");
 
 function device(byte: string, name: string, over: Partial<DeviceInfo> = {}): DeviceInfo {
@@ -204,7 +205,7 @@ test("a list that cannot be read again saves no answer and says so", async () =>
 });
 
 /** Presses 「nothing lost」 while the server takes `ms` to answer with the list. */
-async function pressOnSlowList(ms: number): Promise<void> {
+async function pressOnSlowList(ms: number, late = listOf(me, phone)): Promise<void> {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   app.list = listOf(me, phone);
   render(RecoverySteps);
@@ -213,8 +214,8 @@ async function pressOnSlowList(ms: number): Promise<void> {
     await new Promise((resolve) => {
       setTimeout(resolve, ms);
     });
-    app.list = listOf(me, phone);
-    return app.list;
+    app.list = late;
+    return late;
   });
   await fireEvent.click(button);
 }
@@ -241,6 +242,32 @@ test("a device chosen as lost while the list is read takes 「nothing lost」 ba
   expect(mocks.answer).not.toHaveBeenCalled();
   expect(screen.getByRole("dialog", { name: "Phone" })).toBeTruthy();
 });
+
+test.each([
+  { wait: "a list with a new device", list: 8_000, late: listOf(me, phone, laptop), saved: 0 },
+  { wait: "the saved answer", list: 0, late: listOf(me, phone), saved: 8_000 },
+])(
+  "leaving while 「nothing lost」 waits for $wait saves nothing, and the reminder stays",
+  async ({ list, late, saved }) => {
+    mocks.answer.mockImplementation(() => {
+      mocks.answered = true;
+      return Promise.resolve(true);
+    });
+    mocks.read.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(resolve, saved);
+        }),
+    );
+    await pressOnSlowList(list, late);
+    await vi.advanceTimersByTimeAsync(1_000);
+    cleanup();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(mocks.answer).not.toHaveBeenCalled();
+    render(RecoveryReminder);
+    expect(await screen.findByText("失くした端末がないか、まだ確かめていません")).toBeTruthy();
+  },
+);
 
 test("a list that never arrives after 「nothing lost」 ends the wait and saves nothing", async () => {
   await pressOnSlowList(3_600_000);

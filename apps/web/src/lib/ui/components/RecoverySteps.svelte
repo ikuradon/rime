@@ -177,7 +177,8 @@
   async function store(): Promise<boolean> {
     const db = app.account?.rt.db;
     const followup = await reading;
-    if (db === undefined || followup === undefined) return false;
+    // 保存した答えの読み取りを待つ間に離れたときも、保存しない。
+    if (db === undefined || followup === undefined || life.signal.aborted) return false;
     return followup.answered || answerRecovery(db, followup);
   }
 
@@ -210,7 +211,8 @@
     failure = "";
     answering = true;
     const read = await reload();
-    const kept = answering && sheets.sheet === null;
+    // ページを離れた後に届いた一覧は、利用者が見ていない。
+    const kept = answering && sheets.sheet === null && !life.signal.aborted;
     answering = false;
     if (!read || !kept) return;
     if (sameDevices(shown, others)) await run(save);
