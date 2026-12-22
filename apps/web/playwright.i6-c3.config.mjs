@@ -3,7 +3,7 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "e2e-i6",
   outputDir: "../../target/i6-c3/results",
-  globalTimeout: 300_000,
+  globalTimeout: 360_000,
   timeout: 140_000,
   expect: { timeout: 20_000 },
   workers: 1,

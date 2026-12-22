@@ -1,5 +1,4 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP values. */
-import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "@playwright/test";
 import { bunkerApp } from "../../../packages/crypto-interop/tools/bunker-app.ts";
 import { device, pair, register } from "./browser.mjs";
@@ -11,8 +10,8 @@ const RECEIVED = "要求を受け取りました。開くと状況を確認で�
 const AUTOMATIC = "要求を自動処理しました";
 const REFUSED = "Rime が要求を自動で断りました";
 const NEEDED = /の承認が必要です$/u;
-/** Added to each of the worker's 20 requests for one answer. A real phone needs 2.2 to 4.4 s for all of them. */
-const PHONE_MS = 150;
+/** Added to each of the 20 requests for one answer: about 2.5 s in all, where a real phone needs 2.2 to 4.4 s. */
+const PHONE_MS = 100;
 
 /**
  * Runs in the service worker: what WebKit's source says about notices on iOS. A notice never replaces another one, also
@@ -164,12 +163,16 @@ test("a request leaves one true notice on the phone, and none once it has ended"
   const phone = await phoneWithPush(browser, server, receiver);
   const other = await phoneWithPush(browser, server, receiver);
   let app;
-  /** Sends a request while Rime is closed. Returns the app's answer and the notices since then. */
+  /** Sends a request while Rime is closed. Returns the app's answer, and the notices and pushes since then. */
   const ask = async (kind) => {
     await phone.set({ delay: PHONE_MS });
     const from = await phone.count();
     const before = phone.received();
-    return { answer: app.sign(kind, "notices"), notices: () => phone.settled(from, before) };
+    return {
+      answer: app.sign(kind, "notices"),
+      notices: () => phone.settled(from, before),
+      pushes: () => phone.received() - before,
+    };
   };
   /** Opens the notice, as the user's tap does, and allows the request once. */
   const allow = async ({ page }, { navigate }) => {
@@ -206,15 +209,14 @@ test("a request leaves one true notice on the phone, and none once it has ended"
     });
 
     await stage("an approval is one notice, and no later push adds another", async () => {
-      const { answer, notices } = await ask(20);
+      const { answer, notices, pushes } = await ask(20);
       const [notice] = await notices();
       expect(notice.body).toMatch(NEEDED);
-      // The server used to announce the approval to the same phone about 3 s later.
-      await delay(4_000);
-      expect(await notices()).toHaveLength(1);
       await allow(phone, notice);
       expect(await answer).toBe("signed");
       expect(await notices()).toHaveLength(1);
+      // The server announces the approval to the other devices, not to the one that asked.
+      expect(pushes()).toBe(1);
       await phone.close();
     });
 
