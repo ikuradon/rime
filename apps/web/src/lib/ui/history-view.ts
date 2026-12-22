@@ -1,14 +1,17 @@
+import type { JobOutcome } from "@rime/api-types";
 import type { ApprovalDisplay, ConfirmedHistory, SharedState } from "../sync/shared-types.ts";
-import { historyRetention } from "../sync/shared-state.ts";
+import { openOutcome } from "../sync/reconcile.ts";
+import { historyFromOutcome, historyRetention } from "../sync/shared-state.ts";
 import { sanitizeName } from "./client-meta.ts";
 import { kindName } from "./kinds.ts";
 
 /**
- * 署名・暗号の履歴の表示用の組み立て（設計 5.3）。端末の暗号化ログがサーバの確定結果と照合した行だけを読む。
+ * 署名・暗号の履歴の表示用の組み立て（設計 5.3）。端末の暗号化ログと、サーバの確定結果とを照合できた行だけを出す。
+ * ログの確定の要約（`history`）は世代交代のときにしか作られないので、その後の要求は、候補と outcome をここで照合する。
  * 承認待ち（まだ結果がない）は成功に数えず、別の欄に出す。要求の中身・メッセージ本文・秘密は持たない。
  */
 
-/** 端末に残す履歴の長さ（秒）。ログの状態の保持と同じ値。 */
+/** 画面に出す履歴の長さ。ログの状態の保持と同じ値。 */
 export const HISTORY_HOURS = historyRetention / 3600;
 
 export type HistoryKind = "automatic" | "manual" | "denied" | "replay" | "failed" | "expired";
@@ -61,7 +64,15 @@ export function whatText(display: ApprovalDisplay): { what: string; note: string
     case "sign_event":
       return { what: eventKind === undefined ? "署名" : kindName(eventKind), note: "署名" };
     case "connect":
-      return { what: "接続", note: "接続の承認" };
+      return { what: "接続", note: "接続" };
+    case "get_public_key":
+      return { what: "公開鍵の問い合わせ", note: "公開鍵の問い合わせ" };
+    case "ping":
+      return { what: "応答の確認", note: "応答の確認" };
+    case "switch_relays":
+      return { what: "リレーの問い合わせ", note: "リレーの問い合わせ" };
+    case "logout":
+      return { what: "切断", note: "アプリからの切断" };
     case "nip44_encrypt":
     case "nip04_encrypt":
       return {
@@ -76,24 +87,67 @@ export function whatText(display: ApprovalDisplay): { what: string; note: string
   }
 }
 
-function pendingRows(shared: SharedState, now: number): PendingRow[] {
+/** ジョブごとの、サーバの結果。 */
+export type Outcomes = ReadonlyMap<string, JobOutcome>;
+
+/** 結果をサーバに尋ねる要求。まだ待っているかもしれないものを先に、あとは新しい順。 */
+export function unconfirmedJobs(shared: SharedState, now: number): string[] {
+  const jobs = new Map<string, { at: number; waiting: boolean }>();
+  const add = (job: string, at: number, waiting: boolean) => {
+    if (at < now - historyRetention || shared.history.has(job)) return;
+    const known = jobs.get(job);
+    jobs.set(job, {
+      at: Math.max(at, known?.at ?? 0),
+      waiting: waiting && known?.waiting !== false,
+    });
+  };
+  for (const { record, createdAt } of shared.historyCandidates.values())
+    add(record.jobId, createdAt, false);
+  for (const [key, { record, createdAt }] of shared.pendingApprovals)
+    add(record.jobId, createdAt, record.validUntilMax > now && !shared.choices.has(key));
+  return [...jobs]
+    .toSorted(([, a], [, b]) => Number(b.waiting) - Number(a.waiting) || b.at - a.at)
+    .map(([job]) => job);
+}
+
+function confirmedHistory(shared: SharedState, outcomes: Outcomes): Map<string, ConfirmedHistory> {
+  const confirmed = new Map(shared.history);
+  for (const candidate of [
+    ...shared.historyCandidates.values(),
+    ...shared.pendingApprovals.values(),
+  ]) {
+    const { jobId } = candidate.record;
+    const outcome = outcomes.get(jobId);
+    const row = outcome === undefined ? undefined : historyFromOutcome(candidate, outcome);
+    if (row !== undefined && !confirmed.has(jobId)) confirmed.set(jobId, row);
+  }
+  return confirmed;
+}
+
+/** 待っていることも、期限も、サーバの答えだけから言う（記録にあるのは、期限の上限）。 */
+function pendingRows(shared: SharedState, now: number, outcomes: Outcomes): PendingRow[] {
   const pending: PendingRow[] = [];
-  for (const [key, wait] of shared.pendingApprovals) {
-    const { record } = wait;
-    if (shared.choices.has(key) || record.validUntilMax <= now) continue;
-    // 期限切れの行がすでに履歴に確定している待ちは、二重に出さない。
-    if (shared.history.has(record.jobId)) continue;
+  for (const [key, { record }] of shared.pendingApprovals) {
+    const outcome = outcomes.get(record.jobId);
+    const wait = outcome?.approval;
+    if (
+      !openOutcome(outcome) ||
+      wait?.fence !== record.approvalFence ||
+      wait.deadline <= now ||
+      shared.choices.has(key)
+    )
+      continue;
     pending.push({
       id: key,
       app: appOf(record.client, record.display),
       what: whatText(record.display).what,
-      deadline: record.validUntilMax,
+      deadline: wait.deadline,
     });
   }
   return pending.toSorted((a, b) => a.deadline - b.deadline);
 }
 
-function rowOf(id: string, confirmed: ConfirmedHistory): HistoryRow {
+function rowOf(id: string, confirmed: ConfirmedHistory, chosen: boolean): HistoryRow {
   const { record, occurredAt } = confirmed;
   const { what, note } = whatText(record.display);
   const app = appOf(record.client, record.display);
@@ -103,7 +157,9 @@ function rowOf(id: string, confirmed: ConfirmedHistory): HistoryRow {
       at: occurredAt,
       app,
       what,
-      note: "確認されないまま期限が切れました。署名はしていません。",
+      note: chosen
+        ? "判断を処理し終える前に期限が切れました。署名は届けていません。"
+        : "確認されないまま期限が切れました。署名はしていません。",
       kind: "expired",
     };
   }
@@ -113,7 +169,7 @@ function rowOf(id: string, confirmed: ConfirmedHistory): HistoryRow {
       at: occurredAt,
       app,
       what,
-      note: "要求を拒否しました（アプリにはエラーが返りました）",
+      note: `${record.mode === "manual" ? "要求を拒否しました" : "Rime が自動で断りました"}（アプリにはエラーが返りました）`,
       kind: "denied",
     };
   if (record.result === "error")
@@ -141,11 +197,18 @@ function rowOf(id: string, confirmed: ConfirmedHistory): HistoryRow {
  * - 結果が確定した行（自動・確認して許可・拒否・再公開・失敗・承認期限切れ）を新しい順に。
  * - 承認待ちは、まだ判断も期限切れもなく、期限内のものだけ。成功には数えない。
  */
-export function historyView(shared: SharedState | undefined, now: number): HistoryView {
+export function historyView(
+  shared: SharedState | undefined,
+  now: number,
+  outcomes: Outcomes = new Map(),
+): HistoryView {
   if (shared === undefined) return { pending: [], rows: [] };
-  const rows = [...shared.history].map(([id, confirmed]) => rowOf(id, confirmed));
+  const chosen = new Set([...shared.choices.values()].map(({ record }) => record.jobId));
+  const rows = [...confirmedHistory(shared, outcomes)]
+    .filter(([, { occurredAt }]) => occurredAt >= now - historyRetention)
+    .map(([id, confirmed]) => rowOf(id, confirmed, chosen.has(id)));
   return {
-    pending: pendingRows(shared, now),
+    pending: pendingRows(shared, now, outcomes),
     rows: rows.toSorted((a, b) => b.at - a.at),
   };
 }

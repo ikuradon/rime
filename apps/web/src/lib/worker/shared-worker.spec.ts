@@ -374,6 +374,43 @@ test.each([
   },
 );
 
+test("the approval follows the neutral notice when the signer asks late and the reply is lost", async () => {
+  const r = await rig();
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  const ask = Promise.withResolvers<void>();
+  r.run.mockImplementationOnce(async (_outcome, asking) => {
+    await ask.promise;
+    asking?.(asked);
+    throw new Error("reply lost");
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const pushed = r.make().push(push);
+    await vi.waitFor(() => {
+      expect(r.run).toHaveBeenCalledOnce();
+    });
+    await vi.advanceTimersByTimeAsync(4900);
+    // Small steps: the settings are read from real storage while the time is fake.
+    const shown = (times: number) =>
+      vi.waitFor(
+        () => {
+          expect(r.show).toHaveBeenCalledTimes(times);
+        },
+        { interval: 5, timeout: 4000 },
+      );
+    await shown(1);
+    ask.resolve();
+    await shown(2);
+    await pushed;
+    expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
+      NOTICE_SHARED_JOB,
+      "04040404…040404 · 接続の承認が必要です",
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("the approval text also shows when the page never answers and the reply to the wait is lost", async () => {
   const r = await rig();
   const unanswered = Promise.withResolvers<boolean>().promise;
@@ -676,6 +713,7 @@ test("G1: slow common-tag sweeps leave one U by the deadline and no late retries
 
 test.each([
   { releaseAt: 5800, visible: 1 },
+  // Only the first attempt may still show after the deadline: a late notice is better than none.
   { releaseAt: 6000, visible: 0 },
 ])(
   "G1: rechecks permission to issue a delayed U at $releaseAt ms",
@@ -708,12 +746,30 @@ test.each([
       await Promise.allSettled(issued);
       await vi.advanceTimersByTimeAsync(6000 - releaseAt);
       await work;
-      expect(optionsShown).toHaveLength(visible);
+      expect(optionsShown).toHaveLength(1);
     } finally {
       vi.useRealTimers();
     }
   },
 );
+
+test("a push whose worker was suspended past the deadline still ends with a notice", async () => {
+  const r = await rig();
+  const { notifier, optionsShown } = notificationRig();
+  const sync = Promise.withResolvers<boolean>();
+  r.syncClock.mockReturnValueOnce(sync.promise);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const work = r.make(notifier).push(push);
+    vi.setSystemTime(Date.now() + 20_000);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(optionsShown).toMatchObject([{ body: NOTICE_SHARED_JOB }]);
+    sync.reject(new Error("clock unavailable"));
+    await work;
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",

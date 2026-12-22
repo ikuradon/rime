@@ -345,22 +345,12 @@ test("accepted from this device's own choice still says it was saved on this dev
   );
 });
 
-test("completed: every step is done", async () => {
+test("completed, result not confirmed yet: nobody is said to have chosen", async () => {
   mocks.outcome.mockResolvedValue({ job_id: job, state: "completed", session_applied: false });
   await setup(sign(7));
   await screen.findByText("承認か拒否かは、まだ確認できていません");
-  const steps = screen.getByRole("list", { name: "判断の進み具合" });
-  expect(
-    within(steps)
-      .getAllByRole("listitem")
-      .map((item) => item.className),
-  ).toEqual(["step done", "step done", "step done"]);
-  expect(screen.getByText("承認か拒否かは、まだ確認できていません")).toBeTruthy();
-  // 完了後に初めて開いた（この端末の送信を確かめていない）ので、端末は言わない。
-  expect(steps.textContent).not.toContain("この端末");
-  expect(within(steps).getAllByRole("listitem")[0]?.textContent).toContain(
-    "判断が確定しています。",
-  );
+  expect(screen.queryByRole("list", { name: "判断の進み具合" })).toBeNull();
+  expect(screen.queryByText("選びました")).toBeNull();
 });
 
 // ───── 残り時間（棒＋あと N 秒） ─────

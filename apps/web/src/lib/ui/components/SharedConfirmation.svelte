@@ -362,9 +362,11 @@
       ? "Rime が保存済みの許可で自動処理しました"
       : "Rime が自動で断りました。アプリにはエラーを返しました"}
   </p>
+{:else if phase === "completed" && result === "replayed"}
+  <p class="notice" role="status">前と同じ要求だったので、前と同じ応答を送りました</p>
 {:else if phase === "completed"}
-  <!-- 失敗は、誰にも聞かずに処理した依頼でも起きる。 -->
-  {#if result !== "failed"}
+  <!-- 失敗は、誰にも聞かずに処理した依頼でも起きる。結果を確かめるまでは、誰かが選んだとも言えない。 -->
+  {#if result === "approved" || result === "denied"}
     <section class="card">
       <Steps
         label="判断の進み具合"

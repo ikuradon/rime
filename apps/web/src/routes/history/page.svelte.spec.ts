@@ -8,6 +8,8 @@ const fixtures = vi.hoisted((): Fixtures => ({
   page: { url: new URL("https://rime.example/history") },
   pages: [],
   requests: [],
+  asked: [],
+  outcomes: new Map(),
   shared: undefined,
   offline: false,
   catchUpFails: false,
@@ -50,6 +52,36 @@ test("signing history lists automatic, confirmed and denied rows with plain labe
   expect(screen.getByText(/直近 24 時間ぶん/u)).toBeTruthy();
 });
 
+const completed = (n: number) => ({
+  job_id: id(n),
+  state: "completed",
+  response_fence: 1,
+  response_event_id: id(0xe0 + n),
+  session_applied: false,
+});
+
+test("requests that only the log's candidates record are listed once the server confirms them", async () => {
+  const snapshot = shared();
+  for (let n = 1; n <= 52; n++) {
+    snapshot.historyCandidates.set(id(n), job(n, "automatic", "ok", NOW - n));
+    fixtures.outcomes.set(id(n), completed(n));
+  }
+  fixtures.outcomes.delete(id(2));
+  fixtures.shared = snapshot;
+  render(History);
+  await screen.findByRole("list", { name: "きょう" });
+  expect(screen.getAllByRole("listitem")).toHaveLength(49);
+  expect(screen.getByText(/結果を確かめられない要求が 1 件あります/u)).toBeTruthy();
+  fixtures.outcomes.set(id(2), completed(2));
+  await userEvent.setup().click(screen.getByRole("button", { name: /残り 2 件/u }));
+  await vi.waitFor(() => {
+    expect(screen.getAllByRole("listitem")).toHaveLength(52);
+  });
+  expect(screen.queryByText(/結果を確かめられない/u)).toBeNull();
+  // A final answer is not asked for again: 50, then the one without an answer and the two older ones.
+  expect(fixtures.asked).toHaveLength(53);
+});
+
 test("the filter chips narrow the rows", async () => {
   fixtures.shared = shared([
     job(1, "automatic", "ok", NOW - 600),
@@ -84,8 +116,16 @@ test("N5: approval countdown follows the server clock and removes the expired ro
       jobId: id(5),
       client: id(6),
       display: { method: "sign_event" },
-      validUntilMax: NOW + 2,
+      approvalFence: 1,
+      validUntilMax: NOW + 3600,
     },
+    createdAt: NOW - 118,
+  });
+  fixtures.outcomes.set(id(5), {
+    job_id: id(5),
+    state: "awaiting_approval",
+    approval: { fence: 1, deadline: NOW + 2 },
+    session_applied: false,
   });
   fixtures.shared = snapshot;
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -98,7 +138,7 @@ test("N5: approval countdown follows the server clock and removes the expired ro
     now += 1;
     await vi.advanceTimersByTimeAsync(1000);
     expect(screen.queryByRole("list", { name: "承認待ち" })).toBeNull();
-    expect(screen.getByText("まだ記録がありません")).toBeTruthy();
+    expect(screen.getByText("直近 24 時間の記録はありません")).toBeTruthy();
     expect(fixtures.catchUpCalls).toBe(1);
   } finally {
     cleanup();

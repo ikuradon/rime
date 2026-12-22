@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { JobOutcome } from "@rime/api-types";
   import { untrack } from "svelte";
   import { page } from "$app/state";
   import { app } from "../../lib/ui/app.svelte.ts";
@@ -6,7 +7,14 @@
   import { NO_HELD, type HeldSecurity } from "../../lib/ui/audit-view.ts";
   import SecurityEvents from "../../lib/ui/components/SecurityEvents.svelte";
   import SignHistory from "../../lib/ui/components/SignHistory.svelte";
-  import { loadHistory, loadSecurityFeed, type HistoryLoad } from "../../lib/ui/history.ts";
+  import {
+    checkHistory,
+    HISTORY_PAGE,
+    loadHistory,
+    loadSecurityFeed,
+    type CheckedHistory,
+    type HistoryLoad,
+  } from "../../lib/ui/history.ts";
   import { describeError } from "../../lib/ui/messages.ts";
 
   type View = "sign" | "security";
@@ -16,8 +24,14 @@
     chosen ?? (page.url.searchParams.get("view") === "security" ? "security" : "sign"),
   );
 
-  let loaded = $state<HistoryLoad>();
+  let loaded = $state.raw<HistoryLoad>();
   let loadFailure = $state("");
+  // 端末の記録にある要求の結果を、サーバに尋ねたもの。署名の一覧だけが使い、セキュリティの一覧は待たない。
+  let checked = $state.raw<CheckedHistory>();
+  let checking = $state(false);
+  let limit = HISTORY_PAGE;
+  // oxlint-disable-next-line svelte/prefer-svelte-reactivity -- a cache of final answers, never shown itself
+  const settled = new Map<string, JobOutcome>();
   let feed = $state.raw<AuditFeed>();
   let feedFailure = $state("");
   let feedDone = $state(false);
@@ -55,15 +69,35 @@
       if (generation !== signGeneration) return;
       loaded = result;
       loadFailure = "";
+      void checkSign(generation);
     } catch (cause) {
       if (generation !== signGeneration) return;
       loadFailure = describeError(cause);
+      checking = false;
     } finally {
       if (generation === signGeneration) {
         signBusy = false;
         now = account.api.now();
       }
     }
+  }
+
+  async function checkSign(generation = signGeneration): Promise<void> {
+    const account = app.account;
+    const shared = loaded?.shared;
+    if (account === undefined || shared === undefined) return;
+    checking = true;
+    try {
+      const result = await checkHistory(account, shared, limit, settled);
+      if (generation === signGeneration) checked = result;
+    } finally {
+      if (generation === signGeneration) checking = false;
+    }
+  }
+
+  function readOlder(): void {
+    limit += HISTORY_PAGE;
+    void checkSign();
   }
 
   async function readSecurity(): Promise<void> {
@@ -84,11 +118,20 @@
     }
   }
 
+  // 開いたままの間に、裏や別の端末で処理した要求も出す。
+  function wake(): void {
+    if (document.visibilityState === "visible") retrySign();
+  }
+
   $effect(() => {
     if (app.phase !== "ready") return;
     untrack(() => {
       void ensureSign();
     });
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      document.removeEventListener("visibilitychange", wake);
+    };
   });
 
   // セキュリティの一覧は、開いたときに読む（サーバへの要求が増えるため）。
@@ -164,7 +207,29 @@
             </p>
           </section>
         {:else}
-          <SignHistory view={loaded.sign} {now} />
+          <SignHistory view={checked?.sign ?? loaded.sign} {now} {checking} />
+          {#if checked !== undefined && checked.unknown > 0}
+            <p class="notice" role="status">
+              結果を確かめられない要求が {checked.unknown} 件あります。成功には数えず、一覧にも出していません。
+            </p>
+            <div class="actions">
+              <button
+                type="button"
+                class="secondary"
+                onclick={() => void checkSign()}
+                disabled={checking}
+              >
+                もう一度確かめる
+              </button>
+            </div>
+          {/if}
+          {#if checked !== undefined && checked.rest > 0}
+            <div class="actions">
+              <button type="button" class="secondary" onclick={readOlder} disabled={checking}>
+                さらに前の要求を読む（残り {checked.rest} 件）
+              </button>
+            </div>
+          {/if}
         {/if}
       </div>
     {:else}
