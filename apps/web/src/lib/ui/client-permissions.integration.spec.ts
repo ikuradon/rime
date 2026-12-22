@@ -1,4 +1,5 @@
 /* oxlint-disable eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- each case walks a real server through display, save and decision */
+import type { JobOutcome } from "@rime/api-types";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import {
   available,
@@ -6,13 +7,21 @@ import {
   requestUrl,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { ApiClient } from "../api/index.ts";
+import { ApiClient, opId } from "../api/index.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
 import { sharedEffect } from "../signer/shared-ledger.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import { expandTemplate } from "../signer/templates.ts";
-import { snapshotOf } from "./client-settings.ts";
-import { revokeRange, revokeScope, setDecryptAll, setSignKind } from "./client-permissions.ts";
+import { openPermissionLog } from "../sync/index.ts";
+import { decision as logDecision } from "../sync/integration-support.ts";
+import { append, snapshotOf } from "./client-settings.ts";
+import {
+  narrowTo,
+  revokeRange,
+  revokeScope,
+  setDecryptAll,
+  setSignKind,
+} from "./client-permissions.ts";
 import { kindSwitches, largeRanges } from "./client-view.ts";
 import {
   approveClient,
@@ -22,6 +31,7 @@ import {
   type ClientSettings,
 } from "./clients.ts";
 import { connected } from "./clients-logout-test-support.ts";
+import { describeError } from "./messages.ts";
 import { lockFree, logFailingConfirm, shownAt } from "./session-support.ts";
 import { required, stubStorage } from "./flow-support.ts";
 
@@ -458,4 +468,143 @@ test.skipIf(!available)(
     }
   },
   60_000,
+);
+
+/**
+ * 相手を決めて「今後自動」にした許可を持つアプリ（決定・履歴・確定を、確認ページの後と同じ順に書く）。job の結果だけを
+ * 試験の fetch で答える（shared-rotation.integration.spec.ts と同じ）。
+ */
+async function grantPeers(
+  server: DeviceServer,
+  { account, settings, client }: Awaited<ReturnType<typeof connected>>,
+  method: "nip44_decrypt" | "nip44_encrypt",
+  count: number,
+): Promise<string[]> {
+  const peers = Array.from({ length: count }, (_, index) =>
+    (index + 1).toString(16).padStart(64, "0"),
+  );
+  const grants = [0, 20, 40]
+    .map((from) => peers.slice(from, from + 20))
+    .filter((group) => group.length > 0)
+    .map((group) =>
+      logDecision(client, opId(), {
+        kind: "grant",
+        permissionsV2: { signKinds: [], crypto: group.map((key) => ({ method, peer: key })) },
+      }),
+    );
+  const outcomes: JobOutcome[] = grants.map(({ jobId }) => ({
+    job_id: jobId,
+    state: "completed",
+    response_fence: 6,
+    response_event_id: jobId,
+    session_applied: false,
+  }));
+  const fetcher: typeof fetch = (input, init) => {
+    const outcome = outcomes.find(({ job_id: job }) =>
+      requestUrl(input).endsWith(`/jobs/${job}/outcome`),
+    );
+    return outcome === undefined
+      ? server.forward(input, init)
+      : Promise.resolve(Response.json(outcome));
+  };
+  const log = openPermissionLog({
+    wasm: account.rt.wasm,
+    api: new ApiClient(server.publicOrigin, 2, account.key, fetcher, server.publicOrigin),
+    db: account.rt.db,
+    key: account.key,
+    accountId: account.accountId,
+    anchor: account.identity.anchor,
+    signerKey: account.identity.signer.groupKey,
+  });
+  for (const grant of grants) {
+    // oxlint-disable eslint/no-await-in-loop -- 記録は一つずつ、順に足す
+    await append({ ...settings, log }, grant);
+    const history = await log.appendApproval?.(await snapshotOf(log), {
+      kind: "job_history",
+      jobId: grant.jobId,
+      executionFence: 6,
+      responseEventId: grant.jobId,
+      jobDeadline: settings.api.now() + 300,
+      client,
+      display: { appName: "app", method, peer: grant.jobId, recipient: "other" },
+      mode: "manual",
+      result: "ok",
+    });
+    expect(history?.result).toBe("appended");
+    await append({ ...settings, log }, { kind: "confirm", jobId: grant.jobId });
+    // oxlint-enable eslint/no-await-in-loop
+  }
+  return peers;
+}
+
+const decryptFrom = (key: string): Nip46Request => ({
+  id: "dec",
+  method: "nip44_decrypt",
+  peer: key,
+  ciphertext: "x",
+});
+
+test.skipIf(!available)(
+  "t508 (API 2): an app with 60 decrypt grants can be given DM reading, and turning it off asks again for each of those peers",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const app = await connected(server, 2);
+      const { settings, client } = app;
+      const peers = await grantPeers(server, app, "nip44_decrypt", 60);
+      const [kept] = await grantPeers(server, app, "nip44_encrypt", 1);
+      const known = required(peers[41], "peer");
+      let row = await rowOf(settings, client);
+      expect(row.permissionsV2?.crypto).toHaveLength(61);
+      expect(await decision(settings, client, decryptFrom(known))).toBe("allow");
+
+      await setDecryptAll(settings, row, true);
+      row = await rowOf(settings, client);
+      const encryption = [{ method: "nip44_encrypt", peer: kept }];
+      expect(row.permissionsV2).toEqual({ signKinds: [1], crypto: encryption, decryptAll: true });
+      expect(await decision(settings, client, decryptFrom(known))).toBe("allow");
+      expect(await decision(settings, client, decryptFrom("ab".repeat(32)))).toBe("allow");
+
+      await setDecryptAll(settings, row, false);
+      expect((await rowOf(settings, client)).permissionsV2).toEqual({
+        signKinds: [1],
+        crypto: encryption,
+      });
+      expect(await decision(settings, client, decryptFrom(known))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "t508 (API 2): too many encryption grants for one record stop the change with the reason, and nothing is written",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const app = await connected(server, 2);
+      const { settings, client } = app;
+      await grantPeers(server, app, "nip44_encrypt", 60);
+      const row = await rowOf(settings, client);
+      const kept = required(row.permissionsV2, "v2 permissions").crypto;
+      const { head } = await snapshotOf(settings.log);
+      // 一つのスイッチと、2 段の縮小（1 段目の取り消しも書かない）。
+      for (const change of [
+        () => setDecryptAll(settings, row, true),
+        () => setSignKind(settings, row, 7, true),
+        () => narrowTo(settings, row, { signKinds: [], crypto: kept }),
+      ]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- 同じ行への操作は一つずつ
+        const failure = await change().catch((error: unknown) => error);
+        expect(describeError(failure)).toContain("いらないものをいくつか取り消してから");
+      }
+      expect((await snapshotOf(settings.log)).head).toEqual(head);
+      expect((await rowOf(settings, client)).permissionsV2).toEqual(row.permissionsV2);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
 );

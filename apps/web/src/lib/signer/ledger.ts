@@ -9,6 +9,7 @@ import type {
   PermissionSnapshot,
   RequestIdentity,
 } from "../sync/index.ts";
+import { connecting } from "../sync/state.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
 import { hex32, isApiError, type Jobs } from "./jobs.ts";
 
@@ -217,6 +218,21 @@ async function settleConnect(
   throw new ApiFailure("unavailable");
 }
 
+/** The device that made a connection may never settle it, so the next request of that app does. */
+async function settleNewConnection(
+  log: PermissionLog,
+  snapshot: PermissionSnapshot,
+  minimum: number,
+  client: string,
+): Promise<PermissionSnapshot> {
+  if (!connecting(snapshot.pending, client)) return snapshot;
+  await log.reconcileOutbound?.().catch((error: unknown) => {
+    // Without the outcome the app's requests are asked, and the next one tries again.
+    if (!(error instanceof ApiFailure) || error instanceof SyncRulesMismatch) throw error;
+  });
+  return current(log, minimum);
+}
+
 export async function permissionsFor(
   log: PermissionLog,
   jobs: Jobs,
@@ -240,7 +256,7 @@ export async function permissionsFor(
         break;
       }
     }
-    if (!refresh) return snapshot;
+    if (!refresh) return settleNewConnection(log, snapshot, minimum, identity.client);
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw new ApiFailure("unavailable");

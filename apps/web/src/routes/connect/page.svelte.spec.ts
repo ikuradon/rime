@@ -80,6 +80,8 @@ test.each([
   await waitFor(() => {
     expect(approve.disabled).toBe(false);
   });
+  // どの範囲でも確認なしで署名する例外（Blossom）を、つなぐ前に書く。
+  expect(screen.getByTestId("nostrconnect-file-exception").textContent).toContain("Blossom");
   expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
   void fireEvent.click(approve);
   void fireEvent.click(approve);

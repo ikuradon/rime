@@ -15,6 +15,7 @@ import {
   approveClient,
   copySaved,
   reapprovalOutcome,
+  requireRecordable,
   type ClientRow,
   type ShownRow,
 } from "./clients.ts";
@@ -263,6 +264,14 @@ export async function narrowTo(
   // 期限の見通し（R3）は、1 段目の revoke の前に確かめる（承認し直しが始められないなら、取り消しも書かない）。
   if (!nothingLeft(next) && !basisFresh(settings.api.now(), row.startBasis))
     throw new ApprovalBasisStale();
+  // 残す許可が一つの記録に収まらないときも、同じ（取り消しだけが残らないように、先に止める）。
+  if (!nothingLeft(next))
+    requireRecordable({
+      client: row.client,
+      kind: "reauthorize",
+      permissions: next,
+      expectedGeneration: shownAt(row).generation,
+    });
   const narrowedAt = await revokeFirst(settings, row);
   if (nothingLeft(next)) return "revoked";
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };

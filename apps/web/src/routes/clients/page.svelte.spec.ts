@@ -13,6 +13,7 @@ import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
 import type { PendingApproval } from "../../lib/ui/client-pending.ts";
 import type * as ClientReapproval from "../../lib/ui/client-reapproval.ts";
 import { required } from "../../lib/ui/flow-support.ts";
+import { withDecryptAll } from "../../lib/ui/kind-grants.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
@@ -470,8 +471,8 @@ const sharedRow = {
     signKinds: [1, 7, 9802],
     legacyKindRanges: [{ from: 20, to: 22 }],
     crypto: [
-      { method: "nip44_encrypt", peer },
-      { method: "nip44_decrypt", peer: self },
+      { method: "nip44_encrypt" as const, peer },
+      { method: "nip44_decrypt" as const, peer: self },
     ],
   },
   lastUsed: { at: 1_800_000_000 - 60, method: "sign_event", eventKind: 7 },
@@ -597,13 +598,17 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
   await user.click(reads());
   const warning = "DM の読み取りを許可しますか？";
   expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
+  // 相手を決めた復号の許可があるので、まとめることと、切った後のことを、付ける前に言う。
+  expect(
+    screen.getByText(/この許可にまとめます。この許可を取り消した後は、どの相手の分も、もう一度/u),
+  ).toBeTruthy();
   await confirmIn(user, warning, "やめる");
   expect(mocks.setDecryptAll).not.toHaveBeenCalled();
   expect(reads().checked).toBe(false);
 
   await user.click(reads());
   mocks.listClients.mockResolvedValue([
-    { ...sharedRow, permissionsV2: { ...sharedRow.permissionsV2, decryptAll: true } },
+    { ...sharedRow, permissionsV2: withDecryptAll(sharedRow.permissionsV2) },
   ]);
   await confirmIn(user, warning, "読み取りを許可する");
   await waitFor(() => {
@@ -623,7 +628,39 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
       false,
     );
   });
-  // 相手を決めて許可した復号は別の許可なので、残ることを言う。
+  const done = await screen.findByText(/DM の読み取り.*取り消しました/u);
+  expect(done.textContent).not.toContain("残っています");
+});
+
+test("t508: without a decrypt grant for one peer, the warning says nothing about merging", async () => {
+  protocol.value = 2;
+  const permissionsV2 = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
+  mocks.listClients.mockResolvedValue([{ ...sharedRow, permissionsV2 }]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(reads());
+  expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
+  expect(screen.queryByText(/まとめます/u)).toBeNull();
+});
+
+// 二つの端末の操作が重なると、両方が残り得る。片方だけを取り消しても、もう片方で読める。
+test("t508: with DM reading and a decrypt grant for one peer, revoking either says that the other still reads", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([
+    { ...sharedRow, permissionsV2: { ...sharedRow.permissionsV2, decryptAll: true } },
+  ]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const grants = screen.getByRole("list", { name: "個別の許可の一覧" });
+  await user.click(within(grants).getByRole("button", { name: /^「復号/u }));
+  expect(await screen.findByText(/この相手の分も、まだ確認なしで読めます/u)).toBeTruthy();
+  await waitForListIdle();
+  await user.click(within(grants).getByRole("button", { name: /^「暗号化/u }));
+  expect(await screen.findByText(/次に頼まれたときに、また確認します/u)).toBeTruthy();
+  await waitForListIdle();
+  await user.click(reads());
   expect(await screen.findByText(/相手を決めて許可した復号は残っています/u)).toBeTruthy();
 });
 

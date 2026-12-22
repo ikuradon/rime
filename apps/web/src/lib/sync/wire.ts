@@ -77,6 +77,12 @@ const decryptAllRules = "cf6069e50f12bdb2dec1383d9a70289942bf9047328bba3787e93c7
 export const readsDecryptAll = (rulesId: string | undefined): boolean =>
   isSyncRulesFrom(rulesId, decryptAllRules);
 
+/**
+ * 新しい接続の確定が、前の接続の許可を必ず置き換えるか（permission-state.ts）。確定の記録（または、確定を畳み込んだ
+ * チェックポイント）のヘッダの規則で決める。前の規則の確定は、前と同じに畳み込む。
+ */
+export const replacesOnConnect = readsDecryptAll;
+
 /** チェックポイントが持つアプリの許可。 */
 export const isPermissionsUnder = (
   rulesId: string | undefined,

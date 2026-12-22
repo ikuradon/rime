@@ -1,5 +1,6 @@
 import type { Permissions } from "../policy/index.ts";
 import type { PermissionSnapshot } from "../sync/index.ts";
+import { isDecryption } from "../sync/shared-wire.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 
 /**
@@ -17,9 +18,16 @@ export function withKindV2(shown: PermissionsV2, kind: number): PermissionsV2 {
   };
 }
 
-/** 版 2: 画面に出した集合に、DM の読み取りだけを足した集合。 */
+/**
+ * 版 2: 画面に出した集合に、DM の読み取りを足した集合。相手を決めた復号の許可は、すべての相手の許可に含まれるので、
+ * ここにまとめて外す（切った後は、どの相手の分も確認に戻る）。相手を決めた暗号化の許可は残す。
+ */
 export function withDecryptAll(shown: PermissionsV2): PermissionsV2 {
-  return { ...shown, decryptAll: true };
+  return {
+    ...shown,
+    crypto: shown.crypto.filter(({ method }) => !isDecryption(method)),
+    decryptAll: true,
+  };
 }
 
 export function coversKind(ranges: readonly { from: number; to: number }[], kind: number): boolean {

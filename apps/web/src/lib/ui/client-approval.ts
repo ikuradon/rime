@@ -3,7 +3,11 @@ import type { ClientSession, SyncHead } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
+import { recordLimit } from "../sync/append-record.ts";
+import { PermissionsTooLarge } from "../sync/failure.ts";
+import { connecting } from "../sync/state.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
+import { encode } from "../sync/wire.ts";
 import { MarkUnwritable, type ClientMark } from "./client-once.ts";
 import {
   COPY_VERSION,
@@ -609,6 +613,18 @@ async function advance(
   }
 }
 
+/**
+ * 仮記録が一つの記録の上限に収まるか。何かを書く前に確かめる（相手を決めた許可が多いアプリで、上限を超え得る）。
+ * 大きさは、送る記録と同じ形（操作 ID は 64 桁）で数える。
+ */
+export function requireRecordable(
+  op: Pick<PendingApproval, "client" | "expectedGeneration" | "kind" | "permissions">,
+): void {
+  const record = provisionalRecord({ ...op, operationId: "0".repeat(64) });
+  const bytes = encode({ ...record, v: isV2(op.permissions) ? 2 : 1 });
+  if (bytes.length > recordLimit(true)) throw new PermissionsTooLarge();
+}
+
 /** 開始の要求の基準（R3）。`generation` は利用者に見せた行の世代、`basis` はその一覧の応答から決めた B。 */
 export interface ShownRow {
   generation: number;
@@ -663,16 +679,24 @@ async function startApproval(
   base: Omit<PendingApproval, "provisionalSeq" | "provisionalFrom">,
   recorded?: (op: PendingApproval) => void,
 ): Promise<ClientSession | undefined> {
+  requireRecordable(base);
   const { client, shown } = base;
   let provisionalSeq: number | undefined;
   // 仮記録を送ったスナップショットの最新の復旧の ID（写しの束縛）。送るたびに、その head のものに置き換える。
   let bound: Pick<PendingApproval, "repair"> = {};
   try {
-    provisionalSeq = await append(settings, provisionalRecord(base), (snapshot) => {
+    provisionalSeq = await append(settings, provisionalRecord(base), async (snapshot) => {
       bound = snapshot.repair === undefined ? {} : { repair: { ...snapshot.repair } };
-      return shown === undefined || unchangedSince(snapshot, client, shown)
-        ? Promise.resolve(true)
-        : Promise.reject(new ApiFailure("conflict"));
+      if (shown === undefined) return true;
+      if (connecting(snapshot.pending, client)) {
+        // 選んだ範囲で新しくつなぐ途中。前の接続の許可を土台にした承認し直しは書かず、その接続の結果を先に確かめる。
+        await settings.log.reconcileOutbound?.().catch((error: unknown) => {
+          if (!(error instanceof ApiFailure)) throw error;
+        });
+        throw new ApiFailure("conflict");
+      }
+      if (!unchangedSince(snapshot, client, shown)) throw new ApiFailure("conflict");
+      return true;
     });
   } catch (error) {
     if (!(error instanceof AppendUnknown)) throw error;

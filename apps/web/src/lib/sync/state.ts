@@ -5,11 +5,13 @@ import type {
   LogDecision,
   LogRecord,
   Narrowing,
+  PermissionSnapshot,
   RequestIdentity,
   SessionApproval,
 } from "./types.ts";
 import {
   applyEffect,
+  keepCommon,
   lastNarrowing,
   legacyProjection,
   permissionsForShared,
@@ -36,7 +38,7 @@ import { applyScopeDecision, finishScopeDecision, isProvisional, policyScopeOf }
 import { canReserveSignature, inSigningWindow } from "./sign-window.ts";
 import { sameScope } from "./policy-display.ts";
 import { bunkerSeconds, withinScope, type BunkerGrant } from "./bunker.ts";
-import { invariant, type LogVersion } from "./wire.ts";
+import { invariant, replacesOnConnect, type LogVersion } from "./wire.ts";
 import { settleOutbound } from "./outbound-outcome.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
@@ -123,6 +125,7 @@ export function resolve(
   kind: "decision" | "approve_session",
   confirm: boolean,
   activation?: { generation: number; id: string },
+  rulesId?: string,
 ): void {
   const pending = state.pending.get(id);
   if (pending?.record.kind !== kind) {
@@ -206,14 +209,31 @@ export function resolve(
     );
   }
   if (applies && effect !== undefined && policyScopeOf(effect) === undefined) {
-    applyEffect(state, client, effect, pending.originSeq);
+    applyEffect(state, client, effect, pending.originSeq, replacesOnConnect(rulesId));
     if (pending.version === 3 && connects) {
       state.shared?.policy?.scopes.delete(client);
       const applied = state.clients.get(client);
       if (applied !== undefined) applied.clientMetadata = pending.record.clientMetadata ?? null;
     }
+  } else if (
+    confirm &&
+    pending.version === 2 &&
+    restriction !== undefined &&
+    effect?.kind === "connect" &&
+    "permissionsV2" in effect &&
+    replacesOnConnect(rulesId)
+  ) {
+    keepCommon(restriction, effect.permissionsV2, pending.originSeq);
   }
   state.pending.delete(id);
+}
+
+/** The user approved a new connection of this app, and the log does not say yet whether it was made. */
+export function connecting(pending: PermissionSnapshot["pending"], client: string): boolean {
+  return [...pending.values()].some(
+    ({ record }) =>
+      record.kind === "decision" && record.client === client && record.effect?.kind === "connect",
+  );
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- exhaustive fold of the signed log variants
@@ -224,6 +244,7 @@ export function applyRecord(
   createdAt: number,
   author?: string,
   version: LogVersion = 1,
+  rulesId?: string,
 ): void {
   // ログが期限を過ぎたら、後の端末の時計によらず使えない。
   if (state.bunker !== undefined && createdAt >= state.bunker.expiresAt) delete state.bunker;
@@ -253,7 +274,7 @@ export function applyRecord(
       break;
     }
     case "confirm":
-      resolve(state, record.jobId, "decision", true, activationOf(record));
+      resolve(state, record.jobId, "decision", true, activationOf(record), rulesId);
       break;
     case "cancel":
       resolve(state, record.jobId, "decision", false);

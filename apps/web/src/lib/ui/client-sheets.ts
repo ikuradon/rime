@@ -30,6 +30,7 @@ import {
 import type { CancelReason, PendingApproval } from "./client-pending.ts";
 import { RESUMABLE, type ReapprovalState } from "./client-reapproval.ts";
 import { LEGACY_IN_FLIGHT, SAVE_UNKNOWN, SAVED, UNSAVED } from "./client-approval-text.ts";
+import { keepsPeerDecryption } from "./client-view.ts";
 import type { ClientRow } from "./clients.ts";
 import type { OnceRefusal } from "./client-once.ts";
 import type { SheetGuard, SheetQuestion } from "./sheet/controller.svelte.ts";
@@ -241,11 +242,14 @@ export const clientQuestions = {
     stay: "やめる",
     leave: "ブロックする",
   }),
-  /** 付ける前の警告。範囲（すべての相手・古い DM・自分宛てのデータ）と、お金の危険、戻せないことを先に言う。 */
+  /**
+   * 付ける前の警告。範囲（すべての相手・古い DM・自分宛てのデータ）と、お金の危険、戻せないことを先に言う。相手を決めた
+   * 復号の許可があれば、まとめることも言う。
+   */
   decryptAll: (row: ClientRow): SheetQuestion => ({
     stage: questionStage(row),
     title: "DM の読み取りを許可しますか？",
-    body: "許可すると、このアプリは、あなたの DM をすべて、確認なしで読めるようになります。これまでの古い DM も、これから届く DM も、どの相手とのものも含みます。あなたが自分宛てに暗号化したデータ（下書き・設定・ウォレットの情報など）も読めます。ウォレットの鍵・トークン・接続情報を読めるアプリは、あなたの署名がなくても、残高を使える場合があります。許可するのは読み取りだけで、DM を送ることや署名は、今までどおりです。あとで取り消せますが、それまでに読まれた内容は取り戻せません。",
+    body: `許可すると、このアプリは、あなたの DM をすべて、確認なしで読めるようになります。これまでの古い DM も、これから届く DM も、どの相手とのものも含みます。あなたが自分宛てに暗号化したデータ（下書き・設定・ウォレットの情報など）も読めます。ウォレットの鍵・トークン・接続情報を読めるアプリは、あなたの署名がなくても、残高を使える場合があります。許可するのは読み取りだけで、DM を送ることや署名は、今までどおりです。あとで取り消せますが、それまでに読まれた内容は取り戻せません。${keepsPeerDecryption(row) ? "相手を決めて許可した復号は、この許可にまとめます。この許可を取り消した後は、どの相手の分も、もう一度確認します。" : ""}`,
     stay: "やめる",
     leave: "読み取りを許可する",
     changed:

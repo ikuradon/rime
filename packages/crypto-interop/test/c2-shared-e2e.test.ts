@@ -233,6 +233,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let intercept = forwardJob;
   let approver = approveOnce;
   let route = primaryOnly;
+  /** A job that the server never made, answered as one that ended without a result. */
+  let failedJob: string | undefined;
   let syncFault: ((device: number, page: SyncRecords) => void) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
@@ -310,6 +312,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         return Response.json(records);
       }
       const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(path);
+      if (failedJob !== undefined && match?.[1] === failedJob && match[2] === "outcome")
+        return Response.json({ job_id: failedJob, state: "closed", session_applied: false });
       const bytes = init?.body;
       if (match?.[1] === undefined || match[2] === undefined || !(bytes instanceof Uint8Array))
         return send();
@@ -899,6 +903,38 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const { asked: methods } = await asked(() => rawRequest(key, { method, params }));
       expect(methods).toEqual([method]);
     }
+
+    // A new connection of the same app is approved while an automatic answer is being made. The answer is not
+    // sent, and the user is asked until the app's next request finds that this connection has failed.
+    const jobId = opId();
+    let approved = false;
+    intercept = async (device, post) => {
+      const reply = await post.send();
+      if (!approved && device === 1 && stepOf(post.body) === "ecdh_partial") {
+        approved = true;
+        await append(backup.log, {
+          kind: "decision",
+          client: getPublicKey(key),
+          requestId: jobId,
+          requestHash: jobId,
+          jobId,
+          decision: { kind: "allow" },
+          effect: { kind: "connect", permissionsV2: expandTemplate("minimal", null) },
+          outbound: { executionFence: 1, jobDeadline: Math.floor(Date.now() / 1000) + 300 },
+        });
+      }
+      return reply;
+    };
+    try {
+      expect(await wrapped("not released")).toEqual({ answer: undefined, asked: [] });
+    } finally {
+      intercept = forwardJob;
+    }
+    expect(approved).toBe(true);
+    expect(await wrapped("asked")).toEqual({ answer: "asked", asked: ["nip44_decrypt"] });
+    failedJob = jobId;
+    expect(await wrapped("third sender")).toEqual({ answer: "third sender", asked: [] });
+    expect((await current(d1.log)).pending.has(jobId)).toBe(false);
 
     await setDecryptAll(settings(backup), await rowOn(backup), false);
     expect(await wrapped("after")).toEqual({ answer: "after", asked: ["nip44_decrypt"] });

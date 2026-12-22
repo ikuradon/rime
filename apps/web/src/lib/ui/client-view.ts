@@ -208,7 +208,10 @@ export interface CryptoGrant {
   warning: boolean;
 }
 
-/** DM の読み取りを切っても残る、相手を決めた復号の許可があるか。 */
+/**
+ * 相手を決めた復号の許可があるか。DM の読み取りを ON にするときにまとめるので、両方があるのは、同じころに別の端末で
+ * 許可したときだけ。そのときは、DM の読み取りを切っても、相手を決めた許可は残る。
+ */
 export function keepsPeerDecryption(row: ClientRow): boolean {
   return (row.permissionsV2?.crypto ?? []).some(({ method }) => isDecryption(method));
 }

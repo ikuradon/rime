@@ -731,8 +731,10 @@ async function authorizeLatest(
   });
   if (authorization.kind === "allow" && !sessionActive)
     return { kind: "deny", reason: "not_connected" } as const;
-  if (authorization.kind === "deny" || request?.method !== "sign_event") return authorization;
-  const now = await signatureTime(jobs.api);
+  if (authorization.kind === "deny" || request === undefined) return authorization;
+  const signs = request.method === "sign_event";
+  if (!signs && !("peer" in request)) return authorization;
+  const now = signs ? await signatureTime(jobs.api) : Number.NaN;
   const evaluated = sharedProposal(snapshot, identity.client, request, {
     now,
     userKey,
