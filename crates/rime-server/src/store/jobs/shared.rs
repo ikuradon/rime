@@ -8,7 +8,9 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::{
   config::JobProtocol,
-  store::{LegacyJobsPending, SystemClock, enrollments::counter, record_commit, sync},
+  store::{
+    LegacyJobsPending, SystemClock, enrollments::counter, record_commit, storage::mark_intent, sync,
+  },
 };
 
 use super::{
@@ -217,6 +219,7 @@ impl Database {
           operation
         ],
       )?;
+      mark_intent(&tx, operation)?;
       tx.commit()?;
       #[cfg(test)]
       self.at("job_binding_intent_committed");
@@ -576,7 +579,8 @@ impl Database {
         |row| row.get::<_, Id>(0),
       )
       .optional()?;
-    self.local.execute(
+    let tx = self.local.transaction()?;
+    tx.execute(
       "INSERT INTO job_terminal_intents VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
       params![
         job.id,
@@ -590,6 +594,8 @@ impl Database {
         operation
       ],
     )?;
+    mark_intent(&tx, operation)?;
+    tx.commit()?;
     #[cfg(test)]
     self.at("job_terminal_intent_committed");
     Ok(Some(operation))
@@ -624,7 +630,7 @@ pub(super) fn record_terminal_choice(
   Ok(Some(record_commit(tx, &op)?))
 }
 
-fn applied(db: &Connection, operation: Id) -> rusqlite::Result<bool> {
+pub(super) fn applied(db: &Connection, operation: Id) -> rusqlite::Result<bool> {
   db.query_row(
     "SELECT EXISTS(SELECT 1 FROM applied_ops WHERE op_uuid = ?1)",
     [operation],

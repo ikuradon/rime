@@ -913,7 +913,14 @@ async fn snapshot_safe_mode_gates_http_and_lost_open_operation_is_created_again(
       ErrorCode::Unavailable,
     );
   }
+  let ready = || request("GET", "/v1/ready", None, Vec::new(), 1);
+  failure(
+    &send(&app, ready()).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
   assert!(store.confirm_restore().await.unwrap());
+  assert_eq!(send(&app, ready()).await.0, StatusCode::NO_CONTENT);
   failure(
     &send(
       &app,

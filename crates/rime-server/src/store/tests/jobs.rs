@@ -70,9 +70,8 @@ pub(super) fn crash_after_binding_intent(db: &mut Database) {
     .unwrap();
 }
 
-#[test]
-fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
-  let files = Files::new();
+/// Leaves a leased shared job whose binding intent has no write in the main database.
+fn interrupted_binding(files: &Files) {
   let mut db = files.open();
   fixture_round(&mut db);
   db.main
@@ -81,37 +80,41 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
       [JOB],
     )
     .unwrap();
+  db.backup(&files.backup(), NOW).unwrap();
   drop(db);
   files.crash("job_binding_intent_committed", None);
-  let error = Database::open(&files.directory(), &files.key())
-    .err()
-    .unwrap();
-  assert!(error.to_string().contains("shared state exists"));
-  let mut db = Database::open_with_job_protocol(
+}
+
+fn open_shared(files: &Files) -> Database {
+  Database::open_with_job_protocol(
     &files.directory(),
     &files.key(),
     JobProtocol::Shared,
     300,
     &FixedClock,
   )
-  .unwrap();
-  assert_eq!(count(&db.local, "job_binding_intents"), 1);
-  assert_eq!(count(&db.main, "job_request_bindings"), 0);
-  let mut diagnostics = Vec::new();
-  db.job_intent_diagnostics(|kind, ids| diagnostics.push((kind.to_owned(), ids.to_vec())))
+  .unwrap()
+}
+
+fn unreconciled(db: &Database) -> Vec<(String, usize)> {
+  let mut found = Vec::new();
+  db.job_intent_diagnostics(|kind, ids| found.push((kind.to_owned(), ids.len())))
     .unwrap();
-  assert_eq!(
-    diagnostics,
-    [
-      (
-        "binding".to_owned(),
-        vec![Hex32::from_bytes(&JOB).as_str().to_owned()]
-      ),
-      ("terminal".to_owned(), vec![])
-    ],
-  );
+  found
+}
+
+fn job_state(db: &Database, job: Id) -> String {
+  db.main
+    .query_row("SELECT state FROM jobs WHERE id = ?1", [job], |row| {
+      row.get(0)
+    })
+    .unwrap()
+}
+
+/// The same request under another event: a new job that binds the same key and digest.
+fn bind_again(db: &mut Database) -> Result<rime_api::JobStepReply, JobError> {
   let follower = [77; 32];
-  let next_lease = [78; 32];
+  let lease = [78; 32];
   db.main
     .execute(
       "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, state, shared,
@@ -123,7 +126,7 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
         SIGNER,
         CLIENT,
         NOW + 120,
-        next_lease,
+        lease,
         DEVICE,
         PAIR,
         NOW + 10
@@ -132,13 +135,96 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
     .unwrap();
   let mut other = access();
   other.job = follower;
-  other.lease.lease_id = Hex32::from_bytes(&next_lease);
-  assert!(matches!(
-    db.bind_job_request(&other, [10; 32], [11; 32], NOW),
-    Err(JobError::Unavailable),
-  ));
-  assert_eq!(count(&db.local, "job_binding_intents"), 1);
-  assert_eq!(count(&db.main, "job_request_bindings"), 0);
+  other.lease.lease_id = Hex32::from_bytes(&lease);
+  db.bind_job_request(&other, [10; 32], [11; 32], NOW)
+}
+
+#[test]
+fn interrupted_binding_latches_legacy_and_closes_its_job_without_an_answer() {
+  let files = Files::new();
+  interrupted_binding(&files);
+  let error = Database::open(&files.directory(), &files.key())
+    .err()
+    .unwrap();
+  assert!(error.to_string().contains("shared state exists"));
+  let mut db = open_shared(&files);
+  assert_eq!(count(&db.main, "job_request_bindings"), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
+  assert_eq!(job_state(&db, JOB), "cancelled");
+  // The same request again belongs to the closed job, and has no response to replay.
+  assert_eq!(
+    bind_again(&mut db).unwrap(),
+    rime_api::JobStepReply::RequestBound {
+      owner_job_id: Hex32::from_bytes(&JOB),
+      replay_event_id: None,
+    }
+  );
+  assert_eq!(job_state(&db, [77; 32]), "cancelled");
+  assert_eq!(count(&db.main, "job_outbox"), 0);
+  // It is settled once.
+  let choices = sequence(&db.main).unwrap();
+  drop(db);
+  assert_eq!(sequence(&open_shared(&files).main).unwrap(), choices);
+}
+
+#[test]
+fn a_restore_keeps_interrupted_jobs_and_permission_logs_closed() {
+  let files = Files::new();
+  interrupted_binding(&files);
+  // This start closes the job. The restore then takes back what it wrote, and the log write is new.
+  files.crash("intent_committed", Some("log"));
+  files.restore();
+  let mut db = open_shared(&files);
+  assert!(db.confirm_restore(NOW).unwrap());
+  drop(db);
+  let mut db = open_shared(&files);
+  let log = Scope {
+    subject: TARGET,
+    kind: CounterKind::LogHead,
+  };
+  assert!(!db.in_safe_mode());
+  assert!(db.scopes_closed(&[log]).unwrap());
+  assert_eq!(count(&db.local, "intent"), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 1)]
+  );
+  assert!(matches!(bind_again(&mut db), Err(JobError::Unavailable)));
+}
+
+#[test]
+fn a_job_closed_by_a_log_repair_and_pruned_leaves_no_warning() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d' WHERE id = ?1",
+      [JOB],
+    )
+    .unwrap();
+  db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+    .unwrap();
+  crate::store::jobs::close_repair_jobs(&db.main, TARGET, NOW).unwrap();
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
+  db.main
+    .execute("DELETE FROM jobs WHERE id = ?1", [JOB])
+    .unwrap();
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 0)]
+  );
+  assert_eq!(db.close_unfinished_jobs(NOW).unwrap().len(), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
 }
 
 #[test]
