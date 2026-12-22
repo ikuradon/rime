@@ -14,6 +14,7 @@
     cryptoGrants,
     kindSwitches,
     largeRanges,
+    lastUsedText,
     SHARED_GRANT_NOTE,
     SHARED_KIND_NOTE,
     type ClientStatus,
@@ -36,6 +37,7 @@
     shared,
     busy,
     userKey,
+    now,
     editing,
     template = $bindable(),
     retryLogout,
@@ -60,6 +62,7 @@
     shared: boolean;
     busy: boolean;
     userKey: string;
+    now: number;
     /** 開いている編集の欄（送っていない入力。シートを閉じたらページが捨てる）。 */
     editing: "unblock" | "reauthorize" | undefined;
     template: PermissionTemplate;
@@ -101,6 +104,9 @@
     </span>
   </div>
   {#if status.detail !== ""}<p class="muted small">{status.detail}</p>{/if}
+  {#if shared && status.id === "connected"}
+    <p class="muted small">この端末で確認できた最後の利用: {lastUsedText(row, now)}</p>
+  {/if}
 
   {@render notices()}
 

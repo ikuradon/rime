@@ -168,6 +168,8 @@ export type EndResult =
   /** Rime answered by the saved permissions. Nobody was asked. */
   | "automatic"
   | "refused"
+  /** A repeated request, answered with the response of the first one. That may have been a refusal. */
+  | "replayed"
   | "failed"
   | "signature_expired";
 
@@ -200,6 +202,7 @@ function resultOf({
   record,
 }: NonNullable<ReturnType<typeof historyFromOutcome>>): EndResult | undefined {
   if (record.kind !== "job_history") return undefined;
+  if (record.mode === "replay") return "replayed";
   const manual = record.mode === "manual";
   if (record.result === "ok") return manual ? "approved" : "automatic";
   if (

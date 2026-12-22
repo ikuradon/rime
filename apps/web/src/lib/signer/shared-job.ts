@@ -675,6 +675,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     client: identity.client,
     display,
     automatic: record.approvalSource === undefined && !reconnect,
+    pressed: record.approvalSource !== undefined,
     result: outcome(),
     ...("result" in answer && record.effect?.kind === "connect" && "permissionsV2" in record.effect
       ? { paired: record.effect.permissionsV2 }

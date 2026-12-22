@@ -88,12 +88,14 @@ async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
 }
 
 test.each([
-  [27235, 2, requestExpiredNotice],
-  [24242, 2, requestExpiredNotice],
-  [24242, 3, "承認か拒否かは、まだ確認できていません"],
-])(
+  [27235, 2, requestExpiredNotice, "manual", "denied"],
+  [24242, 2, requestExpiredNotice, "manual", "denied"],
+  [24242, 3, "承認か拒否かは、まだ確認できていません", "manual", "denied"],
+  // The first answer may have been a refusal, so a repeated one is neither an approval nor automatic processing.
+  [1, 2, "前と同じ要求だったので、前と同じ応答を送りました", "replay", "ok"],
+] as const)(
   "kind %i terminal display uses the selected execution fence %i",
-  async (eventKind, executionFence, text) => {
+  async (eventKind, executionFence, text, mode, result) => {
     const responseEventId = hex(10);
     const record: HistoryCandidate = {
       kind: "job_history",
@@ -103,8 +105,8 @@ test.each([
       jobDeadline: 2000,
       client: hex(4),
       display: { appName: "app", method: "sign_event", eventKind, summary: requestExpiredNotice },
-      mode: "manual",
-      result: "denied",
+      mode,
+      result,
     };
     const shared = emptySharedState();
     shared.historyCandidates.set(historyKey(record), {

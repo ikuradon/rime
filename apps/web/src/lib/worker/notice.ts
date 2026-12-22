@@ -18,7 +18,8 @@ export const JOB_NOTICES = {
   approval: NOTICE_ASK,
   /** 判断が共有の記録に確定した後だけ。 */
   pressed: "受け付けた判断を処理しています",
-  delivered: "判断をアプリに届けました",
+  /** サーバが応答を受け付けたところまで。アプリへの到着は確かめられない。 */
+  delivered: "判断を反映しました",
   automatic: "要求を自動処理しました",
   refused: "Rime が要求を自動で断りました",
   failed: "要求を処理できず、エラーを返しました",

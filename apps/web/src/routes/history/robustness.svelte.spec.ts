@@ -18,6 +18,8 @@ const fixtures = vi.hoisted((): Fixtures => ({
   page: { url: new URL("https://rime.example/history") },
   pages: [],
   requests: [],
+  asked: [],
+  outcomes: new Map(),
   shared: undefined,
   offline: false,
   catchUpFails: false,
