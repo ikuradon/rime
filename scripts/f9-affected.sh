@@ -18,7 +18,8 @@ paths=(
   '\.github/workflows/f9\.yml$'
   'justfile$'
   # Repair and recovery in the web app and the kit.
-  'apps/web/src/lib/account/(repair|recovery)'
+  apps/web/src/lib/account/
+  'apps/web/src/lib/ui/(kit-offer|qr-offer|device-flow|membership)'
   apps/web/src/lib/ui/repair-text
   apps/web/src/lib/ui/components/RepairStatus
   apps/web/src/routes/recover/
@@ -31,7 +32,7 @@ paths=(
   'crates/rime-api/src/sync\.rs$'
   'crates/rime-wasm/src/bindings/sync\.rs$'
   'crates/rime-server/src/api/sync\.rs$'
-  'crates/rime-server/src/store/(sync/|recovery\.rs$|enrollments/|migrations/)'
+  crates/rime-server/src/store/
   'packages/api-types/src/sync'
 )
 pattern="^($(IFS='|'; echo "${paths[*]}"))"
