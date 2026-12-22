@@ -3,7 +3,7 @@
   // 復旧の続き（docs/architecture.md 4.7）: 失くした端末の失効 → 新しいキット → 残りの準備を、一つずつ進める。
   // 失効を先にするのは、失効させるまで、失くした端末が署名・承認も、このブラウザの失効もできるため。後の段は、
   // 先の段の答えが出るまで開かない。どの段かは一覧と保存した答えから決めるので、開き直しても続きから始まる。
-  import type { DeviceInfo } from "@rime/api-types";
+  import type { DeviceInfo, DeviceList } from "@rime/api-types";
   import { onMount, untrack } from "svelte";
   import { resolve } from "$app/paths";
   import { kitOrigin } from "../../account/recovery-runtime.ts";
@@ -12,13 +12,14 @@
   import { app } from "../app.svelte.ts";
   import { DEVICE_PARAM, DEVICE_SENDING_GUARD, devicePrefix } from "../device-sheets.ts";
   import { DeviceRevocation } from "../device-revocation.svelte.ts";
-  import { KIND_LABELS, kitGraceMessage } from "../devices.ts";
+  import { deviceFacts, kitGraceMessage } from "../devices.ts";
   import { describeError } from "../messages.ts";
   import {
     addedAfter,
     hasKit,
     LIST_STALE_MS,
     liveOthers,
+    pendingBefore,
     revokedAfter,
     sameDevices,
   } from "../recovery-steps.ts";
@@ -52,6 +53,10 @@
   });
   const others = $derived(list === undefined ? [] : liveOthers(list, self, now));
   const revoked = $derived(list === undefined ? [] : revokedAfter(list, self));
+  /** 失効した端末か、失効の手続きに入ったキットがもうある。問いと答えは「ほかには」にする。 */
+  const some = $derived(
+    revoked.length > 0 || others.some((device) => device.state === "revocation_pending"),
+  );
   const stale = $derived(unread || clock - readAt > LIST_STALE_MS);
   const answered = $derived(followup?.answered === true);
   const kit = $derived(list !== undefined && hasKit(list));
@@ -119,29 +124,34 @@
     });
   });
 
-  // ほかに有効な端末もキットも無ければ、たずねることが無い。
+  // ほかに有効な端末もキットも無ければ、たずねることが無い。失効の送信の間（`busy`）は待ち、終わったら改めて見る。
+  // 保存に失敗しても繰り返さないよう、一つの一覧につき一度だけ試す（その後は「ほかにはない」か、次の一覧で）。
+  let tried: DeviceList | undefined;
   $effect(() => {
-    if (!loaded || answered || stale || list === undefined || others.length > 0) return;
-    untrack(() => {
-      if (!busy) void run(save);
-    });
+    if (busy || !loaded || answered || stale || list === undefined || others.length > 0) return;
+    if (list === tried) return;
+    tried = list;
+    // 失効の結果の文（`message`）は消さない。
+    untrack(() => void exclusive(save));
   });
 
   async function save(): Promise<void> {
-    const db = app.account?.rt.db;
-    if (db === undefined || followup === undefined || !(await answerRecovery(db, followup))) {
+    failure = "";
+    try {
+      const db = app.account?.rt.db;
+      if (db !== undefined && followup !== undefined && (await answerRecovery(db, followup))) {
+        followup = { ...followup, answered: true };
+        return;
+      }
       failure = "答えを保存できませんでした。このページを読み込み直してください。";
-      return;
+    } catch (cause) {
+      failure = describeError(cause);
     }
-    followup = { ...followup, answered: true };
   }
 
-  async function run(action: () => Promise<void>): Promise<void> {
+  async function exclusive(action: () => Promise<void>): Promise<void> {
     if (busy) return;
     busy = true;
-    message.error = "";
-    message.notice = "";
-    failure = "";
     try {
       await action();
     } catch (cause) {
@@ -151,6 +161,14 @@
     } finally {
       busy = false;
     }
+  }
+
+  function run(action: () => Promise<void>): Promise<void> {
+    if (busy) return Promise.resolve();
+    message.error = "";
+    message.notice = "";
+    failure = "";
+    return exclusive(action);
   }
 
   /** 答えは、見ている一覧の端末についてのもの。読み直した一覧が違えば、もう一度見てもらう。 */
@@ -173,7 +191,8 @@
       if (started !== "ok") return started;
       const prefix = target.params["d"] ?? "";
       const matches = app.list?.devices.filter(({ device_key: key }) => key.startsWith(prefix));
-      return matches?.length === 1 ? "ok" : "missing";
+      // この端末自身のシートは、ここでは開かない（失くした端末ではない）。
+      return matches?.length === 1 && matches[0]?.device_key !== self ? "ok" : "missing";
     },
   });
   const selected = $derived.by(() => {
@@ -243,10 +262,10 @@
     </div>
   {/if}
   {#if revoked.length > 0}
-    <section class="success" aria-label="失効させた端末">
+    <section class="notice" aria-label="失効した端末">
       {#each revoked as device (device.device_key)}
         <p role="status">
-          「{device.name}」は失効しました。{when(device.at)} から、この端末は署名も承認もできません。
+          「{device.name}」は {when(device.at)} に失効しました。その端末は、それから署名も承認もできません。
         </p>
       {/each}
       <p>
@@ -255,12 +274,12 @@
     </section>
   {/if}
 
-  {#if !loaded}
+  {#if !loaded || (current === 1 && others.length === 0 && busy)}
     <p role="status">確認しています…</p>
   {:else if current === 1}
     <section aria-labelledby="lost-title">
       <h2 class="section" id="lost-title">
-        {revoked.length > 0 ? "ほかにも失くした端末はありますか？" : "失くした端末はどれですか？"}
+        {some ? "ほかにも失くした端末はありますか？" : "失くした端末はどれですか？"}
       </h2>
       <p>
         失効させるまで、失くした端末は署名も承認もでき、このブラウザを失効させることもできます。先にこれを済ませてください。
@@ -270,14 +289,11 @@
       {/if}
       <ul class="plain lost">
         {#each others as device (device.device_key)}
-          {@const grace = kitGraceMessage(device, now)}
+          {@const grace = kitGraceMessage(device, now, pendingBefore(device, list, self))}
           <li class="card">
             <b>{device.name}</b>
             <p class="muted">
-              {KIND_LABELS[device.kind]}・追加 {when(device.created_at)}・鍵 {device.device_key.slice(
-                0,
-                8,
-              )}…
+              {deviceFacts(device)}
             </p>
             {#if device.kind === "recovery_kit"}
               <p>
@@ -287,7 +303,11 @@
             {/if}
             {#if grace !== undefined}<p class="warning">{grace}</p>{/if}
             <button type="button" class="secondary" disabled={busy} onclick={() => open(device)}>
-              {device.kind === "recovery_kit" ? "このキットを失くした" : "この端末を失くした"}
+              {device.state === "revocation_pending"
+                ? "このキットの詳細を見る"
+                : device.kind === "recovery_kit"
+                  ? "このキットを失くした"
+                  : "この端末を失くした"}
             </button>
           </li>
         {/each}
@@ -300,7 +320,7 @@
           disabled={busy || stale}
           onclick={() => nothingLost()}
         >
-          {revoked.length > 0 ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
+          {some ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
         </button>
       </div>
     </section>
@@ -363,6 +383,7 @@
     {now}
     current={list?.current_kit_generation}
     pending={false}
+    advise={list !== undefined && pendingBefore(device, list, self)}
     {busy}
     gate={revocation.gate.state}
     onRecheck={() => {

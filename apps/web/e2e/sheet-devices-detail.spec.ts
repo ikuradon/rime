@@ -27,9 +27,9 @@ const KIT = "キット 1";
 const KIT_PREFIX = "2".repeat(16);
 const SELF = "試しの端末";
 const SELF_PREFIX = "1".repeat(16);
-const KIT_TEXT = "このキットを失効します。72 時間の猶予のあとに効きます。よろしいですか？";
-const SELF_TEXT =
-  "この端末自身を失効します。このブラウザでは署名できなくなります。よろしいですか？";
+const ADDED = new Date(1_790_000_000_000).toLocaleString("ja-JP");
+const KIT_TEXT = `「${KIT}」（復旧キット・追加 ${ADDED}・鍵 22222222…）を失効します。72 時間の猶予のあとに効きます。よろしいですか？`;
+const SELF_TEXT = `この端末自身（「${SELF}」・ブラウザ・追加 ${ADDED}・鍵 11111111…）を失効します。このブラウザでは署名できなくなります。よろしいですか？`;
 const SENDING = "送っています…";
 const KIT_REVOKED =
   "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。";
@@ -112,7 +112,7 @@ for (const [label, device] of [
       await expect(page.getByRole("heading", { level: 1, name: "設定" })).toBeVisible();
     });
 
-    test("失効の確かめは今の文。送信中は五つの手段のどれでも閉じず「送っています…」。結果はシート、閉じたら一覧の上", async ({
+    test("失効の確かめは端末を名指しする。送信中は五つの手段のどれでも閉じず「送っています…」。結果はシート、閉じたら一覧の上", async ({
       page,
     }) => {
       await start(page);
@@ -264,7 +264,7 @@ for (const [label, device] of [
       await expect(revoke).toBeFocused();
     });
 
-    test("この端末の失効の確かめは今の文。窓を出している間に対象の状態が変わったら、選び直してもらう", async ({
+    test("この端末の失効の確かめは端末を名指しする。窓を出している間に対象の状態が変わったら、選び直してもらう", async ({
       page,
     }) => {
       await start(page);

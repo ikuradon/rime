@@ -77,7 +77,9 @@ async function revokeLost({ steps, owner, server, client, lost }) {
   await button(steps.getByRole("dialog", { name: "Desktop" }), "失効する").click();
   // Hold the phone's own look at the server, so its screen still offers the approval when the server refuses it.
   await owner.page.route("**/v1/devices**", (route) => route.abort());
-  await button(steps.getByRole("alertdialog", { name: "失効しますか？" }), "失効する").click();
+  const confirm = steps.getByRole("alertdialog", { name: "失効しますか？" });
+  await expect(confirm).toContainText(`・鍵 ${lost.slice(0, 8)}…`);
+  await button(confirm, "失効する").click();
   await expect
     .poll(() => server.membership().find(({ key }) => key === lost)?.state)
     .toBe("revoked");
@@ -142,6 +144,11 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     await expect(heading(steps, LOST)).toBeVisible();
     await devices.goto(`${webOrigin}/devices`);
     await expect(devices.getByText(REMINDER, { exact: true })).toBeVisible();
+    // From here on this page gets no periodic refresh of the device list: each step has to follow from the press alone.
+    await steps.addInitScript(() => {
+      const every = globalThis.setInterval;
+      globalThis.setInterval = (run, ms, ...args) => (ms === 30_000 ? 0 : every(run, ms, ...args));
+    });
     await steps.reload();
     await expect(heading(steps, LOST)).toBeVisible();
   });
@@ -150,7 +157,7 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     revokeLost({ steps, owner, server, client, lost }),
   );
   await stage("nothing else is active: the steps move on to the new kit", async () => {
-    await expect(steps.getByText(/「Desktop」は失効しました。/u)).toBeVisible();
+    await expect(steps.getByText(/「Desktop」は .+ に失効しました。/u)).toBeVisible();
     await button(steps.getByRole("dialog"), "閉じる").click();
     await expect(heading(steps, MAKE_KIT)).toBeVisible();
     await expect(steps.getByRole("link", { name: "キットのページを開く" })).toHaveAttribute(

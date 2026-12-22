@@ -19,7 +19,26 @@ export function liveOthers(list: DeviceList, self: string, now: number): DeviceI
   );
 }
 
-/** この端末が加わった後に失効したブラウザ（復旧の前の失効と、復旧に使ったキットは含まない）。 */
+/** サーバの、キットの失効の猶予（docs/architecture.md 4.6）。 */
+const KIT_GRACE = 72 * 3600;
+
+/**
+ * 猶予中のキットの失効が、この端末が加わる前に始まったか。その後に始まったものは、この手順で利用者が頼んだ失効で
+ * ありうるので、取り消しを勧めない（期限は言う）。
+ */
+export function pendingBefore(device: DeviceInfo, list: DeviceList, self: string): boolean {
+  const since = list.devices.find((entry) => entry.device_key === self)?.created_at;
+  return (
+    since !== undefined &&
+    device.revocation_at !== undefined &&
+    device.revocation_at - KIT_GRACE < since
+  );
+}
+
+/**
+ * この端末が加わった後に失効したブラウザ（復旧の前の失効と、復旧に使ったキットは含まない）。だれが失効させたかは一覧から
+ * 分からないので、表示は失効した時刻だけを言う。
+ */
 export function revokedAfter(list: DeviceList, self: string): (DeviceInfo & { at: number })[] {
   const since = list.devices.find((device) => device.device_key === self)?.created_at;
   if (since === undefined) return [];
