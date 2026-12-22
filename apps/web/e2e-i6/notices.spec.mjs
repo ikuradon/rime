@@ -137,6 +137,9 @@ async function phoneWithPush(browser, server, receiver) {
   };
 }
 
+// 履歴 counts the app's own connection as automatic too.
+const used = expect.stringContaining("署名");
+
 const bodies = (notices) => notices.map(({ body }) => body);
 
 const once = (page) => page.getByRole("button", { name: /今回だけ/u });
@@ -254,6 +257,11 @@ test("a request leaves one true notice on the phone, and none once it has ended"
       },
     );
 
+    // Before the pairing: a new device starts a new epoch of the log, which confirms the history so far.
+    await stage("Rime lists what it handled while it was closed, and the last use", async () => {
+      expect(await historyOn(phone.page)).toEqual({ automatic: 2, allowed: 3, denied: 2, used });
+    });
+
     await stage("a request that another device answers", async () => {
       await phone.open();
       await pair(phone.page, other.page);
@@ -293,16 +301,11 @@ test("a request leaves one true notice on the phone, and none once it has ended"
       );
     });
 
-    await stage(
-      "both devices list what was handled with Rime closed, and the last use",
-      async () => {
-        const seen = await Promise.all([historyOn(phone.page), historyOn(other.page)]);
-        const used = expect.stringContaining("署名");
-        // The app's own connection is automatic too.
-        const handled = { automatic: 2, allowed: 4, denied: 2, used };
-        expect(seen).toEqual([handled, handled]);
-      },
-    );
+    await stage("both devices list the same, also what the other one handled", async () => {
+      const seen = await Promise.all([historyOn(phone.page), historyOn(other.page)]);
+      const handled = { automatic: 2, allowed: 4, denied: 2, used };
+      expect(seen).toEqual([handled, handled]);
+    });
   } finally {
     app?.close();
     await Promise.all([phone.context.close(), other.context.close()]);
