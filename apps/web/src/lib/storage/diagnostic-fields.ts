@@ -68,6 +68,9 @@ const surfaces = ["banner", "sheet"] as const;
 const ops = STALL_OPS;
 const modes = ["readonly", "readwrite"] as const;
 const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
+/** t511: the page's notification permission and push subscription (never the endpoint or a key). */
+const permissions = ["default", "denied", "granted", "unsupported"] as const;
+const subscriptions = ["present", "absent", "unsupported"] as const;
 /** B1: the SW event an `sw-event-start`/`sw-event-end` row belongs to. */
 const swEvents = ["push", "notificationclick", "message", "activate"] as const;
 
@@ -105,6 +108,10 @@ export interface DiagnosticFields {
    * Code names and numbers only.
    */
   txs?: string;
+  /** t511: the ID of the page's build (`app-state`). */
+  build?: string;
+  permission?: (typeof permissions)[number];
+  subscription?: (typeof subscriptions)[number];
 }
 
 /**
@@ -148,7 +155,7 @@ function nonNegativeInteger(value: number | undefined): value is number {
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
   const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
-  const { errorName, swEvent, pending, txs } = fields;
+  const { errorName, swEvent, pending, txs, build, permission, subscription } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -173,5 +180,8 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(swEvent !== undefined && swEvents.includes(swEvent) && { swEvent }),
     ...(nonNegativeInteger(pending) && { pending }),
     ...(pendingList(txs) && { txs }),
+    ...(typeof build === "string" && /^[0-9A-Za-z._-]{1,40}$/u.test(build) && { build }),
+    ...(permission !== undefined && permissions.includes(permission) && { permission }),
+    ...(subscription !== undefined && subscriptions.includes(subscription) && { subscription }),
   };
 }

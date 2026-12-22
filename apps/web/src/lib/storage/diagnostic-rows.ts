@@ -1,13 +1,74 @@
 import type { Diagnostic } from "./diagnostics.ts";
 
-export const DIAGNOSTIC_LIMIT = 128;
+/**
+ * t511 (F20): ordinary activity (about 60 rows per approval) must not push out the rows of a failure. The ring is one
+ * list in time order with two separate bounds: each class only evicts its own oldest rows. Each bound is in rows and
+ * in bytes (the rows are ASCII, so the length of the JSON is the size).
+ */
+export const DIAGNOSTIC_LIMIT = 512;
+export const DIAGNOSTIC_BYTES = 128 * 1024;
+export const KEPT_LIMIT = 256;
+export const KEPT_BYTES = 64 * 1024;
+
+/** Rows of a failure or a stall, and the changes of the app and its push state: the kept class. */
+const KEPT_EVENTS: ReadonlySet<Diagnostic["event"]> = new Set([
+  "storage-stalled",
+  "storage-lost",
+  "sw-event-held",
+  "sw-event-released",
+  "job-lock-busy",
+  "job-release-pending",
+  "rules-mismatch",
+  "click-invalid",
+  "push-unrecognized",
+  "notice-push-unshown",
+  "notice-close-pending",
+  "app-state",
+]);
+const KEPT_ENDINGS = ["-failed", "-timeout", "-rejected"] as const;
+
+export function isKept({
+  event,
+  result,
+}: {
+  event: Diagnostic["event"];
+  result?: Diagnostic["result"] | undefined;
+}): boolean {
+  return (
+    result === "failed" ||
+    result === "timeout" ||
+    KEPT_EVENTS.has(event) ||
+    KEPT_ENDINGS.some((ending) => event.endsWith(ending))
+  );
+}
 
 export function eventsFromStore(value: unknown): Diagnostic[] {
-  // Only WorkerDiagnostics writes the events key.
+  // Only WorkerDiagnostics writes the events keys.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
   return Array.isArray(value) ? (value as Diagnostic[]) : [];
 }
 
+/** Keep the newest rows of each class within its bounds, in the order they have. */
+export function trimRows(rows: readonly Diagnostic[]): Diagnostic[] {
+  const kept = { rows: KEPT_LIMIT, bytes: KEPT_BYTES };
+  const routine = { rows: DIAGNOSTIC_LIMIT, bytes: DIAGNOSTIC_BYTES };
+  const newest: Diagnostic[] = [];
+  for (const row of rows.toReversed()) {
+    const room = isKept(row) ? kept : routine;
+    if (room.rows === 0) continue;
+    const size = JSON.stringify(row).length + 1;
+    // Full by bytes: nothing older of this class is kept either.
+    if (size > room.bytes) room.rows = 0;
+    else {
+      room.rows -= 1;
+      room.bytes -= size;
+      newest.push(row);
+    }
+  }
+  return newest.toReversed();
+}
+
+/** The rows with `entry` added or folded in. The caller bounds them afterwards (`trimRows`). */
 export function addDiagnostic(rows: Diagnostic[], entry: Diagnostic): Diagnostic[] {
   // B1: a journal import keeps the journal entry's ID as `attempt`, so a retried import replaces its row.
   // t450: the SW rewrites its one row of a hold (same `attempt`) while the hold lasts and when it ends.
@@ -27,7 +88,7 @@ export function addDiagnostic(rows: Diagnostic[], entry: Diagnostic): Diagnostic
     }
     entry.count = 1;
   }
-  return confirmationSample(rows, entry) ?? [...rows.slice(1 - DIAGNOSTIC_LIMIT), entry];
+  return confirmationSample(rows, entry) ?? [...rows, entry];
 }
 
 /** Keep an unfinished read visible and leave each failed read as its own diagnostic. */
@@ -53,5 +114,5 @@ function confirmationSample(rows: Diagnostic[], entry: Diagnostic): Diagnostic[]
     if (entry.durationMs !== undefined) previous.durationMs = entry.durationMs;
     return settled;
   }
-  return [...settled.slice(1 - DIAGNOSTIC_LIMIT), { ...entry, count: 1, lastAt: entry.at }];
+  return [...settled, { ...entry, count: 1, lastAt: entry.at }];
 }

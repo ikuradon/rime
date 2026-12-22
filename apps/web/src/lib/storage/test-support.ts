@@ -10,6 +10,7 @@ import { connect, connectionState, installConnection } from "./connection-state.
 import { DIAGNOSTICS_DB_NAME, useDiagnosticsDatabase } from "./diagnostic-ring.ts";
 
 export { diagnosticsDatabase } from "./diagnostic-ring.ts";
+export { writeMarksDatabase } from "./write-mark-records.ts";
 
 /** A fresh, empty IndexedDB; each connection from it is one "tab". */
 export function freshFactory(): IDBFactory {

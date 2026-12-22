@@ -14,27 +14,41 @@
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
   // B1: IndexedDB that never answers. The SW lines and the stall journal (localStorage) need no IndexedDB.
   import {
+    buildId,
+    failureReason,
+    isKept,
     isStorageStalled,
+    loadWriteMarks,
     readStallJournal,
     stallRow,
     type DiagnosticFailureDetails,
     type DiagnosticFailureSummary,
   } from "../../lib/storage/index.ts";
   import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
+  import { buildLabel, writeMarkLines } from "./write-mark-lines.ts";
 
   let { sheet = false }: { sheet?: boolean } = $props();
 
   const probe = RIME_NOTIFICATION_PROBE ? import("./NotificationProbe.svelte") : undefined;
 
-  // The panel is never blank (B1): the SW lines come first and do not wait for IndexedDB.
+  // The panel is never blank (B1): the SW lines do not wait for IndexedDB.
+  // t511: whoever held storage comes first.
+  let holderLines = $state<string[]>([]);
   let workerLines = $state<string[]>([]);
   let journal = $state<string[]>([]);
   let failures = $state<string[]>([]);
   let records = $state<string[]>([]);
+  let keptRecords = $state<string[]>([]);
   const output = $derived(
-    [...workerLines, ...failures, ...journal, ...(records.length > 0 ? ["", ...records] : [])].join(
-      "\n",
-    ),
+    [
+      `アプリの版 ${buildLabel(buildId())}`,
+      ...holderLines,
+      ...workerLines,
+      ...failures,
+      ...journal,
+      ...section("失敗と停止の記録（UTC）", keptRecords),
+      ...section("記録（UTC）", records),
+    ].join("\n"),
   );
   let status = $state("");
   let total = $state<number>();
@@ -43,6 +57,10 @@
   /** While the ring is being read: the seconds so far are shown, and after this long, that it does not answer. */
   const LOADING_STALLED_S = 6;
   let loading: ReturnType<typeof setInterval> | undefined;
+
+  function section(title: string, lines: string[]): string[] {
+    return lines.length > 0 ? ["", title, ...lines] : [];
+  }
 
   function address(url: string): string {
     const { origin, pathname } = new URL(url);
@@ -114,6 +132,10 @@
       ["pending", row.pending],
       // t480: those transactions by mode, store names and age in ms, oldest first.
       ["txs", row.txs],
+      // t511: ビルド・通知の許可・購読の変化。
+      ["permission", row.permission],
+      ["subscription", row.subscription],
+      ["build", row.build === undefined ? undefined : buildLabel(row.build)],
     ]
       .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
       .join("");
@@ -133,10 +155,13 @@
     unpersisted,
     unconfirmed,
   }: DiagnosticFailureDetails): string[] {
+    const count = (persisted?.count ?? 0) + unpersisted.count;
+    const reason =
+      count === 0 ? "" : `（理由: ${failureReason(persisted?.error ?? unpersisted.error)}）`;
     const head =
       persisted === undefined
-        ? `診断の書き込み失敗 ${unpersisted.count} 件以上（保存した件数を読めませんでした）`
-        : `診断の書き込み失敗 ${persisted.count + unpersisted.count} 件`;
+        ? `診断の書き込み失敗 ${unpersisted.count} 件以上（保存した件数を読めませんでした）${reason}`
+        : `診断の書き込み失敗 ${count} 件${reason}`;
     return [
       head,
       ...(persisted !== undefined && persisted.count > 0
@@ -190,20 +215,24 @@
       const lines = await workers();
       if (id === refreshId) workerLines = lines;
     })();
-    const [details, events] = await Promise.allSettled([
+    const [details, events, marks] = await Promise.allSettled([
       diagnostics.readFailureDetails(),
       diagnostics.read(),
+      loadWriteMarks(db),
     ]);
     if (id !== refreshId) return;
     stopLoading();
     journal = journalLines();
+    if (marks.status === "fulfilled") holderLines = writeMarkLines(marks.value, Date.now());
     if (details.status === "fulfilled") failures = failureLines(details.value);
     if (events.status === "fulfilled") {
-      records = events.value.map((row) => line(row));
+      records = events.value.filter((row) => !isKept(row)).map((row) => line(row));
+      keptRecords = events.value.filter((row) => isKept(row)).map((row) => line(row));
       total = events.value.length;
       status = events.value.length === 0 ? "この端末に記録はありません。" : "";
     } else {
       records = [];
+      keptRecords = [];
       total = undefined;
       status = isStorageStalled(events.reason)
         ? `この端末の記録を読めませんでした。${READ_STALLED_NOTICE}`
@@ -236,7 +265,7 @@
 </script>
 
 {#if sheet}
-  <p>この端末の通知と確認の記録（直近 128 件、UTC）。困ったときに、コピーして伝えてください。</p>
+  <p>この端末の通知と確認の記録（UTC）。困ったときに、コピーして伝えてください。</p>
   <div class="tools">
     <button type="button" class="secondary small" onclick={refresh}>更新</button>
     <button type="button" class="secondary small" onclick={copy} disabled={!output}>
@@ -259,7 +288,7 @@
     </details>
   {/if}
 {:else}
-  <p>この端末の通知と確認の記録（直近 128 件、UTC）</p>
+  <p>この端末の通知と確認の記録（UTC）</p>
   {#if probe !== undefined}
     {#await probe then { default: NotificationProbe }}
       <NotificationProbe {refresh} />
