@@ -71,7 +71,7 @@ export interface HarnessClientsConfig {
   holdResume?: boolean;
 }
 
-/** 作り物の行の鍵（試験と同じ値。`e2e/clients-regression.spec.ts`）。 */
+/** 作り物の行の鍵（試験と同じ値。`e2e/clients-support.ts`）。 */
 export const CONNECTED = "a1".repeat(32);
 export const BLOCKED = "b2".repeat(32);
 export const ENDING = "c3".repeat(32);

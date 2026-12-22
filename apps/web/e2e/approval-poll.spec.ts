@@ -2,7 +2,7 @@
 // R1d-2 本体（docs/r1d2-plan.md 1・2 と「試験と受け入れ」）。本物の入口（`+layout.svelte` の見張りと帯・バナー）を、
 // 版 2 の作り物のアカウント（`approvals: true`）で動かす。試験は承認待ちの箱に、SW の push が保存したのと同じ形の
 // 行を置くだけで、SW の知らせ（BroadcastChannel・postMessage）は一度も送らない（iPhone で push の中の配送が
-// 窓 0 だった形。SW の側の注入は `scripts/test-confirmation-click.mjs --push-drop-delivery`）。
+// 窓 0 だった形）。
 // - (a) 空の箱を読んだ後、ホーム・/clients を前面のままにして置くと、操作なしでホームは確認ページへ、/clients はバナー。
 // - (b) シートを開いてから置くと、上の帯が出て URL・入力・焦点・ボタンの位置を保つ。帯のリンクは既存の確認ページへ。
 //   S3（接続の入力中）・S5b（SAS の照合中）・S6b（権限の操作のガード中）。押す途中に帯が出ても、元の操作が一度だけ走る。

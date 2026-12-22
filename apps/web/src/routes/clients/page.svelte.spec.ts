@@ -386,6 +386,24 @@ test("shows all definitive failures by row even after a transient failure and a 
   expect(listAlert(other).textContent).toContain("要求を受け付けませんでした");
 });
 
+test("unreadable saved data is said on the page, and revoking everything is still sent", async () => {
+  mocks.savedNarrowings.mockImplementation(() => {
+    throw new Error("storage unreadable");
+  });
+  render(Page);
+  const user = userEvent.setup();
+  expect(
+    await screen.findByText(
+      "この端末の保存を読めないため、中断していた承認を確かめられません。取り消しの途中の操作だけを続けます。",
+    ),
+  ).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "revoke", 3);
+  });
+});
+
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
   mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
