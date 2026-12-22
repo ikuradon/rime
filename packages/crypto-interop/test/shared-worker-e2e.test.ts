@@ -1216,7 +1216,7 @@ async function productionShared(
     // The notice after the pairing: the app's own claim, the granted scope and a way to disconnect it.
     const app = getPublicKey(client);
     expect(showNotification.mock.lastCall?.[1]).toMatchObject({
-      body: `未検証のアプリ 『Example Notes』 · ${shortKey(app)}（未検証のサイト notes.example） がつながりました · 確認なしの署名: ノート（投稿） · 切断はここから`,
+      body: `未検証のアプリ 『Example Notes』 · ${shortKey(app)}（未検証のサイト notes.example） がつながりました · 追加した自動署名: ノート（投稿） · 切断はここから`,
       data: { url: `/clients?sheet=client&c=${app.slice(0, 16)}` },
     });
     const mailbox = new SharedMailbox(device.db);

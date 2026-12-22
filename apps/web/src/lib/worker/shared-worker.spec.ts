@@ -2628,7 +2628,7 @@ describe("t507: an app that connected by bunker URI without an approval", () => 
   };
   const eventId = hex(7);
   const named =
-    "未検証のアプリ 『Example Notes』 · 04040404…040404（未検証のサイト notes.example） がつながりました · 確認なしの署名: ノート（投稿）、リポスト、リアクション、汎用リポスト ほか 1 種類 · 切断はここから";
+    "未検証のアプリ 『Example Notes』 · 04040404…040404（未検証のサイト notes.example） がつながりました · 追加した自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト ほか 1 種類 · 切断はここから";
   const url = `/clients?sheet=client&c=${client.slice(0, 16)}`;
 
   test.each([

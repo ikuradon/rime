@@ -37,7 +37,9 @@ test("the open connect sheet shows the app that used the URI, its scope and the 
       await expect(status).toContainText("アプリがつながりました。");
       await expect(status).toContainText("自己申告");
       // The app asked for kind 1 only, so the chosen scope is narrowed to it.
-      await expect(status).toContainText(/確認なしの署名: [^、]+$/u);
+      await expect(
+        status.getByText("追加した自動署名: ノート（投稿）", { exact: true }),
+      ).toBeVisible();
       await expect(uri).toHaveCount(0);
     });
     await stage("open the app's own sheet with 「切断」", async () => {

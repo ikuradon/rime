@@ -6,7 +6,7 @@
   import { NO_META } from "../client-meta.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { ConnectFlow } from "../connect-flow.svelte.ts";
-  import { scopeText } from "../scope-text.ts";
+  import { FILE_EXCEPTION, scopeText } from "../scope-text.ts";
   import CopyBox from "./CopyBox.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
@@ -57,7 +57,9 @@
       )}）{/if}。
   </p>
   <p class="muted">
-    シートを閉じても、URI は期限まで使えますが、もう表示しません。使わないときは取り消してください。
+    シートを閉じても、URI
+    は期限まで使えますが、もう表示しません。使わないときは、閉じる前に取り消してください。閉じた後は、新しい
+    URI を作ると、前の URI は使えなくなります。
   </p>
   <div class="actions">
     <button
@@ -82,6 +84,7 @@
           <p>アプリがつながりました。アプリの名前とサイトは自己申告です。</p>
           <UnverifiedClient meta={display?.clientMetadata ?? NO_META} {client} />
           <p>{scopeText(permissions)}</p>
+          <p>{FILE_EXCEPTION}</p>
           <p>
             <a
               href={resolve(clientUrl(client))}
@@ -117,6 +120,7 @@
     legend="bunker URI で許す範囲を選ぶ"
     bind:template={flow.bunkerTemplate}
   />
+  <p class="muted small" data-testid="file-exception">{FILE_EXCEPTION}</p>
   <div class="actions stack">
     <button
       type="button"
