@@ -554,7 +554,7 @@ try {
         "completed confirmation",
         () =>
           viewing.eval(
-            `document.querySelector('main p[role="status"].success')?.textContent.trim() === "処理済み"`,
+            `document.querySelector('main p[role="status"].success')?.textContent.trim() === "承認しました"`,
           ),
         18_000,
       );

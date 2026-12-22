@@ -324,7 +324,7 @@ test("accepted is not complete: steps show 受け付けました done and 完了
   expect(items.map((item) => item.className)).toEqual(["step done", "step done", "step now"]);
   expect(items[1]?.textContent).toContain("判断を受け付けました。");
   expect(items[2]?.textContent).toContain("途中で、確認し直しになることがあります");
-  expect(screen.queryByText("処理済み")).toBeNull();
+  expect(screen.queryByText("承認か拒否かは、まだ確認できていません")).toBeNull();
   expect(screen.queryByRole("button")).toBeNull();
 });
 
@@ -348,14 +348,14 @@ test("accepted from this device's own choice still says it was saved on this dev
 test("completed: every step is done", async () => {
   mocks.outcome.mockResolvedValue({ job_id: job, state: "completed", session_applied: false });
   await setup(sign(7));
-  await screen.findByText("処理済み");
+  await screen.findByText("承認か拒否かは、まだ確認できていません");
   const steps = screen.getByRole("list", { name: "判断の進み具合" });
   expect(
     within(steps)
       .getAllByRole("listitem")
       .map((item) => item.className),
   ).toEqual(["step done", "step done", "step done"]);
-  expect(screen.getByText("処理済み")).toBeTruthy();
+  expect(screen.getByText("承認か拒否かは、まだ確認できていません")).toBeTruthy();
   // 完了後に初めて開いた（この端末の送信を確かめていない）ので、端末は言わない。
   expect(steps.textContent).not.toContain("この端末");
   expect(within(steps).getAllByRole("listitem")[0]?.textContent).toContain(
