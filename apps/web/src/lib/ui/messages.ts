@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- one text for each typed failure of the modules below
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { protocolMismatchMessage } from "../api/error.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
@@ -10,6 +11,7 @@ import {
   RepairMovedDuringAdd,
 } from "../account/offer-anchor.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
+import { BunkerClockMismatch } from "../signer/bunker-clock.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
 import { KIT_STORAGE_LOST, storageLost } from "./storage-lost.ts";
@@ -63,6 +65,8 @@ export function describeError(error: unknown): string {
       : "前の追加がまだ終わっていません。時間をおいて、もう一度状態を確認してください。";
   }
   if (error === updateRequired) return permissionLogUpdateMessage;
+  if (error instanceof BunkerClockMismatch)
+    return "この端末の時計とサーバーの時刻が合わないため、使える bunker URI を作れません。端末の時計を自動設定にして、もう一度お試しください。";
   if (error instanceof RegistrationUnverified) return registrationStopped;
   if (error instanceof ApiFailure) {
     return texts[error.code] ?? "予期しない問題が起きました。";

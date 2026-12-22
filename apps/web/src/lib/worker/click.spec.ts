@@ -179,6 +179,17 @@ it.each([
   },
 );
 
+it("a pairing notice opens the client sheet, and nothing else on that page", async () => {
+  const client = "/clients?sheet=client&c=" + "c".repeat(16);
+  const env = clients([`${origin}/devices`], undefined, { shared: true });
+  await openNotificationTarget(env.api, origin, { url: client }, undefined, sharedClick);
+  expect(env.navigated).toEqual([origin + client]);
+  expect(env.assigned).toEqual([origin + client]);
+  await openNotificationTarget(env.api, origin, { url: "/clients?sheet=connect" });
+  expect(env.navigated).toHaveLength(1);
+  env.stop();
+});
+
 it("opens a new window when no same-origin window exists", async () => {
   const env = clients(["https://other.example/"]);
   await openNotificationTarget(env.api, origin, { url: path });

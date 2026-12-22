@@ -1,7 +1,8 @@
+import { isSyncRulesFrom } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import type { LogRecord } from "./types.ts";
 import { isDecision } from "./decision-wire.ts";
-import { hex, isApprovalRecord, only, u64 } from "./shared-wire.ts";
+import { hex, isApprovalRecord, isPermissionsV2, only, u64 } from "./shared-wire.ts";
 import { isPolicyRecord } from "./policy-record.ts";
 
 export { isDecision, isPermissions } from "./decision-wire.ts";
@@ -54,6 +55,17 @@ export const updateRequired = new Error("permission log update required");
 export const permissionLogUpdateMessage =
   "この権限ログには新しい形式の記録があります。アプリを更新してから、もう一度試してください。";
 
+/** t507 のマニフェストの項目。 */
+const scopedSecretRules = "94103ad03b2af816c91a2d600f20684a4a89b4f6daed1b42fd2952c98837fff7";
+
+/**
+ * 範囲のある secret の三つの形（`issue_secret` の範囲と期限、`cancel_secret`、チェックポイントの `bunker`）は、署名済みの
+ * ヘッダの規則が t507 の項目以後のときだけ読む。それより前の規則、または規則の印が無いものは、前と同じ扱いのまま
+ * （公開済みの復旧の X を、後の版が読めるようにしない。docs/i6-log-repair.md「公開済みの復旧の再読」）。
+ */
+export const readsScopedSecrets = (rulesId: string | undefined): boolean =>
+  isSyncRulesFrom(rulesId, scopedSecretRules);
+
 export function encodeLogRecord(record: LogRecord, version: LogVersion = 1): Uint8Array {
   invariant(isLogRecord(record, version));
   return encode({ ...record, v: version });
@@ -66,6 +78,8 @@ export function readLogRecord(bytes: Uint8Array): LogRecord {
 export function readVersionedLogRecord(
   bytes: Uint8Array,
   signerKey?: string,
+  /** The rules named by the signed header of the entry. */
+  rulesId?: string,
 ): {
   record: LogRecord;
   version: LogVersion;
@@ -76,11 +90,14 @@ export function readVersionedLogRecord(
   const version = v === undefined ? 1 : v;
   invariant(u64(version) && version > 0);
   if (!supportedVersion(version)) throw updateRequired;
-  if (typeof record["kind"] === "string" && !Object.hasOwn(recordKinds, record["kind"]))
-    throw updateRequired;
-  if (version === 3 && signerKey !== undefined && record["kind"] === "approve_session")
+  const { kind } = record;
+  const scoped = readsScopedSecrets(rulesId);
+  if (typeof kind === "string" && !Object.hasOwn(recordKinds, kind)) throw updateRequired;
+  if (kind === "cancel_secret" && !scoped) throw updateRequired;
+  if (version === 3 && signerKey !== undefined && kind === "approve_session")
     invariant(record["signerKey"] === signerKey);
   invariant(isLogRecord(record, version));
+  invariant(scoped || record.kind !== "issue_secret" || record.expiresAt === undefined);
   return { record, version };
 }
 
@@ -95,6 +112,7 @@ const recordKinds = {
   cancel: true,
   restrict: true,
   issue_secret: true,
+  cancel_secret: true,
   approve_session: true,
   confirm_session: true,
   cancel_session: true,
@@ -114,6 +132,22 @@ export function isLogRecord(x: unknown, version: LogVersion = 1): x is LogRecord
     (isRecord(x) &&
       (isApprovalRecord(x, version) ||
         (version === 3 && isPolicyRecord(x)) ||
-        (x["kind"] === "issue_secret" && only(x, "kind secret") && hex(x["secret"]))))
+        isIssueSecret(x, version) ||
+        (version >= 2 &&
+          x["kind"] === "cancel_secret" &&
+          only(x, "kind secret") &&
+          hex(x["secret"]))))
+  );
+}
+
+/** The scope and the deadline come together, and only from version 2. */
+function isIssueSecret(x: Record<string, unknown>, version: LogVersion): boolean {
+  if (x["kind"] !== "issue_secret" || !hex(x["secret"])) return false;
+  return (
+    only(x, "kind secret") ||
+    (version >= 2 &&
+      only(x, "kind secret permissionsV2 expiresAt") &&
+      isPermissionsV2(x["permissionsV2"]) &&
+      u64(x["expiresAt"]))
   );
 }

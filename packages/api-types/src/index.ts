@@ -32,6 +32,7 @@ export * from "./session.ts";
 export * from "./sync.ts";
 export {
   currentSyncRules,
+  isSyncRulesFrom,
   isSyncRulesInSeries,
   knownSyncRules,
   type SyncRules,

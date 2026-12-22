@@ -58,10 +58,15 @@ export function canonicalPermissionClaims(raw: string | null): string | undefine
 }
 
 export function expandTemplate(template: PermissionTemplate, raw: string | null): PermissionsV2 {
+  return narrowScope({ signKinds: [...templates[template]], crypto: [] }, raw);
+}
+
+/** A client's own request (`perms`) can only take away from the scope the user chose. */
+export function narrowScope(scope: PermissionsV2, raw: string | null): PermissionsV2 {
   const claims = parsePermissionClaims(raw);
-  const kinds: readonly number[] = templates[template];
+  if (!claims.declared) return scope;
   return {
-    signKinds: kinds.filter((kind) => !claims.declared || claims.signKinds.includes(kind)),
-    crypto: [],
+    signKinds: scope.signKinds.filter((kind) => claims.signKinds.includes(kind)),
+    crypto: scope.crypto.filter(({ method }) => claims.crypto.includes(method)),
   };
 }

@@ -1268,6 +1268,12 @@
     if (unblock) startUnblock(row);
   }
 
+  /** 接続のシートで今つながったアプリの詳細へ替える（一覧に載せてから）。 */
+  async function showPaired(client: string): Promise<void> {
+    await reload();
+    await sheets.switchTo("client", { c: clientPrefix(client) });
+  }
+
   function openKind(): string | undefined {
     return sheets.sheet?.kind;
   }
@@ -1576,6 +1582,9 @@
     flow={connectFlow}
     onList={() => {
       sheets.requestClose("close");
+    }}
+    onClient={(client) => {
+      void showPaired(client);
     }}
   />
 {:else if sheets.sheet?.kind === "client" && sheetRow !== undefined}

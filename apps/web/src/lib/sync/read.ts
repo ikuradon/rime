@@ -335,7 +335,11 @@ function openOrdinary(
   try {
     const opened = wasm.openRecord(keys, row.head, members, record);
     try {
-      const { record: plain, version } = readVersionedLogRecord(opened.plaintext, signerKey);
+      const { record: plain, version } = readVersionedLogRecord(
+        opened.plaintext,
+        signerKey,
+        record.header.rules_id,
+      );
       invariant(sameHead(opened.head, head));
       const tags = recordTags(keys, plain);
       invariant(equalTags(tags, record.header.unique_tags));
@@ -495,7 +499,7 @@ function applyCheckpoint(
   wrap: NonNullable<LocalLog["wrap"]>,
   opened: OpenedCheckpoint,
 ): void {
-  const state = readCheckpoint(opened, info.base, signerKey);
+  const state = readCheckpoint(opened, info.base, signerKey, header.rules_id);
   const { requests, approvalRecords } = carriedTagIndex(
     { wasm, key, accountId },
     state,

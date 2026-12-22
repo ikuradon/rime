@@ -37,8 +37,12 @@ import { ApiClient, opId } from "../../../apps/web/src/lib/api/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
-import { sharedClientMetadataWriter } from "../../../apps/web/src/lib/signer/shared-display.ts";
 import type { SharedSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
+import {
+  expandTemplate,
+  templates,
+  type PermissionTemplate,
+} from "../../../apps/web/src/lib/signer/templates.ts";
 import {
   fenceJob,
   loadPairingIdentity,
@@ -54,6 +58,11 @@ import {
   rotationVersion,
 } from "../../../apps/web/src/lib/sync/integration-support.ts";
 import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import type {
+  AppendResult,
+  LogRecord,
+  PermissionSnapshot,
+} from "../../../apps/web/src/lib/sync/types.ts";
 import { decode } from "../../../apps/web/src/lib/sync/wire.ts";
 import {
   createKit,
@@ -160,11 +169,12 @@ function pausedComplete(earlier: ReadonlySet<string>, device = 1) {
   };
   return { paused: paused.promise, resume: wake.resolve, intercept };
 }
-const approveOnce: Approver = (row) =>
-  row.display.method === "connect" ? { action: "once", template: "broad" } : { action: "once" };
-/** Connect with the minimal template (no sign kinds), so every later request waits for a decision. */
-const holdAfterMinimalConnect: Approver = (row) =>
-  row.display.method === "connect" ? { action: "once", template: "minimal" } : "hold";
+const approveOnce: Approver = () => ({ action: "once" });
+/** Every request waits for a decision; `bunkerUri()` then gives the minimal scope (no sign kinds). */
+const holdRequests: Approver = () => "hold";
+const askNothing: Approver = () => {
+  throw new Error("An approval was requested");
+};
 const primaryOnly: Route = (device) => device === 1;
 const everyDevice: Route = () => true;
 
@@ -205,6 +215,8 @@ function notifier(origin: string) {
   );
 }
 
+const secretOf = (uri: string) => required(new URL(uri).searchParams.get("secret"));
+
 describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 2)", () => {
   let fixture: Fixture;
   let d1: Awaited<ReturnType<typeof owner>>;
@@ -235,7 +247,6 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
-  const displays = new Map<string, SharedApprovalRow["display"]>();
   const decided = new Set<string>();
   const clientKeys = new Map<string, Uint8Array>();
   const wire: WireReply[] = [];
@@ -381,7 +392,6 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     // as the page does.
     if (row === undefined || decided.has(`${index}:${job}:${row.fence}`)) return;
     decided.add(`${index}:${job}:${row.fence}`);
-    displays.set(job, row.display);
     const choice = approver(row, index);
     approvals.push({
       device: index,
@@ -470,6 +480,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return fixture.server.signed(d1.key).request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`);
   }
 
+  /** A new URI, with the scope chosen before it exists. It ends the URI made before it. */
+  function bunkerUri(
+    template: PermissionTemplate = approver === holdRequests ? "minimal" : "broad",
+  ): Promise<string> {
+    return page.createBunkerUri(expandTemplate(template, null));
+  }
+
   function bunkerSession(key: Uint8Array, uri: string): Promise<BunkerSigner> {
     return parseBunkerInput(uri).then((pointer) =>
       BunkerSigner.fromBunker(key, required(pointer, "bunker pointer"), {
@@ -483,7 +500,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
 
   async function bunker(key = clientKey(), uri?: string): Promise<BunkerSigner> {
-    const client = await bunkerSession(key, uri ?? (await page.createBunkerUri()));
+    const client = await bunkerSession(key, uri ?? (await bunkerUri()));
     await client.connect();
     return client;
   }
@@ -615,7 +632,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   // ───── connect, get_public_key, ping (#77: js_bunker_connect and js_get_public_key, js_ping) ─────
 
-  test("js_bunker_connect, js_get_public_key and js_ping: connect waits for the shared approval", async () => {
+  test("js_bunker_connect, js_get_public_key and js_ping: a bunker URI connects without an approval", async () => {
     const seen = seenJobs();
     const key = clientKey();
     const client = await bunker(key);
@@ -625,23 +642,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect(client.ping()).resolves.toBeUndefined();
       const [connectJob] = newJobs(seen);
       const job = required(connectJob, "connect job");
-      expect(approvals.filter((entry) => entry.job === job)).toEqual([
-        { device: 1, job, method: "connect", choice: "once" },
-      ]);
-      // L50: without the cutover confirmation the writer stays off.
-      expect(sharedClientMetadataWriter(2)).toBe(false);
-      expect(displays.get(job)).not.toHaveProperty("clientMetadata");
-      // The shared claim path: claim → defer (approval_pending) → approval claim → complete.
+      expect(approvals.filter((entry) => entry.job === job)).toEqual([]);
       const actions = jobPosts(job).map(({ action, step }) => step ?? action);
       expect(actions[0]).toBe("claim");
-      expect(actions).toContain("defer");
+      expect(actions).not.toContain("defer");
       expect(actions.filter((action) => action === "complete")).toEqual(["complete"]);
-      expect(actions.indexOf("defer")).toBeLessThan(actions.lastIndexOf("claim"));
       expect(await jobOutcome(job)).toMatchObject({ state: "completed", session_applied: true });
-      const record = (await current(d1.log)).shared?.choices;
-      expect([...(record?.values() ?? [])].some(({ record: choice }) => choice.jobId === job)).toBe(
-        true,
-      );
       // No `auth_url` (owner decision Q-a) and one response per request ID on the wire.
       expect(repliesTo(key).some(({ result }) => result === "auth_url")).toBe(false);
     } finally {
@@ -658,18 +664,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return required(answers()[0], "answer");
   }
 
-  test("NDK's connect shape gets the same approval and an ack, and never skips the secret", async () => {
+  test("NDK's connect shape gets an ack, and never skips the secret", async () => {
     const key = clientKey();
-    const secret = required(new URL(await page.createBunkerUri()).searchParams.get("secret"));
-    const seen = seenJobs();
+    const secret = required(new URL(await bunkerUri()).searchParams.get("secret"));
     // NDK 3 leaves the signer key out of `connect` and accepts only "ack".
     const login = await rawRequest(key, { method: "connect", params: ["", secret] });
     expect(login).toMatchObject({ result: "ack" });
-    const job = required(newJobs(seen)[0], "connect job");
-    expect(approvals.filter((entry) => entry.job === job)).toEqual([
-      { device: 1, job, method: "connect", choice: "once" },
-    ]);
-    expect((await current(d1.log)).secrets.has(secret)).toBe(false);
+    expect((await current(d1.log)).bunker).toBeUndefined();
     expect(await rawRequest(key, { method: "get_public_key", params: [] })).toMatchObject({
       result: userKey,
     });
@@ -684,8 +685,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const stranger = clientKey();
       for (const [params, error] of [
         [[""], "secret_required"],
-        [["", secret], "secret_used"],
-        [["", "not-issued"], "secret_used"],
+        [["", secret], "secret_invalid"],
+        [["", "not-issued"], "secret_invalid"],
       ] as const) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- one client, one request at a time
         expect(await rawRequest(stranger, { method: "connect", params })).toMatchObject({ error });
@@ -695,6 +696,174 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       approver = approveOnce;
     }
   }, 60_000);
+
+  // ───── t507: the scope is chosen before the URI, and nothing is asked when an app uses it ─────
+
+  const grantsOf = async (key: Uint8Array) =>
+    (await current(d1.log)).permissionsV2?.(getPublicKey(key))?.signKinds;
+
+  test("t507: nostr-tools with its default time limit connects and signs in the scope with no tap; another kind still asks", async () => {
+    const uri = await bunkerUri("basic");
+    const key = clientKey();
+    approver = askNothing;
+    // No `timeout`: the 30 seconds nostr-tools waits when an app sets nothing.
+    const client = BunkerSigner.fromBunker(key, required(await parseBunkerInput(uri)), { pool });
+    try {
+      const seen = seenJobs();
+      await client.connect();
+      expect(verifyEvent({ ...(await client.signEvent(draft("no tap"))) })).toBe(true);
+      const jobs = newJobs(seen);
+      expect(approvals.filter(({ job }) => jobs.includes(job))).toEqual([]);
+      expect(await grantsOf(key)).toEqual([...templates.basic]);
+      expect((await current(d1.log)).pairing?.({ secret: secretOf(uri) })).toMatchObject({
+        client: getPublicKey(key),
+        state: "connected",
+        permissions: { signKinds: [...templates.basic] },
+      });
+
+      approver = approveOnce;
+      const before = approvals.length;
+      await client.signEvent({ ...draft("outside the scope"), kind: 0 });
+      expect(approvals.slice(before)).toMatchObject([{ method: "sign_event", choice: "once" }]);
+    } finally {
+      approver = approveOnce;
+      await client.close();
+    }
+  }, 60_000);
+
+  test("t507: a used, replaced, cancelled, expired or unknown secret gives the app an error and asks nothing", async () => {
+    const used = await bunkerUri("basic");
+    const winner = clientKey();
+    await (await bunker(winner, used)).close();
+    const replaced = await bunkerUri("basic");
+    const cancelled = await bunkerUri("basic");
+    await page.cancelBunkerUri(secretOf(cancelled));
+    approver = askNothing;
+    try {
+      const refuse = async (secret: string) => {
+        const key = clientKey();
+        expect(
+          await rawRequest(key, { method: "connect", params: [signerKey, secret] }),
+        ).toMatchObject({ error: "secret_invalid" });
+        expect((await current(d1.log)).clients.get(getPublicKey(key))).toBeUndefined();
+      };
+      await refuse(secretOf(used));
+      await refuse(secretOf(replaced));
+      await refuse(secretOf(cancelled));
+      await refuse("5e".repeat(32));
+      const expired = opId();
+      // The product always gives 600 seconds; this writes the same record with one second left.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the log's own append, without the fixed life
+      const writer = d1.log as unknown as {
+        append(after: PermissionSnapshot, record: LogRecord): Promise<AppendResult>;
+      };
+      const written = await writer.append(await current(d1.log), {
+        kind: "issue_secret",
+        secret: expired,
+        permissionsV2: expandTemplate("basic", null),
+        expiresAt: fixture.server.signed(d1.key).now() + 1,
+      });
+      expect(written.result).toBe("appended");
+      await delay(2500);
+      await refuse(expired);
+      // The app that is connected keeps its session and its scope.
+      expect(await grantsOf(winner)).toEqual([...templates.basic]);
+    } finally {
+      approver = approveOnce;
+    }
+  }, 90_000);
+
+  test("t507: setting the device's clock ahead after the last answer of the server does not lengthen a new URI", async () => {
+    const real = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockImplementation(() => real() + 30_000);
+      const issued = await d1.log.issueBunkerSecret(
+        await current(d1.log),
+        expandTemplate("basic", null),
+      );
+      expect(issued.result).toBe("appended");
+      const end = required((await current(d1.log)).bunker, "live URI").expiresAt;
+      expect(end - Math.floor(real() / 1000)).toBeLessThanOrEqual(600);
+    } finally {
+      clock.mockRestore();
+    }
+  }, 60_000);
+
+  test("t507: a blocked app is refused a live URI, and the URI stays unused", async () => {
+    const key = clientKey();
+    await (await bunker(key)).close();
+    await append(d1.log, {
+      kind: "restrict",
+      client: getPublicKey(key),
+      effect: { kind: "block" },
+      operationId: opId(),
+    });
+    const secret = secretOf(await bunkerUri());
+    expect(await rawRequest(key, { method: "connect", params: [signerKey, secret] })).toMatchObject(
+      { error: "blocked" },
+    );
+    expect((await current(d1.log)).bunker?.secret).toBe(secret);
+  }, 60_000);
+
+  test("t507: the app's own request can only narrow the scope", async () => {
+    const key = clientKey();
+    const perms = "sign_event:7,sign_event:0,sign_event:30023,nip44_decrypt";
+    const secret = secretOf(await bunkerUri("basic"));
+    expect(
+      await rawRequest(key, { method: "connect", params: [signerKey, secret, perms] }),
+    ).toMatchObject({ result: "ack" });
+    // The device confirms the session in the log just after it answers.
+    await expect
+      .poll(async () => (await current(d1.log)).permissionsV2?.(getPublicKey(key)), {
+        timeout: 15_000,
+      })
+      .toEqual({ signKinds: [7], crypto: [] });
+  }, 60_000);
+
+  test("t507: two apps use one URI at the same moment on two devices: one connects, the other gets an error, a resend repeats the answer", async () => {
+    await ensureBackup();
+    route = everyDevice;
+    approver = askNothing;
+    try {
+      const secret = secretOf(await bunkerUri("basic"));
+      const apps = [clientKey(), clientKey()] as const;
+      const messages = apps.map(() => ({
+        id: opId(),
+        method: "connect",
+        params: [signerKey, secret],
+      }));
+      const answers = (index: number) =>
+        repliesTo(required(apps[index])).filter(({ id }) => id === required(messages[index]).id);
+      await Promise.all(apps.map((key, index) => sendNip46(key, required(messages[index]))));
+      await expect
+        .poll(() => [answers(0).length > 0, answers(1).length > 0], { timeout: 30_000 })
+        .toEqual([true, true]);
+      const results = [answers(0)[0], answers(1)[0]].map((reply) => reply?.result ?? reply?.error);
+      expect(new Set(results)).toEqual(new Set(["ack", "secret_invalid"]));
+      const won = results.indexOf("ack");
+      const winner = required(apps[won]);
+      const clients = (await current(d1.log)).clients;
+      expect(apps.map((key) => clients.get(getPublicKey(key))?.connected === true)).toEqual([
+        won === 0,
+        won === 1,
+      ]);
+
+      const [first] = answers(won);
+      const seen = seenJobs();
+      await sendNip46(winner, required(messages[won]));
+      const again = await nextJob(seen);
+      await expect
+        .poll(async () => (await jobOutcome(again)).response_event_id, { timeout: 15_000 })
+        .toBe(required(first).event);
+      expect(new Set(answers(won).map(({ event }) => event))).toEqual(
+        new Set([required(first).event]),
+      );
+    } finally {
+      approver = approveOnce;
+      route = primaryOnly;
+    }
+  }, 90_000);
 
   test("a request that cannot be read is answered with an error and changes nothing", async () => {
     const key = clientKey();
@@ -744,9 +913,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   test("nostr-tools reconnects with the same client key without approval or a change of grants", async () => {
     const key = clientKey();
-    const uri = await page.createBunkerUri();
+    const uri = await bunkerUri();
     await (await bunker(key, uri)).close();
-    const freshUri = await page.createBunkerUri();
+    const freshUri = await bunkerUri();
     const unusedSecret = required(new URL(freshUri).searchParams.get("secret"));
     const noSecret = new URL(uri);
     noSecret.searchParams.delete("secret");
@@ -771,7 +940,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(await sessions()).toEqual(before);
       const snapshot = await current(d1.log);
       expect(snapshot.clients.get(clientPublic)).toEqual(grants);
-      expect(snapshot.secrets.has(unusedSecret)).toBe(true);
+      expect(snapshot.bunker?.secret).toBe(unusedSecret);
       expect(grants?.connected).toBe(true);
     } finally {
       approver = approveOnce;
@@ -791,7 +960,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     await addDevice(4, other, { id: other.account, userKey: otherA, signerKey: otherB });
     route = (device) => device === 1 || device === 4;
     const key = clientKey();
-    const uri = await page.createBunkerUri();
+    const uri = await bunkerUri();
     const first = await bunker(key, uri);
     const second = BunkerSigner.fromBunker(
       key,
@@ -804,7 +973,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       // The first parameter is only a label: the event is addressed and encrypted to this B.
       await expect(first.sendRequest("connect", [otherB])).resolves.toBe("ack");
       // The same C with B's spent secret, and without a secret, is refused by the other account.
-      await expect(second.connect()).rejects.toThrow("secret_used");
+      await expect(second.connect()).rejects.toThrow("secret_invalid");
       await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
       expect(await otherApi.request<ClientSessionList>("GET", "/v1/sessions")).toEqual({
         sessions: [],
@@ -843,7 +1012,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(independent).toMatchObject({ ...message, pubkey: userKey });
       const job = required(newJobs(seen)[0], "sign job");
       expect(signSteps(job)).toBe(1);
-      // The connect approval used the broad template, which grants kind 1: no second approval.
+      // The broad scope of the URI grants kind 1: no approval.
       expect(approvals.filter((entry) => entry.job === job)).toEqual([]);
       expect((await jobOutcome(job)).user_signature).toBeDefined();
     } finally {
@@ -997,11 +1166,11 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   test("js_logout_denies_next_signature: the log removes the client before the ack, and secrets stay spent", async () => {
     const key = clientKey();
-    const url = await page.createBunkerUri();
+    const url = await bunkerUri();
     const client = await bunker(key, url);
     const pointer = required(await parseBunkerInput(url));
     const duplicate = BunkerSigner.fromBunker(clientKey(), pointer, { pool, timeout: WAIT });
-    await expect(duplicate.connect()).rejects.toThrow("secret_used");
+    await expect(duplicate.connect()).rejects.toThrow("secret_invalid");
     await duplicate.close();
     const clientPublic = getPublicKey(key);
     const seen = seenJobs();
@@ -1020,7 +1189,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
     expect(connectedAtComplete).toBe(false);
     const loggedOut = BunkerSigner.fromBunker(key, pointer, { pool, timeout: WAIT });
-    await expect(loggedOut.connect()).rejects.toThrow("secret_used");
+    await expect(loggedOut.connect()).rejects.toThrow("secret_invalid");
     await expect(loggedOut.signEvent(draft())).rejects.toThrow("not_connected");
     await loggedOut.close();
     const noSecret = { ...pointer, secret: null };
@@ -1100,11 +1269,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     async (label, scenario) => {
       if (scenario === "switch-success") candidates = [fixture.external, "ws://127.0.0.1:1"];
       if (scenario === "switch-failure") candidates = [`${fixture.external}-unavailable`];
-      const { run, key } = rust(label, scenario, [
-        await page.createBunkerUri(),
-        userKey,
-        fixture.external,
-      ]);
+      const { run, key } = rust(label, scenario, [await bunkerUri(), userKey, fixture.external]);
       try {
         expect(await run.done).toBe(true);
         expect(repliesTo(key).some(({ result }) => result === "auth_url")).toBe(false);
@@ -1160,7 +1325,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     send: (id: string) => Promise<void>,
     replies: () => WireReply[],
   ) {
-    approver = holdAfterMinimalConnect;
+    approver = holdRequests;
     try {
       const { job, id, row } = await heldRequest(send);
       // While the approval waits: one current fence, no response on the relay, no `auth_url`, no expiry yet.
@@ -1207,7 +1372,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     "nostr-tools: a pending sign request is answered once after %s, with no early error or auth_url",
     async (decision) => {
       const key = clientKey();
-      approver = holdAfterMinimalConnect;
+      approver = holdRequests;
       const client = await bunker(key);
       try {
         const { reply, job } = await pendingCase(
@@ -1236,9 +1401,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   async function rustConnected(): Promise<Uint8Array> {
     const key = clientKey();
     const previous = approver;
-    approver = holdAfterMinimalConnect;
+    approver = holdRequests;
     try {
-      const uri = new URL(await page.createBunkerUri());
+      const uri = new URL(await bunkerUri());
       const secret = required(uri.searchParams.get("secret"));
       const { run } = rust(
         "rust connect for raw requests",
@@ -1308,7 +1473,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   test("a denial racing the expiry selects one response, and the same request ID gets that response again", async () => {
     const key = clientKey();
-    approver = holdAfterMinimalConnect;
+    approver = holdRequests;
     const client = await bunker(key);
     try {
       const params = [JSON.stringify(draft("deny and expiry race"))];
@@ -1359,7 +1524,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   test("rust-nostr gives up after 60 s; after a once approval the same ID gets the original and a new ID signs under the 5-minute source", async () => {
     const key = await rustConnected();
     const clientPublic = getPublicKey(key);
-    approver = holdAfterMinimalConnect;
+    approver = holdRequests;
     const seen = seenJobs();
     const { run } = rust(
       "rust late approval",
@@ -1496,7 +1661,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     route = everyDevice;
     try {
       const seen = seenJobs();
-      const { run } = rust("rust two devices", "sign", [await page.createBunkerUri(), userKey]);
+      const { run } = rust("rust two devices", "sign", [await bunkerUri(), userKey]);
       expect(await run.done).toBe(true);
       const job = signJob(seen);
       expect(
@@ -1521,7 +1686,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       return post.send();
     };
     const seen = seenJobs();
-    const { run } = rust("rust handoff", "sign", [await page.createBunkerUri(), userKey]);
+    const { run } = rust("rust handoff", "sign", [await bunkerUri(), userKey]);
     void run.done.catch(() => {});
     try {
       const job = await stopped.promise;
@@ -1738,7 +1903,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   test("provisional_connect_cannot_authorize and logout_applies_before_ack", async () => {
     await ensureBackup();
-    const client = await bunkerSession(clientKey(), await page.createBunkerUri());
+    const client = await bunkerSession(clientKey(), await bunkerUri());
     const connecting = pausedComplete(seenJobs());
     let logout = pausedComplete(seenJobs());
     try {

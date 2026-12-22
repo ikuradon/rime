@@ -49,6 +49,24 @@ export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic
   }, name);
 }
 
+/** 版 2 の bunker URI の作り物: 署名器に渡った範囲を読む・URI の様子を決める（`harness-connect.ts`）。 */
+export function harnessBunker(
+  page: Page,
+  name: "bunkerScope" | "bunkerStatus",
+  value?: { kind: "expired" },
+): Promise<unknown> {
+  return page.evaluate(
+    ([hook, input]) => {
+      const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<
+        string,
+        (given: unknown) => unknown
+      >;
+      return hooks[hook]?.(input);
+    },
+    [name, value] as const,
+  );
+}
+
 /** 作り物の接続の送信を終える（`harness-connect.ts`）。 */
 export async function finishConnect(
   page: Page,

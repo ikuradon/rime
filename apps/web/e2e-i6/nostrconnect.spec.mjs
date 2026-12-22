@@ -44,7 +44,8 @@ test("a pasted nostrconnect:// code connects the client, which then gets a signa
   const connecting = client.listen(uri);
   const signer = await stage("approve the code and answer the client", async () => {
     const sheet = await paste(page, uri);
-    await sheet.getByRole("radio", { name: /^基本/u }).check();
+    const scope = sheet.getByRole("group", { name: "つなぐ範囲を選ぶ" });
+    await scope.getByRole("radio", { name: /^基本/u }).check();
     await sheet.getByRole("button", { name: /^つなぐ（基本/u }).click();
     await expect(sheet.getByText("接続の応答を確認しました。", { exact: false })).toBeVisible();
     return connecting;

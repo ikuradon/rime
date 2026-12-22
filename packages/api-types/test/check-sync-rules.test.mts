@@ -222,8 +222,8 @@ void test("CI requires a decision for mutations in the checked-out sync validato
     [reader, "provisional ? 4096 : 32 * 1024", "provisional ? 4095 : 32 * 1024"],
     [
       "apps/web/src/lib/sync/state.ts",
-      "invariant(!state.secrets.has(record.secret));",
-      "invariant(state.secrets.has(record.secret));",
+      "withinScope(effect.permissionsV2, bunker.permissions),",
+      "withinScope(bunker.permissions, effect.permissionsV2),",
     ],
     [
       "apps/web/src/lib/sync/record-tags.ts",

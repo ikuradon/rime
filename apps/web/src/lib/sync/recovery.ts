@@ -1,4 +1,10 @@
-import type { DeviceList, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
+import {
+  currentSyncRules,
+  type DeviceList,
+  type SyncHead,
+  type SyncKeyWraps,
+  type SyncRecords,
+} from "@rime/api-types";
 import type { ResharedPair, ReshareSource } from "../account/reshare.ts";
 import {
   checkpointState,
@@ -129,6 +135,8 @@ export function restore(
     },
     capsule.head,
     signerKey,
+    // A capsule is no log entry: the checkpoint made from it names the current rules.
+    currentSyncRules().rules_id,
     checkpointVersionForProtocol(api.protocol),
   );
 }

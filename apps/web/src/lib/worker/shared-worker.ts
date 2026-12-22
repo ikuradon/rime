@@ -7,10 +7,11 @@ import { sharedChoice } from "../signer/shared-ledger.ts";
 import { NoReply } from "../signer/request.ts";
 import type { PushResult, Signer } from "../signer/index.ts";
 import type { PermissionLog } from "../sync/index.ts";
-import type { PermissionSnapshot } from "../sync/types.ts";
+import type { Pairing, PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
 import { isRecord, protocolMismatchMessage, SyncRulesMismatch } from "../api/error.ts";
+import { clientUrl } from "../ui/client-link.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import {
@@ -29,7 +30,7 @@ import {
   UPDATE_TAG,
   updateNotice,
 } from "./notice.ts";
-import { sharedNoticeBody } from "./notice-body.ts";
+import { pairingNoticeBody, sharedNoticeBody } from "./notice-body.ts";
 import {
   notificationStamp,
   type NoticeReason,
@@ -836,8 +837,11 @@ export class SharedWorker {
         await this.project(session, outcome, undefined, signal);
         if (delivery !== undefined) {
           delivery.fallback = "update";
+          const pairing =
+            outcome.state === "completed" ? await this.pairedElsewhere(session, job) : undefined;
           signal.throwIfAborted();
-          await this.showCommon(job, delivery);
+          if (pairing === undefined) await this.showCommon(job, delivery);
+          else await this.showResult(session, job, pairing, signal, delivery);
         }
         await finalize(log, jobs, job);
       }
@@ -968,10 +972,7 @@ export class SharedWorker {
       const snapshot = await current(session.log);
       const pending = this.pending(snapshot, outcome);
       if (pending === undefined) return;
-      // The tag binds the row to a bunker secret only for the fence this device deferred (docs/ui-sheets.md 4.5).
-      const tag =
-        "connectTag" in result && result.fence === wait.fence ? result.connectTag : undefined;
-      await this.project(session, outcome, undefined, signal, snapshot, tag);
+      await this.project(session, outcome, undefined, signal, snapshot);
       await this.showApproval(session, outcome, signal, delivery);
     } else if (outcome.state !== "open") {
       await this.project(session, outcome, undefined, signal);
@@ -982,16 +983,36 @@ export class SharedWorker {
         outcome.state === "completed" &&
         outcome.response_event_id === result.eventId
       ) {
-        await this.showAutomatic(session, previous.job_id, result, signal, delivery);
+        const { client, display, paired } = result;
+        await this.showResult(
+          session,
+          previous.job_id,
+          paired === undefined || client === undefined
+            ? (details) => sharedNoticeBody(details, true, client, display)
+            : { client, permissions: paired, ...(display === undefined ? {} : { display }) },
+          signal,
+          delivery,
+        );
       }
     }
   }
 
+  /** The app that connected by bunker URI on another device before this push arrived. */
+  private async pairedElsewhere({ log }: SharedSession, job: string): Promise<Pairing | undefined> {
+    try {
+      const pairing = (await current(log)).pairing?.({ jobId: job });
+      return pairing?.state === "connected" ? pairing : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   // oxlint-disable-next-line eslint/max-lines-per-function -- keep the retry lookup with the automatic result
-  private async showAutomatic(
+  private async showResult(
     { account, jobs }: SharedSession,
     job: string,
-    result: Extract<PushResult, { eventId: string }>,
+    /** The body of an automatic result, or a new connection, which the user always gets to know about. */
+    done: ((details: boolean) => string) | Pick<Pairing, "client" | "display" | "permissions">,
     signal: AbortSignal,
     delivery: Delivery,
   ): Promise<void> {
@@ -1000,14 +1021,18 @@ export class SharedWorker {
     delivery.fallback = "update";
     await this.present(tag, async (release) => {
       signal.throwIfAborted();
-      if (!settings.automatic) {
+      const automatic = typeof done === "function";
+      if (automatic && !settings.automatic) {
         await this.showCommon(job, delivery);
         return;
       }
       const spec = jobNotice(account, job, jobs.api.now(), false);
-      spec.options.body = sharedNoticeBody(settings.details, true, result.client, result.display);
+      spec.options.body = automatic
+        ? done(settings.details)
+        : pairingNoticeBody(settings.details, done);
       spec.options.renotify = false;
-      spec.options.data = { url: confirmUrl(account, job, jobs.api.now()), automatic: true };
+      const url = automatic ? confirmUrl(account, job, jobs.api.now()) : clientUrl(done.client);
+      spec.options.data = { url, automatic: true };
       let lookup = await this.jobNotices(tag, job, delivery.instance);
       signal.throwIfAborted();
       if ("reason" in lookup) {
@@ -1049,7 +1074,6 @@ export class SharedWorker {
     acceptedBy: string | undefined,
     signal: AbortSignal,
     snapshot?: PermissionSnapshot,
-    connectTag?: string,
   ): Promise<void> {
     const { account, device } = session;
     const pending = snapshot === undefined ? undefined : this.pending(snapshot, outcome);
@@ -1066,7 +1090,6 @@ export class SharedWorker {
       (row) => {
         projected = row;
       },
-      connectTag,
     );
     if (changed) {
       // `pending` の行は、承認待ちを置いたトランザクションの完了の直後に書く（R1d-2 の保存の時刻）。置いた段階と fence を付ける。

@@ -34,11 +34,6 @@ export interface SharedApprovalRow {
   notificationInstance?: string;
   revision?: number;
   origin?: string;
-  /**
-   * Device-local: `connectSecretTag` of the bunker secret, set only when this device deferred this `connect` job at
-   * this fence (docs/ui-sheets.md 4.5). A row without it is not bound to any connect sheet.
-   */
-  connectTag?: string;
   expiresAt: number;
 }
 
@@ -75,7 +70,6 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     notificationInstance,
     revision,
     origin,
-    connectTag,
   } = value;
   if (
     !hex32(account) ||
@@ -110,7 +104,6 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     ...(typeof notificationInstance === "string" ? { notificationInstance } : {}),
     ...(counter(revision) ? { revision } : {}),
     ...(typeof origin === "string" ? { origin } : {}),
-    ...(hex32(connectTag) && display.method === "connect" ? { connectTag } : {}),
   };
 }
 
@@ -215,8 +208,6 @@ export class SharedMailbox {
     writer?: JobWriter,
     /** Diagnostics only: the row this projection puts (the last one when it is retried). */
     projected?: (row: Pick<SharedApprovalRow, "fence" | "phase">) => void,
-    /** Only from the defer of this fence on this device; kept while the row stays the same. */
-    connectTag?: string,
   ): Promise<boolean> {
     const ids = { account, device, job: outcome.job_id };
     const ref = writer === undefined ? undefined : jobDevice(writer);
@@ -228,7 +219,6 @@ export class SharedMailbox {
     const apply = (expected: SharedApprovalRow | undefined) =>
       this.update(
         ids,
-        // oxlint-disable-next-line eslint/max-lines-per-function -- every kept field of the same form is decided here
         (old) => {
           if (JSON.stringify(old) !== JSON.stringify(expected)) {
             concurrentlyChanged = true;
@@ -248,10 +238,6 @@ export class SharedMailbox {
             (acceptedBy === undefined || old.phase === "accepted")
           )
             return acceptedBy === undefined ? false : intentOnly;
-          const tag =
-            pending.display.method === "connect"
-              ? (connectTag ?? (same ? old?.connectTag : undefined))
-              : undefined;
           const next: SharedApprovalRow = {
             ...ids,
             fence: wait.fence,
@@ -275,7 +261,6 @@ export class SharedMailbox {
             ...(acceptedBy === undefined && same && old?.selection !== undefined
               ? { selection: old.selection }
               : {}),
-            ...(tag === undefined ? {} : { connectTag: tag }),
             expiresAt: Date.now() + 48 * 60 * 60 * 1000,
           };
           reportProjected(projected, next);
