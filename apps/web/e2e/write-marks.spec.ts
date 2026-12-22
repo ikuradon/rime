@@ -10,7 +10,7 @@ const HOLDER_STORES = "meta+device_keys";
 const WAITING_STORES = "meta+ops";
 /** 保持する画面が止まる時間。診断を読み終えるまで足りる長さで、試験の終わりに閉じられる。 */
 const FREEZE_MS = 20_000;
-/** service worker が書き込みを持つ時間。待つ側が停止を見て、診断を読み終えるまで足りる。 */
+/** service worker が書き込みを持つ時間。待った書き込みが停止を見て、診断を読み終えるまで足りる。 */
 const HOLD_MS = 10_000;
 
 async function openApp(context: BrowserContext): Promise<Page> {
@@ -129,16 +129,16 @@ test("始まって終わらない書き込みを持つ画面を、第三の画�
     .toContain(`stores=${HOLDER_STORES}`);
 });
 
-test("service worker が持つ始まった書き込みは、サービスワーカーと名指しする", async ({
+test("service worker が持つ始まった書き込みは、待った SW 自身の記録でサービスワーカーと名指しする", async ({
   context,
 }) => {
   test.setTimeout(90_000);
-  const waiter = await openApp(context);
   const reader = await openApp(context);
   await expect.poll(() => context.serviceWorkers().length).toBeGreaterThan(0);
   const [worker] = context.serviceWorkers();
-  await waiter.waitForFunction(() => navigator.serviceWorker.controller !== null);
-  // SW の中で、始めた readwrite を `HOLD_MS` の間だけ持ち続ける。
+  await reader.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  // SW の中で、始めた readwrite を `HOLD_MS` の間だけ持ち続け、その後ろに SW の readwrite をもう一つ並べる。
+  // 画面の書き込みは待たないので、この停止を記録できるのは SW だけ。
   await worker?.evaluate(
     (ms) =>
       new Promise<void>((resolve, reject) => {
@@ -149,11 +149,17 @@ test("service worker が持つ始まった書き込みは、サービスワー�
         open.addEventListener("success", () => {
           const tx = open.result.transaction(["meta", "device_keys"], "readwrite");
           const until = Date.now() + ms;
+          let queued = false;
           const next = (): void => {
             tx.objectStore("meta")
               .get("t511")
               .addEventListener("success", () => {
-                resolve();
+                if (!queued) {
+                  queued = true;
+                  const waiting = open.result.transaction(["meta", "ops"], "readwrite");
+                  waiting.objectStore("meta").get("t511");
+                  resolve();
+                }
                 if (Date.now() < until) next();
               });
           };
@@ -162,7 +168,6 @@ test("service worker が持つ始まった書き込みは、サービスワー�
       }),
     HOLD_MS,
   );
-  await queue(waiter);
   await reader.goto("/diagnostics");
 
   await expect
@@ -171,4 +176,5 @@ test("service worker が持つ始まった書き込みは、サービスワー�
   const recorded = await readHolder(reader);
   expect(recorded).toContain("サービスワーカー");
   expect(recorded).not.toContain(WAITING_STORES);
+  expect(await records(reader)).toMatch(/ write-snapshot [^\n]* run=/u);
 });
