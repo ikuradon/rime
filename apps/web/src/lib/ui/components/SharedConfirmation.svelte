@@ -476,7 +476,7 @@
         </p>
       </div>
     {/if}
-    {#if isDecryption(row.display.method)}
+    {#if isDecryption(row.display.method) && row.display.recipient !== "self"}
       <p class="muted small" data-testid="dm-hint">
         DM は、相手ごとに確認します。信頼する DM のアプリなら、<a
           href={resolve(clientUrl(row.client))}

@@ -281,6 +281,18 @@ test("encrypting data addressed to me needs no strong warning", async () => {
   expect(screen.queryByRole("checkbox")).toBeNull();
 });
 
+test.each([
+  ["other", 1],
+  ["self", 0],
+] as const)(
+  "t508: the way to DM reading is offered for another person's message only (%s)",
+  async (recipient, hints) => {
+    await setup(crypto("nip44_decrypt", recipient));
+    await button("今回だけ");
+    expect(screen.queryAllByTestId("dm-hint")).toHaveLength(hints);
+  },
+);
+
 // ───── 常に確認する種類 ─────
 
 test("always-confirm kinds offer no 今後自動 and list the kinds that are always confirmed", async () => {

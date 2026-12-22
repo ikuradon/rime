@@ -52,7 +52,8 @@ export function parsePermissionClaims(raw: string | null) {
       if (isCryptoMethod(method) && argument === undefined) crypto.add(method);
     }
   }
-  // 種類を書かない `sign_event` は、署名の種類の指定が無いのと同じ。種類を書いた項目があれば、そちらで絞る。
+  // 種類を書かない `sign_event` は、署名の種類の指定が無いのと同じ。知っている種類を書いた項目があれば、そちらで絞る。
+  // 知らない種類の項目は、書かれていないものとして扱う（`sign_event` と並んでいても、指定なしのまま）。
   return {
     declared,
     signKinds: [...signKinds],
