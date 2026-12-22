@@ -25,7 +25,7 @@ export interface NoticePreview {
 }
 
 export function noticePreview(details: boolean, automatic: boolean): NoticePreview {
-  const body = sharedNoticeBody(details, automatic, EXAMPLE_CLIENT, {
+  const body = sharedNoticeBody(details, automatic ? "automatic" : "approval", EXAMPLE_CLIENT, {
     appName: "Example Notes",
     method: "sign_event",
     eventKind: 7,

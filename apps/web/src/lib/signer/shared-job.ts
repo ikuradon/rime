@@ -13,7 +13,7 @@ import {
   withConversation,
   type ConversationContext,
 } from "./conversation.ts";
-import type { PushResult, SignerOptions } from "./index.ts";
+import type { OnAsking, PushResult, SignerOptions } from "./index.ts";
 import { consistentClaim, hex32, isApiError } from "./jobs.ts";
 import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
 import { perform, type Answer } from "./methods.ts";
@@ -50,6 +50,7 @@ export async function handleSharedJob(
   options: SignerOptions,
   context: ConversationContext,
   outcome: JobOutcome,
+  asking?: OnAsking,
 ): Promise<PushResult> {
   const { jobs } = context;
   const id = outcome.job_id;
@@ -83,7 +84,7 @@ export async function handleSharedJob(
       lease = claim.lease;
     }
     if (jobs.api.now() >= lease.expires_at) throw new NoReply();
-    return await inbound(options, context, claim, outcome);
+    return await inbound(options, context, claim, outcome, asking);
   } catch (error) {
     if (lease !== undefined && !isApiError(error, "job_closed")) await jobs.release(id, lease);
     if (
@@ -119,6 +120,7 @@ interface Inbound {
   paramsHash: string;
   display: ApprovalDisplay;
   request?: Nip46Request;
+  asking?: OnAsking;
 }
 
 function inbound(
@@ -126,6 +128,7 @@ function inbound(
   context: ConversationContext,
   job: JobClaim,
   outcome: JobOutcome,
+  asking?: OnAsking,
 ) {
   const event = verifiedRequest(options.wasm, options.signerKey, job);
   return withConversation(context, job, event.pubkey, async (share, key) => {
@@ -150,6 +153,7 @@ function inbound(
       paramsHash,
       display,
       ...(request === undefined ? {} : { request }),
+      ...(asking === undefined ? {} : { asking }),
     };
     const binding = await bindSharedRequest(context.jobs, job.job_id, job.lease, decoded.binding);
     if (binding.ownerJobId !== job.job_id)
@@ -553,6 +557,9 @@ function grant(request: Nip46Request): Pick<DecisionRecord, "effect"> {
   throw new NoReply();
 }
 
+const refusals = ["lease_lost", "job_closed", "not_found", "forbidden"] as const;
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- the wait in the log, its announcement and the server step stay in order
 async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<PushResult> {
   const {
     context,
@@ -582,6 +589,7 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     validUntilMax: outcome.approval === undefined ? job.deadline + 3600 : job.deadline,
   });
   if (!recorded) throw new NoReply();
+  input.asking?.({ fence: job.lease.fence, client: identity.client, display });
   try {
     const { approval } = await context.jobs.step(
       job.job_id,
@@ -596,7 +604,11 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     if (approval.fence !== job.lease.fence) throw new NoReply();
   } catch (error) {
     const observed = await context.jobs.outcome(job.job_id);
-    if (observed.approval?.fence !== job.lease.fence) throw error;
+    if (observed.approval?.fence !== job.lease.fence) {
+      // A reply that was only lost or late may still follow a recorded wait, so only a clear refusal ends it.
+      if (refusals.some((code) => isApiError(error, code))) input.asking?.();
+      throw error;
+    }
   }
   notify(input.options, "deferred", job.job_id);
   return { kind: "deferred" };
@@ -627,6 +639,8 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   let snapshot = await current(log);
   let response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
   notify(input.options, "signed", job.job_id);
+  const outcome = () =>
+    "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error";
   const recordHistory = () =>
     appendApproval(log, snapshot, {
       kind: "job_history",
@@ -640,7 +654,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
           ? { ...display, summary: requestExpiredNotice }
           : display,
       mode: record.approvalSource === undefined ? "automatic" : "manual",
-      result: "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error",
+      result: outcome(),
     });
   await recordHistory();
   const latest = await auth();
@@ -661,6 +675,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     client: identity.client,
     display,
     automatic: record.approvalSource === undefined && !reconnect,
+    result: outcome(),
     ...("result" in answer && record.effect?.kind === "connect" && "permissionsV2" in record.effect
       ? { paired: record.effect.permissionsV2 }
       : {}),

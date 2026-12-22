@@ -1619,7 +1619,7 @@ async fn shared_follower_of_owner_without_response_closes_without_response() {
 }
 
 #[tokio::test]
-async fn shared_first_defer_records_one_announcement_per_subscription() {
+async fn shared_first_defer_announces_once_to_every_other_device() {
   let f = shared_fixture(300).await;
   let (second, _, _) = f.second_device().await;
   for key in [f.device_id(), key_id(&second).to_bytes()] {
@@ -1637,17 +1637,26 @@ async fn shared_first_defer_records_one_announcement_per_subscription() {
     rusqlite::params![id, NOW], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
   ).unwrap()
   };
-  assert_eq!(counts(), (2, 0));
+  assert_eq!(counts(), (1, 0));
+  let announced: Vec<u8> = f
+    .main()
+    .query_row(
+      "SELECT device_key FROM job_approval_pushes WHERE job_id = ?1",
+      [id],
+      |row| row.get(0),
+    )
+    .unwrap();
+  assert_eq!(announced, key_id(&second).to_bytes());
   f.main()
     .execute(
       "UPDATE job_approval_pushes SET next_attempt_at = ?1 WHERE device_key = ?2",
-      rusqlite::params![NOW + 5, f.device_id()],
+      rusqlite::params![NOW + 5, key_id(&second).to_bytes()],
     )
     .unwrap();
   let resumed: JobClaim = ok(&f.job_post(id, "claim", &claim_for(&approval)).await);
   ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&resumed, 7, 8)).await);
   wait(&f, id, &resumed).await;
-  assert_eq!(counts(), (2, 1));
+  assert_eq!(counts(), (1, 1));
   f.files.clock.set(approval.deadline);
   f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
   assert_eq!(counts(), (0, 0));

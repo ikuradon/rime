@@ -309,11 +309,12 @@ impl Store {
         params![job.id, lease.id, job.fence, lease.device, now, body_hash, serde_json::to_vec(&event)?],
       )?;
       if first {
+        // The device that asked shows the approval within this push. Another push would add a second notice there.
         tx.execute(
           "INSERT INTO job_approval_pushes
            SELECT ?1, d.device_key, s.version, ?4 FROM devices d
            JOIN push_subscriptions s USING (device_key)
-           WHERE d.account_id = ?2 AND d.state = 'active'
+           WHERE d.account_id = ?2 AND d.state = 'active' AND d.device_key <> ?5
              AND NOT EXISTS (SELECT 1 FROM main.tombstones t
                WHERE t.device_key = d.device_key AND t.pair_id = X'')
              AND EXISTS (SELECT 1 FROM enrollments e WHERE e.account_id = ?2
@@ -323,7 +324,7 @@ impl Store {
                WHERE e.account_id = ?2 AND e.recipient = d.device_key AND e.phase = 'active'
                AND e.purpose = 'signer' AND k.public_key = ?3
                AND (e.interrupted_counterpart_expires_at IS NULL OR e.interrupted_counterpart_expires_at > ?4))",
-          params![job.id, job.account, job.signer, now],
+          params![job.id, job.account, job.signer, now, lease.device],
         )?;
       }
       drop_rounds(&tx, &lease.id)?;

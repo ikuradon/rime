@@ -19,7 +19,9 @@
     listenForSharedChanges,
     matchesApproval,
     requestArrivedAt,
+    wakeApproval,
   } from "../shared-navigation.ts";
+  import { isApiError } from "../../signer/jobs.ts";
   import {
     isOutcomeUnavailable,
     OUTCOME_UNAVAILABLE_NOTICE,
@@ -54,6 +56,8 @@
 
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
+  // The server does not know the request in the link (or it belongs to someone else).
+  let unknown = $state(false);
   let phase = $state<"waiting" | "completed" | "expired_with_response" | "closed">("waiting");
   // completed のときの中身。undefined は「まだ確認できていない」。
   let result = $state<EndResult>();
@@ -161,6 +165,7 @@
     const ids = { account: account.accountId, device: account.key.publicKey, job };
     const mailbox = new SharedMailbox(account.rt.db);
     const signal = new AbortController();
+    let started = false;
     let running = false;
     let again = false;
     let suppressed = 0;
@@ -196,6 +201,12 @@
           decisions.confirmed(token);
           return;
         }
+        unknown = false;
+        // Opened before any device took the request: start it here once instead of waiting for the server's next push.
+        if (!started && outcome.state === "open" && outcome.lease_expires_at === undefined) {
+          started = true;
+          void wakeApproval({ type: "approval.resume", account: ids.account, job: ids.job });
+        }
         const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
           settleOnStall("mailbox-read", (read) => mailbox.read(ids, read), signal.signal),
         );
@@ -216,6 +227,7 @@
         delay = 5000;
       } catch (error) {
         if (isStorageStalled(error) && !signal.signal.aborted) readStalled = true;
+        unknown = isApiError(error, "not_found") || isApiError(error, "forbidden");
         delay = Math.min(delay + 5000, 15000);
         if (!signal.signal.aborted) row = undefined;
       } finally {
@@ -344,17 +356,26 @@
 <h1>{view?.title ?? "要求の確認"}</h1>
 {#if phase === "completed" && result === "signature_expired"}
   <p class="warning" role="status">{requestExpiredNotice}</p>
+{:else if phase === "completed" && (result === "automatic" || result === "refused")}
+  <p class="notice" role="status">
+    {result === "automatic"
+      ? "Rime が保存済みの許可で自動処理しました"
+      : "Rime が自動で断りました。アプリにはエラーを返しました"}
+  </p>
 {:else if phase === "completed"}
-  <section class="card">
-    <Steps
-      label="判断の進み具合"
-      steps={[
-        { title: "選びました", detail: "判断が確定しています。", state: "done" },
-        { title: "受け付けました", detail: "判断が確定しました。", state: "done" },
-        { title: "完了", detail: "アプリへの応答を、サーバが確かめました。", state: "done" },
-      ]}
-    />
-  </section>
+  <!-- 失敗は、誰にも聞かずに処理した依頼でも起きる。 -->
+  {#if result !== "failed"}
+    <section class="card">
+      <Steps
+        label="判断の進み具合"
+        steps={[
+          { title: "選びました", detail: "判断が確定しています。", state: "done" },
+          { title: "受け付けました", detail: "判断が確定しました。", state: "done" },
+          { title: "完了", detail: "アプリへの応答を、サーバが確かめました。", state: "done" },
+        ]}
+      />
+    </section>
+  {/if}
   {#if result === "approved"}
     <p class="success" role="status">承認しました</p>
   {:else if result === "denied"}
@@ -369,6 +390,10 @@
   <p>依頼元のアプリから送り直してください。</p>
 {:else if phase === "closed"}
   <p class="notice" role="status">終了しました</p>
+{:else if unknown}
+  <p class="notice" role="status">
+    この要求は見つかりません。終わってから時間がたったか、このアカウントの要求ではありません。
+  </p>
 {:else if row === undefined || view === undefined}
   <p role="status">要求の状態を確認しています。</p>
 {:else}
