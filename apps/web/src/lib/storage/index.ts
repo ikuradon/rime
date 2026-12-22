@@ -39,6 +39,7 @@ export {
   isCurrentDeviceRevoked,
   type CurrentDeviceRef,
 } from "./current-device.ts";
+export { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "./recovery-followup.ts";
 export { withJobWriter, fenceJob, type JobWriter } from "./job-writer.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {

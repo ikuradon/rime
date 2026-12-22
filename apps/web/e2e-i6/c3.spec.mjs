@@ -43,10 +43,9 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     await expect
       .poll(() => server.membership().find(({ key }) => key === paired.key)?.state)
       .toBe("revoked");
-    const denied = server.revokedChecks();
     const { request, job } = await requestSignature(server, client, "C3 revoked device");
     await second.deliver(job);
-    await expect.poll(() => server.revokedChecks() > denied).toBe(true);
+    await expect.poll(() => server.refusals(paired.key, job.job)).toBeGreaterThan(0);
     // Allow the worker to finish processing the Push and any Relay reply to arrive.
     await delay(1_000);
     expect(server.latest(client.key).state).toBe("queued");

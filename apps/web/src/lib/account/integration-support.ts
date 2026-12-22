@@ -259,7 +259,9 @@ export async function launchDeviceServer(
       | "RIME_RELAY_URL"
       | "RIME_RELAY_DEV_LOOPBACK_CA_FILE"
       | "RIME_RELAY_ALLOW"
-      | "RIME_PUSH_DEV_LOOPBACK_CA_FILE",
+      | "RIME_PUSH_DEV_LOOPBACK_CA_FILE"
+      | "LD_PRELOAD"
+      | "SLOW_SYNC_FILE",
       string
     >
   > & { RIME_JOB_PROTOCOL?: "legacy" | "shared" | undefined } = {},
