@@ -86,7 +86,6 @@ function ndkSession(signer: NDKNip46Signer, ndk: NDK): Session {
     async sign(draft) {
       const event = new NDKEvent(ndk, draft);
       await event.sign(signer);
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- NDK's raw event is the NIP-01 event
       return event.rawEvent();
     },
     nip04: crypto("nip04"),
@@ -150,7 +149,8 @@ const libraries: Library[] = [
     async bunker(uri) {
       const { relays, signerPubkey, connectSecret } = Nip46Broker.parseBunkerUrl(uri);
       const broker = new Nip46Broker({ relays, signerPubkey, clientSecret: makeSecret() });
-      await broker.connect(connectSecret);
+      const result = await broker.connect(connectSecret);
+      if (result !== "ack") throw new Error("welshman connect was not acknowledged");
       return welshmanSession(broker);
     },
     async nostrconnect(relay) {
@@ -366,16 +366,25 @@ describe.skipIf(!e2eEnabled)("real client libraries on default settings", () => 
     const peer = generateSecretKey();
     const peerKey = getPublicKey(peer);
     const conversation = nip44.utils.getConversationKey(peer, userKey);
-    const sent = await answered("nip04_encrypt", session.nip04.encrypt(peerKey, "送る"));
+    /** A DM method is not covered by the connect approval, so the user is asked for it. */
+    async function approved(method: string, work: () => Promise<string>): Promise<string> {
+      asked.length = 0;
+      const answer = await answered(method, work());
+      expect(asked).toEqual([method]);
+      return answer;
+    }
+    const sent = await approved("nip04_encrypt", () => session.nip04.encrypt(peerKey, "送る"));
     expect(nip04.decrypt(peer, userKey, sent)).toBe("送る");
     const received = nip04.encrypt(peer, userKey, "受ける");
-    expect(await answered("nip04_decrypt", session.nip04.decrypt(peerKey, received))).toBe(
+    expect(await approved("nip04_decrypt", () => session.nip04.decrypt(peerKey, received))).toBe(
       "受ける",
     );
-    const sealed = await answered("nip44_encrypt", session.nip44.encrypt(peerKey, "送る"));
+    const sealed = await approved("nip44_encrypt", () => session.nip44.encrypt(peerKey, "送る"));
     expect(nip44.decrypt(sealed, conversation)).toBe("送る");
     const opened = nip44.encrypt("受ける", conversation);
-    expect(await answered("nip44_decrypt", session.nip44.decrypt(peerKey, opened))).toBe("受ける");
+    expect(await approved("nip44_decrypt", () => session.nip44.decrypt(peerKey, opened))).toBe(
+      "受ける",
+    );
   }
 
   test.each(libraries)(
