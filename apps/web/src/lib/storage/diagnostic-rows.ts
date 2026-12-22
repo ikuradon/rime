@@ -27,6 +27,7 @@ const KEPT_EVENTS: ReadonlySet<Diagnostic["event"]> = new Set([
   "write-snapshot",
   "write-started",
   "write-queued",
+  "write-waited",
 ]);
 const KEPT_ENDINGS = ["-failed", "-timeout", "-rejected"] as const;
 

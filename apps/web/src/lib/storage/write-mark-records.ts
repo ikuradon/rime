@@ -6,7 +6,7 @@
 import { diagnosticUuid } from "./diagnostic-fields.ts";
 import { STORES } from "./schema.ts";
 
-/** A readwrite that has not started this long is marked as waiting. */
+/** A readwrite that has not started this long is shown as waiting (its mark is taken when it is asked for). */
 export const WAITING_MS = 2000;
 /** A started write this old that has not ended is a holder even when nothing waits behind it. */
 export const HOLDER_MS = 3000;
@@ -72,7 +72,15 @@ export function markFrom(name: string, clientId?: string): WriteMark | undefined
   };
 }
 
-/** The marks every context of this origin holds now, oldest first. */
+/** Which write a mark is for: its context and its number there. */
+function writeOf(name: string): string {
+  return name.split(":").slice(2, 5).join(":");
+}
+
+/**
+ * The marks every context of this origin holds now, oldest first. A context that stopped while its write started
+ * holds both marks of that write: only `started` is listed.
+ */
 export async function loadWriteMarks(): Promise<WriteMark[]> {
   const locks = globalThis.navigator?.locks;
   if (locks === undefined) return [];
@@ -84,17 +92,27 @@ export async function loadWriteMarks(): Promise<WriteMark[]> {
   });
   try {
     const { held = [] } = await Promise.race([locks.query(), late]);
-    return held
-      .flatMap(({ name, clientId }) => markFrom(name ?? "", clientId) ?? [])
+    const marks = held.flatMap(({ name = "", clientId }) => {
+      const mark = markFrom(name, clientId);
+      return mark === undefined ? [] : [{ mark, write: writeOf(name) }];
+    });
+    const started = new Set(
+      marks.filter(({ mark }) => mark.state === "started").map(({ write }) => write),
+    );
+    return marks
+      .filter(({ mark, write }) => mark.state === "started" || !started.has(write))
+      .map(({ mark }) => mark)
       .toSorted((a, b) => a.since - b.since);
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Who holds (started, and old or with a write waiting) and who waits. */
+/** Who holds (started, and old or with a write waiting) and who has waited long enough to be listed. */
 export function sortWriteMarks(marks: readonly WriteMark[], now: number) {
-  const waiting = marks.filter((mark) => mark.state === "waiting");
+  const waiting = marks.filter(
+    (mark) => mark.state === "waiting" && now - mark.since >= WAITING_MS,
+  );
   const holders = marks.filter(
     (mark) => mark.state === "started" && (waiting.length > 0 || now - mark.since >= HOLDER_MS),
   );

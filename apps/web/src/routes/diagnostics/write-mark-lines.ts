@@ -22,11 +22,19 @@ interface Shown {
   build: string | undefined;
 }
 
-/** The last time the context itself wrote a diagnostics row. */
+/**
+ * The latest time a row shows its writer was running. A `sw-event-held` row keeps the start of the hold in `at` and is
+ * rewritten with its age; a folded row keeps its first `at` and has the last one in `lastAt`.
+ */
+function shownRunning({ event, at, durationMs, lastAt }: Diagnostic): number {
+  return event === "sw-event-held" ? at + (durationMs ?? 0) : (lastAt ?? at);
+}
+
+/** The last time the rows that are left show the context running: a lower bound. */
 function lastRow(rows: readonly Diagnostic[], instance: string | undefined): number | undefined {
   if (instance === undefined) return undefined;
   const times = rows.filter((row) => row.doc === instance || row.run === instance);
-  return times.length === 0 ? undefined : Math.max(...times.map((row) => row.at));
+  return times.length === 0 ? undefined : Math.max(...times.map((row) => shownRunning(row)));
 }
 
 /** `at`: when the marks were read, now or at the time of the recorded stall. */
@@ -39,9 +47,15 @@ function markLines(mark: Shown, at: number, rows: readonly Diagnostic[]): string
     `  ${name} label=${mark.label ?? "-"} stores=${mark.stores ?? "-"}`,
     `    開始 ${since === undefined ? "-" : iso(since)}（経過 ${age}）`,
     `    id=${mark.instance ?? "-"} 版=${buildLabel(mark.build)}`,
-    `    この文脈が最後に記録を書いた時刻 ${seen === undefined ? "不明" : iso(seen)}`,
+    `    残っている記録で確かめられる最後の時刻 ${seen === undefined ? "なし" : iso(seen)}（これより後も動いていた可能性があります）`,
   ];
 }
+
+/** Why an empty holder list does not say that nobody holds. */
+const BLIND_SPOTS = [
+  "  持ち主がいないとは限りません。待っているものが、止まったままデータベースを持っていることがあります。",
+  "  書き込みを頼んだ直後に止まったものと、この版より前の画面・サービスワーカーは出ません。",
+];
 
 function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now: number) {
   const { holders, waiting } = sortWriteMarks(marks, now);
@@ -56,6 +70,9 @@ function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now
           ),
         ];
   return [
+    ...(holders.length === 0 && waiting.length > 0
+      ? ["", "今、始まって終わっていない書き込みは見えません", ...BLIND_SPOTS]
+      : []),
     ...block("今、保存を持っているもの（始まって終わっていない書き込み）", holders),
     ...block("今、待っている書き込み（始まっていない）", waiting),
   ];
@@ -78,6 +95,20 @@ function recordedMark(row: Diagnostic): Shown {
   return { context: holder, instance: holderId, label, stores, since, build };
 }
 
+function outcomeOf(snapshot: Diagnostic, rows: readonly Diagnostic[]): Diagnostic | undefined {
+  return rows.findLast((row) => row.event === "write-waited" && row.attempt === snapshot.attempt);
+}
+
+/** How the write that saw the stall left the queue. */
+function outcomeLines(outcome: Diagnostic | undefined, queued: boolean): string[] {
+  if (outcome === undefined)
+    return queued ? ["  待っていた書き込みがその後どうなったかの記録はありません"] : [];
+  const seconds = Math.round((outcome.durationMs ?? 0) / 1000);
+  return outcome.result === "ok"
+    ? [`  この停止を記録した書き込みは ${seconds} 秒待って始まりました`]
+    : [`  この停止を記録した書き込みは、始まらないまま ${seconds} 秒で中止されました`];
+}
+
 function snapshotLines(snapshot: Diagnostic, rows: readonly Diagnostic[]): string[] {
   const of = (event: Diagnostic["event"]): string[] =>
     rows
@@ -92,20 +123,35 @@ function snapshotLines(snapshot: Diagnostic, rows: readonly Diagnostic[]): strin
   return [
     "",
     `保存の停止の記録 ${iso(snapshot.at)}`,
+    ...outcomeLines(outcomeOf(snapshot, rows), queued.length > 0),
     ...(started.length === 0
-      ? [none]
+      ? [none, ...BLIND_SPOTS]
       : ["保存を持っていたもの（始まって終わっていない書き込み）", ...started]),
     ...(queued.length === 0 ? [] : ["待っていた書き込み（始まっていない）", ...queued]),
   ];
 }
 
-/** The newest recorded stall, and before it the newest one with a holder if that is another. */
+/** How long a recorded stall lasted. Unless its write is known to have started, it has no end. */
+function stallLength(snapshot: Diagnostic, rows: readonly Diagnostic[]): number {
+  const outcome = outcomeOf(snapshot, rows);
+  return outcome?.result === "ok" ? (outcome.durationMs ?? 0) : Number.POSITIVE_INFINITY;
+}
+
+/** The longer stall; of two as long, the one with a holder, then the newer. */
+function longer(a: Diagnostic, b: Diagnostic, rows: readonly Diagnostic[]): Diagnostic {
+  const [first, second] = [stallLength(a, rows), stallLength(b, rows)];
+  if (first !== second) return first > second ? a : b;
+  return (a.count ?? 0) > 0 && (b.count ?? 0) === 0 ? a : b;
+}
+
+/** The longest recorded stall, and after it the newest one if that is another. */
 function recordedLines(rows: readonly Diagnostic[]): string[] {
   const snapshots = rows.filter((row) => row.event === "write-snapshot");
   const newest = snapshots.at(-1);
   if (newest === undefined) return [];
-  const held = snapshots.findLast((row) => (row.count ?? 0) > 0);
-  const shown = held === undefined || held === newest ? [newest] : [held, newest];
+  let longest = newest;
+  for (const snapshot of snapshots.toReversed()) longest = longer(snapshot, longest, rows);
+  const shown = longest === newest ? [newest] : [longest, newest];
   return shown.flatMap((snapshot) => snapshotLines(snapshot, rows));
 }
 

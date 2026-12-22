@@ -3,15 +3,16 @@
  * after a stall the question is which context had a readwrite that **started** and never ended.
  *
  * Every context (page, service worker) marks its main-database readwrites with Web Locks (`write-mark-records.ts`):
+ * - `waiting`: from the moment the write is asked for until it starts or ends. A context that stops while its write is
+ *   queued may later hold the database (the database starts it), and this mark is all it leaves.
  * - `started`: from the transaction's first success (a queued one does not count) to its `complete` or `abort`.
- * - `waiting`: a readwrite that has not started `WAITING_MS` after it was asked for, until it starts or ends. Taking
- *   this mark is also how a context sees a stall: it then records all marks (`write-snapshot.ts`).
+ * A write not started after `WAITING_MS` is how a context sees a stall: it then records all marks
+ * (`write-snapshot.ts`), and later how long it had waited.
  *
  * A mark writes nothing and no other lock request can wait for it: its name is used once.
  *
- * What it cannot see: a page that stops inside the very task of its first success (the request has not left it; a
- * wider window in Chromium, also for a service worker); a stall that no running context sees; a queued transaction the
- * database starts for a context that is already stopped (it stays `waiting`).
+ * What it cannot see: a context that stops inside the very task that asked for the write (the request has not left it);
+ * a stall that no running context sees; a context that runs an older build.
  *
  * It only listens to `IDBDatabase.prototype.transaction` (outside the census): it makes no caller wait and swallows its
  * own failures. Values are code names, store names, times and random IDs. Outside the sync-rules validation closure.
@@ -21,7 +22,7 @@ import type { Connection } from "./connection.ts";
 import { DB_NAME } from "./schema.ts";
 import { transactionCensus, type TransactionCensus } from "./transaction-census.ts";
 import { markName, WAITING_MS, type WriteMark } from "./write-mark-records.ts";
-import { writeSnapshot } from "./write-snapshot.ts";
+import { writeSnapshot, type Stalled } from "./write-snapshot.ts";
 
 export type MarkContext = WriteMark["context"];
 
@@ -29,23 +30,21 @@ export type MarkContext = WriteMark["context"];
  * Hold the lock `name` from when it is granted until the returned function is called. It never throws: a listener of
  * a transaction that throws aborts the transaction.
  */
-function holdLock(locks: LockManager, name: string, granted?: () => void): () => void {
+function holdLock(locks: LockManager, name: string): () => void {
   const { promise, resolve } = Promise.withResolvers<void>();
   try {
-    locks
-      .request(name, () => {
-        granted?.();
-        return promise;
-      })
-      .catch(() => {});
+    locks.request(name, () => promise).catch(() => {});
   } catch {
     // Diagnostics only.
   }
   return resolve;
 }
 
-/** Marks the readwrites given to it: `waiting` if they do not start in time, `started` once they do. */
-function marker(locks: LockManager, context: MarkContext, instance: string, stalled: () => void) {
+/** The timer of a stall fires this long after `WAITING_MS`, so that the write it is for counts as waiting. */
+const TIMER_SLACK_MS = 50;
+
+/** Marks the readwrites given to it: `waiting` when asked for, `started` once they start. */
+function marker(locks: LockManager, context: MarkContext, instance: string, stalled: Stalled) {
   const version = buildId();
   const owner = { context, instance, ...(version !== undefined && { build: version }) };
   let sequence = 0;
@@ -54,26 +53,33 @@ function marker(locks: LockManager, context: MarkContext, instance: string, stal
     sequence += 1;
     const number = sequence;
     const asked = Date.now();
-    let release: (() => void) | undefined;
-    const mark = (state: WriteMark["state"], since: number, granted?: () => void): (() => void) => {
+    const mark = (state: WriteMark["state"], since: number): (() => void) => {
       const named = { ...owner, stores, state, since, ...(label !== undefined && { label }) };
-      return holdLock(locks, markName(named, number), granted);
+      return holdLock(locks, markName(named, number));
     };
-    const waiting = setTimeout(() => {
-      release = mark("waiting", asked, stalled);
-    }, WAITING_MS);
+    let release = mark("waiting", asked);
+    let waited: ReturnType<Stalled> | undefined;
+    const timer = setTimeout(() => {
+      waited = stalled();
+    }, WAITING_MS + TIMER_SLACK_MS);
+    /** The write is no longer queued: it started, or it ended without having started. */
+    const over = (started: boolean): void => {
+      clearTimeout(timer);
+      waited?.(started, Date.now() - asked);
+      waited = undefined;
+    };
 
     const start = (): void => {
       transaction.removeEventListener("success", start, true);
-      clearTimeout(waiting);
       const queued = release;
       release = mark("started", Date.now());
-      queued?.();
+      queued();
+      over(true);
     };
-    const end = (): void => {
-      clearTimeout(waiting);
+    const end = (event: Event): void => {
       transaction.removeEventListener("success", start, true);
-      release?.();
+      release();
+      over(event.type === "complete");
     };
     // A request's success reaches its transaction only in the capture phase.
     transaction.addEventListener("success", start, true);
@@ -133,7 +139,9 @@ export function startWriteMarks(
       },
     });
     Reflect.set(globalThis, installed, true);
-    return stalled;
+    return () => {
+      stalled();
+    };
   } catch {
     // Diagnostics only.
     return nothing;

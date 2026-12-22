@@ -5,7 +5,7 @@
  */
 import type { Connection } from "./connection.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
-import { loadWriteMarks, type WriteMark } from "./write-mark-records.ts";
+import { loadWriteMarks, sortWriteMarks, type WriteMark } from "./write-mark-records.ts";
 
 /** The same holders are recorded again only after this long. */
 const REPEAT_MS = 60_000;
@@ -25,24 +25,30 @@ function markFields(mark: WriteMark) {
   };
 }
 
-/** The function to call on a stall. It makes no caller wait and swallows its own failures. */
-export function writeSnapshot(
-  main: Connection,
-  context: WriteMark["context"],
-  instance: string,
-): () => void {
+/** Called with how the write that saw the stall left the queue: started, or given up, and after how long. */
+export type Waited = (started: boolean, durationMs: number) => void;
+/** Records a stall. The returned function adds how long the write that saw it had waited, if it was recorded. */
+export type Stalled = () => Waited;
+
+/** The rows one context writes: what it sees on a stall, and how long the write that saw it waited. */
+function snapshotRows(main: Connection, context: WriteMark["context"], instance: string) {
   const mode = context === "sw" ? "worker" : "page";
   const origin = context === "sw" ? { run: instance } : { doc: instance };
   let diagnostics: WorkerDiagnostics<"page" | "worker"> | undefined;
   let last: { holders: string; at: number } | undefined;
-  let busy = false;
 
-  const record = async (): Promise<void> => {
+  /** A SW writes its rows at the end of an event, which a stalled one may never reach. A page writes them when idle. */
+  const persist = async (): Promise<void> => {
+    if (context === "sw") await diagnostics?.persist();
+  };
+
+  /** The `attempt` of the rows written, if this stall was recorded. */
+  const record = async (): Promise<string | undefined> => {
     const marks = await loadWriteMarks();
     const started = marks.filter((mark) => mark.state === "started");
-    const waiting = marks.filter((mark) => mark.state === "waiting");
+    const { waiting } = sortWriteMarks(marks, Date.now());
     const holders = started.map((mark) => `${mark.instance}:${mark.since}`).join();
-    if (last?.holders === holders && Date.now() - last.at < REPEAT_MS) return;
+    if (last?.holders === holders && Date.now() - last.at < REPEAT_MS) return undefined;
     last = { holders, at: Date.now() };
     diagnostics ??= new WorkerDiagnostics<"page" | "worker">(main, mode);
     const attempt = crypto.randomUUID();
@@ -52,17 +58,43 @@ export function writeSnapshot(
       diagnostics.local("write-started", { ...origin, attempt, ...markFields(mark) });
     for (const mark of waiting.slice(0, ROWS))
       diagnostics.local("write-queued", { ...origin, attempt, ...markFields(mark) });
-    // A SW writes its rows at the end of an event, which a stalled one may never reach. A page writes them when idle.
-    if (context === "sw") await diagnostics.persist();
+    await persist();
+    return attempt;
   };
 
+  const waitedFor = async (
+    recorded: Promise<string | null | undefined>,
+    started: boolean,
+    durationMs: number,
+  ): Promise<void> => {
+    const attempt = await recorded;
+    if (typeof attempt !== "string") return;
+    const result = started ? "ok" : "failed";
+    diagnostics?.local("write-waited", { ...origin, attempt, result, durationMs });
+    await persist();
+  };
+
+  return { record, waitedFor };
+}
+
+/** The function to call on a stall. It makes no caller wait and swallows its own failures. */
+export function writeSnapshot(
+  main: Connection,
+  context: WriteMark["context"],
+  instance: string,
+): Stalled {
+  const { record, waitedFor } = snapshotRows(main, context, instance);
+  let busy = false;
   return () => {
-    if (busy) return;
+    if (busy) return () => {};
     busy = true;
-    void record()
-      .catch(() => {})
+    const recorded = record()
+      .catch(() => null)
       .finally(() => {
         busy = false;
       });
+    return (started, durationMs) => {
+      void waitedFor(recorded, started, durationMs).catch(() => {});
+    };
   };
 }

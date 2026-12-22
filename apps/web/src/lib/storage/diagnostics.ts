@@ -135,6 +135,7 @@ const localEvents = [
   "write-snapshot",
   "write-started",
   "write-queued",
+  "write-waited",
   // B1 (t442 options 2, 5, 6 and the section 8 device check): each SW event's start and end (with its settled and
   // still-open transactions), a job whose lock another SW global holds, a job whose fence release did not settle in
   // time, and the page's probe of the main database on the confirmation page.
@@ -184,6 +185,7 @@ const pageEvents = [
   "write-snapshot",
   "write-started",
   "write-queued",
+  "write-waited",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
