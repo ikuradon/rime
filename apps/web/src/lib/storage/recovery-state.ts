@@ -4,10 +4,6 @@ import { STORES } from "./schema.ts";
 import { transact, type DbSource } from "./db.ts";
 import { commit, onSuccess } from "./db.ts";
 
-/** 復旧で加わる新しいブラウザと、作り直したキットの、端末一覧での名前。 */
-export const RECOVERED_BROWSER_NAME = "復旧したブラウザ";
-export const RECOVERY_KIT_NAME = "復旧キット";
-
 export class BrowserSlotsFull extends ApiFailure {
   constructor(readonly browsers: DeviceInfo[]) {
     super("conflict", 409);

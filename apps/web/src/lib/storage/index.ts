@@ -77,8 +77,6 @@ export {
   failure,
   getRecoveryState,
   type RecoveryBrowserStateKey,
-  RECOVERED_BROWSER_NAME,
-  RECOVERY_KIT_NAME,
   saveRecoveryState,
   removeRecoveryState,
 } from "./recovery-state.ts";

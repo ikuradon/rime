@@ -7,12 +7,12 @@ import {
   acquireRegistration,
   failure,
   getRecoveryState,
-  RECOVERED_BROWSER_NAME,
   removeRecoveryState,
   saveRecoveryState,
   type DbSource,
   type RegistrationLease,
 } from "../storage/index.ts";
+import { RECOVERED_BROWSER_NAME } from "./recovery-names.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead, type CrossedRepair } from "../sync/read.ts";
 import { throwLogBasisFailure, unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";

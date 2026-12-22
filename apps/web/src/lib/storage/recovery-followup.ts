@@ -1,6 +1,7 @@
 import {
   currentStores,
   observeCurrentDevice,
+  sameActiveDevice,
   sameCurrentDevice,
   type CurrentDeviceRef,
 } from "./current-device.ts";
@@ -56,10 +57,13 @@ export async function recoveryFollowup(
   );
 }
 
-/** 答えたことを保存する。その間にこのブラウザの端末が替わった・失効したら、保存せず `false`。 */
+/**
+ * 答えたことを保存する。その間にこのブラウザの端末が替わった・失効したら、保存せず `false`。今の端末に結び付いた設定を
+ * `meta` に一行だけ書くので、範囲と照合が同じ `notification-settings` の書き込みを使う（通知の設定の行には触れない）。
+ */
 export function answerRecovery(source: DbSource, { ref }: RecoveryFollowup): Promise<boolean> {
-  return write<boolean>(source, "recovery-answer", false, (tx, done) => {
-    sameCurrentDevice(tx, source, ref, () => {
+  return write<boolean>(source, "notification-settings", false, (tx, done) => {
+    sameActiveDevice(tx, source, ref, () => {
       tx.objectStore(STORES.meta).put({ deviceKey: ref.key }, answerKey(ref.origin));
       done(true);
     });

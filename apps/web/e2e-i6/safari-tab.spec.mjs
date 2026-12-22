@@ -144,10 +144,11 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     await expect(heading(steps, LOST)).toBeVisible();
     await devices.goto(`${webOrigin}/devices`);
     await expect(devices.getByText(REMINDER, { exact: true })).toBeVisible();
-    // From here on this page gets no periodic refresh of the device list: each step has to follow from the press alone.
+    // From here on this page has no periodic work (the list refresh, the clock of the steps): the next step has to
+    // follow from the press alone.
     await steps.addInitScript(() => {
       const every = globalThis.setInterval;
-      globalThis.setInterval = (run, ms, ...args) => (ms === 30_000 ? 0 : every(run, ms, ...args));
+      globalThis.setInterval = (run, ms, ...args) => (ms >= 5_000 ? 0 : every(run, ms, ...args));
     });
     await steps.reload();
     await expect(heading(steps, LOST)).toBeVisible();

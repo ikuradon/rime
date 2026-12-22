@@ -61,7 +61,6 @@ const storesByOperation = {
   "qr-pairing": [STORES.meta, STORES.ops, STORES.shares],
   "qr-cleanup": [STORES.meta, STORES.enrollments, STORES.ops, STORES.shares],
   "recovery-state": [STORES.meta],
-  "recovery-answer": [...currentScope],
   share: [STORES.shares],
   quarantine: [STORES.shares, STORES.quarantine],
   revocation: [...currentScope, STORES.shares, STORES.permissionLog, STORES.approvalMailbox],
