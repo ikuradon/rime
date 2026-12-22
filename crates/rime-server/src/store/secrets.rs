@@ -419,32 +419,25 @@ impl Database {
     )
   }
 
+  /// Takes the envelope out of `local.db` in one FULL commit. The caller gets it
+  /// only after that commit, so a nonce that was used cannot be found again.
   fn delete_nonce(&mut self, id: &Id, purpose: &str) -> Result<Option<Vec<u8>>> {
-    // The durable burning mark prevents fallback to a usable row if deletion fails.
-    let claim = self.local.transaction()?;
-    let claimed = claim.execute(
-      "UPDATE secret_nonces SET burning = 1 WHERE id = ?1 AND purpose = ?2 AND burning = 0",
-      params![id, purpose],
-    )?;
+    let tx = self.local.transaction()?;
+    let envelope = tx
+      .query_row(
+        "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 0 RETURNING envelope",
+        params![id, purpose],
+        |r| r.get(0),
+      )
+      .optional()?;
     #[cfg(test)]
     (self.checkpoint)("before_nonce_commit");
-    claim.commit()?;
-    if claimed != 1 {
-      return Ok(None);
-    }
-    #[cfg(test)]
-    self.at("nonce_burning");
-
-    let tx = self.local.transaction()?;
-    let envelope = tx.query_row(
-      "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 1 RETURNING envelope",
-      params![id, purpose], |r| r.get(0),
-    ).optional()?;
     tx.commit()?;
     Ok(envelope)
   }
 
   pub(super) fn prune_nonces(&mut self) -> Result<()> {
+    // Earlier versions marked a nonce before deleting it.
     self
       .local
       .execute("DELETE FROM secret_nonces WHERE burning = 1", [])?;
