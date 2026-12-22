@@ -27,6 +27,8 @@ export interface PermissionsV2 {
   signKinds: number[];
   legacyKindRanges?: Permissions["kinds"];
   crypto: { method: CryptoMethod; peer: string }[];
+  /** DM の読み取り: どの相手とのやりとりも復号できる（暗号化と署名は含まない）。アプリの詳細の承認し直しだけが付ける。 */
+  decryptAll?: true;
 }
 
 type EncodedPermissions = { permissions: Permissions } | { permissionsV2: PermissionsV2 };
@@ -40,7 +42,11 @@ export type Narrowing =
   | { kind: "revoke" }
   | {
       kind: "revoke_scope";
-      scope: { signKind: number } | { method: CryptoMethod; peer: string } | PolicyScope;
+      scope:
+        | { signKind: number }
+        | { method: CryptoMethod; peer: string }
+        | { decryptAll: true }
+        | PolicyScope;
     };
 
 /** Correlates a settings approval with StartSessionRequest.op_id. */

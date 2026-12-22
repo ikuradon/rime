@@ -129,6 +129,10 @@ function removeScope(
         ({ method, peer }) => method !== scope.method || peer !== scope.peer,
       ),
     };
+  if ("decryptAll" in scope) {
+    const { decryptAll: _, ...rest } = current;
+    return rest;
+  }
   if (!("signKind" in scope)) return current;
   const { signKind } = scope;
   const ranges = current.legacyKindRanges?.flatMap(({ from, to }) => {

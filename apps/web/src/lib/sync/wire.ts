@@ -1,6 +1,6 @@
 import { isSyncRulesFrom } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
-import type { LogRecord } from "./types.ts";
+import type { LogRecord, PermissionsV2 } from "./types.ts";
 import { isDecision } from "./decision-wire.ts";
 import { hex, isApprovalRecord, isPermissionsV2, only, u64 } from "./shared-wire.ts";
 import { isPolicyRecord } from "./policy-record.ts";
@@ -66,6 +66,34 @@ const scopedSecretRules = "94103ad03b2af816c91a2d600f20684a4a89b4f6daed1b42fd295
 export const readsScopedSecrets = (rulesId: string | undefined): boolean =>
   isSyncRulesFrom(rulesId, scopedSecretRules);
 
+/** t508 のマニフェストの項目。 */
+const decryptAllRules = "cf6069e50f12bdb2dec1383d9a70289942bf9047328bba3787e93c786999e59f";
+
+/**
+ * DM の読み取り（`decryptAll`）を持つ記録とチェックポイントは、署名済みのヘッダの規則が t508 の項目以後のときだけ読む。
+ * それより前の規則の下では、前と同じく不正な記録のまま。
+ * チェックポイントが持つ仮の記録も、それより前の規則の下では、失敗の種類まで前と同じに読む。
+ */
+export const readsDecryptAll = (rulesId: string | undefined): boolean =>
+  isSyncRulesFrom(rulesId, decryptAllRules);
+
+/** チェックポイントが持つアプリの許可。 */
+export const isPermissionsUnder = (
+  rulesId: string | undefined,
+  value: unknown,
+): value is PermissionsV2 => isPermissionsV2(value, { decryptAll: readsDecryptAll(rulesId) });
+
+/** `decryptAll` を持てるのは、承認し直しと、その取り消しだけ（decision-wire.ts）。 */
+function namesDecryptAll(record: LogRecord): boolean {
+  if (record.kind === "approve_session")
+    return "permissionsV2" in record.effect && record.effect.permissionsV2.decryptAll !== undefined;
+  return (
+    record.kind === "restrict" &&
+    record.effect.kind === "revoke_scope" &&
+    "decryptAll" in record.effect.scope
+  );
+}
+
 export function encodeLogRecord(record: LogRecord, version: LogVersion = 1): Uint8Array {
   invariant(isLogRecord(record, version));
   return encode({ ...record, v: version });
@@ -98,6 +126,7 @@ export function readVersionedLogRecord(
     invariant(record["signerKey"] === signerKey);
   invariant(isLogRecord(record, version));
   invariant(scoped || record.kind !== "issue_secret" || record.expiresAt === undefined);
+  invariant(!namesDecryptAll(record) || readsDecryptAll(rulesId));
   return { record, version };
 }
 

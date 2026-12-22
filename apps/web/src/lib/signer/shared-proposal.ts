@@ -9,7 +9,7 @@ import type {
 } from "../sync/shared-types.ts";
 import type { DecisionRecord } from "../sync/state.ts";
 import type { PermissionSnapshot, PermissionsV2 } from "../sync/types.ts";
-import { u64 } from "../sync/shared-wire.ts";
+import { isDecryption, u64 } from "../sync/shared-wire.ts";
 import { alwaysConfirm, scopedOrConditional, signRule } from "./sign-rules.ts";
 import {
   canonicalPermissionClaims,
@@ -222,6 +222,8 @@ export function sharedProposal(
   if ("peer" in request)
     return {
       kind:
+        // DM reading covers every peer (each NIP-17 message comes from a new key), and decryption only.
+        (permissions?.decryptAll === true && isDecryption(request.method)) ||
         permissions?.crypto.some(
           ({ method, peer }) => method === request.method && peer === request.peer,
         ) === true
