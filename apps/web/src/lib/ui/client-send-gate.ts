@@ -1,6 +1,8 @@
 /* oxlint-disable import/max-dependencies, eslint/max-lines -- The settings gate coordinates evidence, locks, and their recovery entry points. */
 import type { SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
+import { Jobs } from "../signer/jobs.ts";
+import { settleConnections } from "../signer/ledger.ts";
 import { clientMarkStore } from "../storage/index.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { cancelMarkedApproval, continueApproval } from "./client-approval.ts";
@@ -257,6 +259,7 @@ class ClientSection {
       logout: (op) => {
         this.operation = op;
       },
+      settleConnections: () => settleConnections(original.log, new Jobs(original.api), client),
     };
     this.settings = {
       ...original,

@@ -4,7 +4,7 @@ import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import { Jobs } from "../signer/jobs.ts";
-import { permissionsFor } from "../signer/ledger.ts";
+import { settleConnections } from "../signer/ledger.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { recordLimit } from "../sync/append-record.ts";
 import { PermissionsTooLarge } from "../sync/failure.ts";
@@ -638,9 +638,10 @@ export async function refuseWhileConnecting(
   client: string,
 ): Promise<void> {
   if (!connecting(snapshot, client, settings.api.now())) return;
-  // アプリの次の依頼がするのと同じ照合。どの依頼とも重ならない ID で呼ぶ。
-  const asker = { client, requestId: "", requestHash: "", jobId: "" };
-  await permissionsFor(settings.log, new Jobs(settings.api), 0, asker).catch((error: unknown) => {
+  const settling =
+    settings.section?.settleConnections() ??
+    settleConnections(settings.log, new Jobs(settings.api), client);
+  await settling.catch((error: unknown) => {
     if (!(error instanceof ApiFailure) || error instanceof SyncRulesMismatch) throw error;
   });
   throw new ApiFailure("conflict");

@@ -186,10 +186,13 @@ async function settleConnect(
   jobs: Jobs,
   snapshot: PermissionSnapshot,
   record: DecisionRecord,
+  version: number | undefined,
 ): Promise<boolean> {
-  const chain = matchingChain(snapshot, record);
-  if (chain === undefined) return false;
-  const outcome = await jobs.outcome(chain.currentJobId).catch((error: unknown) => {
+  // A checkpoint drops requests after a day. Version 2 never moves a request to another job, so the record still names it.
+  const job =
+    matchingChain(snapshot, record)?.currentJobId ?? (version === 2 ? record.jobId : undefined);
+  if (job === undefined) return false;
+  const outcome = await jobs.outcome(job).catch((error: unknown) => {
     // Private outbound jobs are only visible to the device that started them.
     if (isApiError(error, "not_found")) return;
     throw error;
@@ -241,20 +244,22 @@ export async function permissionsFor(
   jobs: Jobs,
   minimum: number,
   identity: RequestIdentity,
+  connectsOnly = false,
 ): Promise<PermissionSnapshot> {
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const snapshot = await current(log, minimum);
     let refresh = false;
-    for (const { record } of snapshot.pending.values()) {
+    for (const { record, version } of snapshot.pending.values()) {
       if (
         record.kind !== "decision" ||
         record.outbound !== undefined ||
         record.client !== identity.client ||
-        sameRequest(record, identity)
+        sameRequest(record, identity) ||
+        (connectsOnly && record.effect?.kind !== "connect")
       )
         continue;
-      if (await settleConnect(log, jobs, snapshot, record)) {
+      if (await settleConnect(log, jobs, snapshot, record, version)) {
         refresh = true;
         break;
       }
@@ -265,14 +270,19 @@ export async function permissionsFor(
   throw new ApiFailure("unavailable");
 }
 
+/** Settles the unfinished connections of an app as its next request does. The empty IDs match no request. */
+export async function settleConnections(log: PermissionLog, jobs: Jobs, client: string) {
+  await permissionsFor(log, jobs, 0, { client, requestId: "", requestHash: "", jobId: "" }, true);
+}
+
 export async function finalize(log: PermissionLog, jobs: Jobs, id: string): Promise<void> {
   try {
     /* oxlint-disable eslint/no-await-in-loop */
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const snapshot = await current(log);
-      const { record } = snapshot.pending.get(id) ?? {};
-      if (record?.kind !== "decision" || !(await settleConnect(log, jobs, snapshot, record)))
-        return;
+      const { record, version } = snapshot.pending.get(id) ?? {};
+      if (record?.kind !== "decision") return;
+      if (!(await settleConnect(log, jobs, snapshot, record, version))) return;
     }
     /* oxlint-enable eslint/no-await-in-loop */
   } catch (error) {

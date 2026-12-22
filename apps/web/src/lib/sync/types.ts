@@ -111,7 +111,7 @@ export interface PermissionSnapshot {
   permissionsV2?(client: string): PermissionsV2 | undefined;
   readonly pending: ReadonlyMap<
     string,
-    { readonly originSeq: number; readonly record: LogDecision }
+    { readonly originSeq: number; readonly record: LogDecision; readonly version?: number }
   >;
   /** Unspent secrets of the legacy format (API 1), which carry no scope. API 2 refuses them. */
   readonly secrets: ReadonlySet<string>;
