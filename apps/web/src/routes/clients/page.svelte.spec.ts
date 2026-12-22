@@ -404,6 +404,23 @@ test("unreadable saved data is said on the page, and revoking everything is stil
   });
 });
 
+test("a failed list refresh keeps the rows, so the user can still block an app", async () => {
+  render(Page);
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: "権限" });
+  await waitForListIdle();
+  mocks.listClients.mockRejectedValue(new ApiFailure("unavailable"));
+  await user.click(refreshButton());
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  await waitForListIdle();
+  await user.click(screen.getByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
+  });
+});
+
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
   mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
