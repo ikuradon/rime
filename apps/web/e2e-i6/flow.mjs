@@ -3,6 +3,7 @@
 import { expect, test as playwright } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
 import { button, device, pair, register, safariTab } from "./browser.mjs";
+import { holdPublication, permissionsArrive } from "./device-list.mjs";
 import { relayUrl, startServer, webOrigin } from "./server.mjs";
 
 export const test = playwright.extend({
@@ -108,13 +109,18 @@ async function connectClient(first, server, protocol) {
   }
 }
 
-export async function twoDevices(world, afterRegistration) {
+export async function twoDevices(world, afterRegistration, { slow = false } = {}) {
   const first = await world.newDevice();
   const second = await world.newDevice();
   await stage("register", () => register(first.page));
   const [owner] = world.server.membership();
   if (afterRegistration) await afterRegistration(first);
-  await stage("pair by SAS", () => pair(first.page, second.page));
+  const held = slow ? await holdPublication(first.page) : undefined;
+  await stage("pair by SAS", () => pair(first.page, second.page, slow));
+  if (held)
+    await stage("the new device waits for its permissions and gets them by itself", () =>
+      permissionsArrive(second.page, held),
+    );
   const paired = world.server
     .membership()
     .find(({ key, kit }) => key !== owner.key && kit === null);

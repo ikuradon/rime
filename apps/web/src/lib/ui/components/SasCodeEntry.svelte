@@ -9,6 +9,7 @@
     too_many_digits: "8 桁より多い数字が貼り付けられました。",
     zero_sid: "この照合コードは使えません。新しいコードを入力してください。",
   };
+  const WRONG_SHAPE = "照合コードは 32 桁の英数字（0〜9 と a〜f）か、8 桁の数字です。";
   const groups = [
     [0, 1, 2, 3],
     [4, 5, 6, 7],
@@ -16,7 +17,9 @@
   let input: HTMLInputElement;
   let cells = $state<HTMLElement | null>(null);
   let submitButton: HTMLButtonElement;
-  let legacy = $state(false);
+  // The default field takes the code as the new device shows it: 32 hex characters today (sas-code.md, C3 is not
+  // released), or 8 digits. The eight boxes are only an easier way to type 8 digits.
+  let legacy = $state(true);
   let value = $state("");
   let error = $state("");
   let focused = $state(false);
@@ -78,15 +81,16 @@
    */
   function reveal(): void {
     // The frame can run after the field was removed.
-    if (!focused || cells === null) return;
-    const port = scrollport(cells);
+    if (!focused) return;
+    const field = cells ?? input;
+    const port = scrollport(field);
     if (port === null) return;
     // Move only the body's own scroll position. `scrollIntoView` also scrolls the sheet itself (it clips its
     // content) and the page, which would push the heading out of sight at large text sizes.
     const view = port.getBoundingClientRect();
     const down = submitButton.getBoundingClientRect().bottom - view.bottom;
     if (down > 0) port.scrollTop += down;
-    const up = view.top - cells.getBoundingClientRect().top;
+    const up = view.top - field.getBoundingClientRect().top;
     if (up > 0) port.scrollTop -= up;
   }
 
@@ -119,19 +123,16 @@
     if (next.kind === "invalid") {
       input.value = value;
       input.setSelectionRange(selection.start, selection.end);
-      // Keep a completed numeric code usable if the user types one digit too many.
-      if (next.reason === "too_many_digits" && source === "input") {
-        if (legacy || parsed.kind !== "code") {
-          error = legacy ? "照合コードは 32 桁です。" : "照合コードは 8 桁です。";
-        }
+      // Keep a completed code usable if the user types one character too many.
+      if (source === "input" && (legacy ? tooLong(raw) : next.reason === "too_many_digits")) {
+        if (sid === null) error = legacy ? WRONG_SHAPE : "照合コードは 8 桁です。";
         return;
       }
-      error = errors[next.reason];
+      error = legacy && next.reason !== "zero_sid" ? WRONG_SHAPE : errors[next.reason];
       return;
     }
     error = "";
     if (next.kind === "legacy") legacy = true;
-    if (source === "paste-replace" && next.kind === "code") legacy = false;
     value = "sid" in next ? next.sid : next.digits;
     input.value = value;
     input.setSelectionRange(
@@ -139,6 +140,11 @@
       foldSasCode(raw.slice(0, end)).length,
     );
     select();
+  }
+
+  /** More than 32 characters that could all belong to a code. */
+  function tooLong(raw: string): boolean {
+    return /^[0-9a-f]{33,}$/iu.test(foldSasCode(raw));
   }
 
   function paste(event: ClipboardEvent): void {
@@ -188,7 +194,7 @@
   </label>
   <p id="sas-code-help" class="muted">
     {legacy
-      ? "追加する端末の画面に出ている 32 桁の英数字を入力してください。"
+      ? "追加する端末の画面に出ている 32 桁の英数字を入力してください。8 桁の数字が出ているときは、その 8 桁を入力してください。"
       : "追加する端末の画面に出ている 8 桁の数字を入力してください。"}
   </p>
   <div class:digits={!legacy}>
@@ -260,7 +266,7 @@
     絵文字で照合する
   </button>
   <button type="button" class="secondary" onclick={toggle}>
-    {legacy ? "8 桁の数字のコードを入力する" : "32 桁の英数字のコードを入力する（古い形）"}
+    {legacy ? "8 桁の数字を枠に入力する" : "32 桁の英数字を入力する"}
   </button>
 </form>
 
