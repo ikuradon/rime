@@ -1,6 +1,7 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion -- the line above asserts that the question exists */
 import { expect, test } from "vite-plus/test";
 import { recoveryBrowserKey } from "./recipient-reservation.ts";
-import { answerRecovery, recoveryFollowup } from "./recovery-followup.ts";
+import { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "./recovery-followup.ts";
 import { STORES } from "./schema.ts";
 import { bytes, freshFactory, hex, rawPut, seedAccount, seedDevice, tab } from "./test-support.ts";
 
@@ -20,8 +21,7 @@ test("a recovered browser is asked until it answers, and the answer stays", asyn
   const db = await enrolled(key);
   const open = await recoveryFollowup(db, origin);
   expect(open?.answered).toBe(false);
-  if (open === undefined) throw new Error("no question");
-  expect(await answerRecovery(db, open)).toBe(true);
+  expect(await answerRecovery(db, open as RecoveryFollowup)).toBe(true);
   expect((await recoveryFollowup(db, origin))?.answered).toBe(true);
 });
 

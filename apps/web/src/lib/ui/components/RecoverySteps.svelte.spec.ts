@@ -131,7 +131,7 @@ test("「nothing lost」 is saved only for the devices that were shown", async (
 
 test("a list that cannot be read again saves no answer and says so", async () => {
   app.list = listOf(me, phone);
-  app.refresh.mockResolvedValue(undefined);
+  app.refresh.mockImplementation(() => Promise.resolve(void 0));
   render(RecoverySteps);
   await fireEvent.click(await nothingLost());
   expect((await screen.findByRole("alert")).textContent).toContain("確かめられていません。");

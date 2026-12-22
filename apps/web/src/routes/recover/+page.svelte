@@ -384,7 +384,7 @@
 
 <main>
   <h1>端末の復旧</h1>
-  {#if busy || blocked}
+  {#if busy || (blocked && !done)}
     <p class="notice" role="status">{blocked ? storageBlockedMessage : status}</p>
   {/if}
   {#if error}
