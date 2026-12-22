@@ -88,8 +88,9 @@ test-f9-integration:
 
 # Legacy C2 (legacy, API 1), shared C2 (shared, API 2; I6 3a) and shared I3a need the built
 # server, Rust client and wasm package. RIME_C2_LOG_DIR keeps the shared C2 client log (JSON).
+# The slow storage test also needs `cc` and runs on Linux only.
 test-signer-e2e:
-  RIME_REQUIRE_E2E=1 pnpm --filter @rime/crypto-interop test test/signer-e2e.test.ts test/c2-shared-e2e.test.ts test/c2-shared-once-expiry-e2e.test.ts test/shared-worker-e2e.test.ts test/outbound-shared-e2e.test.ts test/shared-client-metadata-e2e.test.ts test/real-clients-e2e.test.ts --testTimeout=45000 --reporter=verbose
+  RIME_REQUIRE_E2E=1 pnpm --filter @rime/crypto-interop test test/signer-e2e.test.ts test/c2-shared-e2e.test.ts test/c2-shared-once-expiry-e2e.test.ts test/shared-worker-e2e.test.ts test/outbound-shared-e2e.test.ts test/shared-client-metadata-e2e.test.ts test/real-clients-e2e.test.ts test/slow-storage-e2e.test.ts --testTimeout=45000 --reporter=verbose
 
 # Run rime-server locally (RIME_ADDR defaults to 127.0.0.1:8080).
 serve:

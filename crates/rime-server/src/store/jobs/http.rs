@@ -124,16 +124,28 @@ impl Database {
     if job.fence != 0 && job.lease.is_none_or(|lease| lease.expires_at <= now) {
       return Err(JobError::LeaseLost);
     }
-    let signer_pair = self.active_job_pair(account, device, "signer", now)?;
+    let pairs = ClaimPairs {
+      signer: self.active_job_pair(account, device, "signer", now)?,
+      user: None,
+      seconds: LEASE_SECONDS,
+    };
+    self.commit_claim_once(|db| db.offer_http_outbound(id, account, device, job.client, pairs, now))
+  }
+
+  fn offer_http_outbound(
+    &mut self,
+    id: Id,
+    account: Id,
+    device: Id,
+    client: Id,
+    pairs: ClaimPairs,
+    now: u64,
+  ) -> JobResult<OutboundJob> {
     let claim = self.claim_job(
       id,
       account,
       device,
-      ClaimPairs {
-        signer: signer_pair,
-        user: None,
-        seconds: LEASE_SECONDS,
-      },
+      pairs,
       now,
       Some(&JobClaimRequest::default()),
     )?;
@@ -146,7 +158,7 @@ impl Database {
         fence: claim.lease.fence,
       },
     };
-    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, job.client, now)?;
+    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, client, now)?;
     let signer_commitment = self.generate_job_nonce(&access, SignPurpose::Response, now)?;
     Ok(OutboundJob {
       job_id: Hex32::from_bytes(&id),
@@ -188,20 +200,69 @@ impl Database {
     if job.closed(now) {
       return Err(JobError::Closed);
     }
-    let signer = self.active_job_pair(account, device, "signer", now)?;
-    let user = self.active_job_pair(account, device, "user", now)?;
-    let claim = self.claim_job(
-      id,
-      account,
-      device,
-      ClaimPairs {
-        signer,
-        user: Some(user),
-        seconds: if job.shared { 10 } else { LEASE_SECONDS },
-      },
-      now,
-      Some(request),
-    )?;
+    let pairs = ClaimPairs {
+      signer: self.active_job_pair(account, device, "signer", now)?,
+      user: Some(self.active_job_pair(account, device, "user", now)?),
+      seconds: if job.shared { 10 } else { LEASE_SECONDS },
+    };
+    self.commit_claim_once(|db| db.offer_incoming_job(id, account, device, pairs, request, now))
+  }
+
+  /// Runs a claim in one transaction per database and commits both before returning.
+  ///
+  /// The lease, the ECDH charge and the nonces are only useful to the device
+  /// together, and nothing of them leaves the server before this returns. The
+  /// steps inside use savepoints, so each still succeeds or fails as a whole.
+  pub(in crate::store) fn commit_claim_once<T>(
+    &mut self,
+    work: impl FnOnce(&mut Self) -> JobResult<T>,
+  ) -> JobResult<T> {
+    // A required epoch reset commits on its own and cannot run inside the claim.
+    self.nonce_epoch()?;
+    self.main.execute_batch("BEGIN")?;
+    let result = self
+      .local
+      .execute_batch("BEGIN")
+      .map_err(JobError::from)
+      .and_then(|()| work(self));
+    // A refusal can have ended an interrupted lease, which must be kept.
+    let saved = if matches!(result, Err(JobError::Storage(_))) {
+      Ok(())
+    } else {
+      self.commit_claim()
+    };
+    let undone = [&self.local, &self.main].map(|db| {
+      if db.is_autocommit() {
+        Ok(())
+      } else {
+        db.execute_batch("ROLLBACK")
+      }
+    });
+    saved?;
+    undone.into_iter().collect::<rusqlite::Result<()>>()?;
+    result
+  }
+
+  fn commit_claim(&self) -> rusqlite::Result<()> {
+    // Nonces first, as in `issue_nonce_with`: a crash between the two leaves
+    // unreferenced rows, or an old lease whose nonces are gone. Startup prunes
+    // the former and closes the latter.
+    self.local.execute_batch("COMMIT")?;
+    #[cfg(test)]
+    self.at("job_claim_local_committed");
+    self.main.execute_batch("COMMIT")
+  }
+
+  fn offer_incoming_job(
+    &mut self,
+    id: Id,
+    account: Id,
+    device: Id,
+    pairs: ClaimPairs,
+    request: &JobClaimRequest,
+    now: u64,
+  ) -> JobResult<JobClaim> {
+    let claim = self.claim_job(id, account, device, pairs, now, Some(request))?;
     let access = JobAccess {
       job: id,
       account,

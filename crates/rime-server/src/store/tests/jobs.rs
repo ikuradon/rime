@@ -293,6 +293,205 @@ async fn release_expiry_and_effective_revocation_requeue_push_with_device_cooldo
   );
 }
 
+fn claim_with_nonce(db: &mut Database) -> Result<JobAccess, JobError> {
+  db.commit_claim_once(|db| {
+    let pairs = ClaimPairs {
+      signer: PAIR,
+      user: None,
+      seconds: 30,
+    };
+    let claim = db.claim_job(JOB, TARGET, DEVICE, pairs, NOW, None)?;
+    let access = JobAccess {
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id,
+        fence: claim.lease.fence,
+      },
+      ..access()
+    };
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)?;
+    Ok(access)
+  })
+}
+
+fn fixture_queued(db: &Database) {
+  fixture(db);
+  db.main
+    .execute(
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      params![JOB, TARGET, SIGNER, CLIENT, DEVICE, NOW + 120],
+    )
+    .unwrap();
+}
+
+fn leased(main: &Connection) -> (String, u64) {
+  main
+    .query_row("SELECT state, fence FROM jobs", [], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })
+    .unwrap()
+}
+
+pub(super) fn crash_in_claim(db: &mut Database) {
+  let _ = claim_with_nonce(db);
+}
+
+// Both commits of a claim are FULL, so a power cut leaves what a kill leaves:
+// everything before the first commit is gone, everything after it is kept.
+#[test]
+fn power_cut_between_the_two_commits_of_a_claim_leaves_no_lease_and_no_nonce() {
+  let files = Files::new();
+  fixture_queued(&files.open());
+  files.crash("job_claim_local_committed", None);
+  {
+    let local = Connection::open(files.directory().join("local.db")).unwrap();
+    let main = Connection::open(files.directory().join("main.db")).unwrap();
+    assert_eq!(count(&local, "secret_nonces"), 1);
+    assert_eq!(count(&main, "nonce_refs"), 0);
+    assert_eq!(leased(&main), ("queued".into(), 0));
+  }
+  let mut db = files.open();
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert_eq!(claim_with_nonce(&mut db).unwrap().lease.fence, 1);
+  assert_eq!(count(&db.local, "secret_nonces"), 1);
+  assert_eq!(count(&db.main, "nonce_refs"), 1);
+}
+
+#[test]
+fn failed_claim_write_takes_no_lease_and_keeps_commits_durable() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_queued(&db);
+  db.main
+    .execute_batch(
+      "CREATE TRIGGER fail_round BEFORE INSERT ON job_signing_rounds
+       BEGIN SELECT RAISE(ABORT, 'synthetic main failure'); END;",
+    )
+    .unwrap();
+  assert!(matches!(
+    claim_with_nonce(&mut db),
+    Err(JobError::Storage(_))
+  ));
+  assert_eq!(leased(&db.main), ("queued".into(), 0));
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert!(db.main.is_autocommit() && db.local.is_autocommit());
+
+  db.main.execute_batch("DROP TRIGGER fail_round;").unwrap();
+  let access = claim_with_nonce(&mut db).unwrap();
+  // A lease whose nonce is gone is ended, although the claim is refused.
+  db.local.execute("DELETE FROM secret_nonces", []).unwrap();
+  let refused = db.commit_claim_once(|db| {
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)
+  });
+  assert!(matches!(refused, Err(JobError::LeaseLost)));
+  let main = Connection::open(files.directory().join("main.db")).unwrap();
+  assert_eq!(leased(&main), ("queued".into(), 1));
+}
+
+#[tokio::test]
+async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
+  let files = Files::new();
+  let store =
+    Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
+      .unwrap();
+  store
+    .run(|db| {
+      fixture(db);
+      db.main.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'other browser', ?3, 0, 'active')",
+        params![OTHER, TARGET, NOW],
+      )?;
+      for key in [DEVICE, OTHER] {
+        db.main
+          .execute("INSERT INTO push_subscriptions VALUES (?1, 1)", [key])?;
+      }
+      db.main.execute(
+        "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline,
+           approval_deadline, state, shared)
+         VALUES (?1, ?2, ?3, ?4, X'', ?5, ?5, 'awaiting_approval', 1)",
+        params![JOB, TARGET, SIGNER, CLIENT, NOW + 300],
+      )?;
+      db.main.execute(
+        "INSERT INTO job_approval_waits (job_id, lease_id, fence, device_key, started_at, body_hash, event)
+         VALUES (?1, ?2, 0, ?3, ?4, X'', X'')",
+        params![JOB, LEASE, OTHER, NOW],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let due = async |offset| {
+    let pushes = store.due_approval_pushes(NOW + offset).await.unwrap();
+    assert!(pushes.iter().all(|push| push.device == DEVICE));
+    pushes
+  };
+  // The choice was saved on DEVICE, whose lease then runs out unfinished.
+  let cut_off = async |offset| {
+    lease_for_push_test(&store, DEVICE, NOW + offset + 1).await;
+    assert_eq!(due(offset).await.len(), 0, "a working device is left alone");
+    let clock = Arc::new(At(NOW + offset + 1));
+    store.maintain_jobs(clock).await.unwrap();
+  };
+  cut_off(20).await;
+  let first = due(21).await.pop().unwrap();
+  store
+    .finish_approval_push(first, None, NOW + 30)
+    .await
+    .unwrap();
+  assert_eq!(due(299).await.len(), 0);
+
+  cut_off(31).await;
+  assert_eq!(due(44).await.len(), 0);
+  assert_eq!(due(45).await.len(), 1);
+  for offset in [50, 70, 90] {
+    cut_off(offset).await;
+    assert_eq!(
+      due(offset + 1).await.len(),
+      1,
+      "one notice replaces another"
+    );
+  }
+  let last = due(91).await.pop().unwrap();
+  store
+    .finish_approval_push(last, None, NOW + 91)
+    .await
+    .unwrap();
+  cut_off(120).await;
+  assert_eq!(due(299).await.len(), 0);
+
+  // A revoked device is not woken, one cut off by a server crash is.
+  for (revoked, expected) in [(true, 0), (false, 1)] {
+    store
+      .run(|db| {
+        db.main
+          .execute("UPDATE job_approval_waits SET repeats = 0", [])?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    lease_for_push_test(&store, DEVICE, NOW + 200).await;
+    store
+      .run(move |db| {
+        let mark = Tombstone {
+          account: TARGET,
+          device: DEVICE,
+          pair: None,
+          at: NOW + 130,
+        };
+        if revoked {
+          crate::store::jobs::revoke_leases(&db.main, mark)?;
+        } else {
+          crate::store::jobs::invalidate_leases(&db.main)?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+    assert_eq!(due(130).await.len(), expected);
+  }
+}
+
 pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
   db.checkpoint = |stage| {
     if stage == "nonce_main_committed" {
