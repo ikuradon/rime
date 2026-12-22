@@ -172,6 +172,7 @@ function pausedComplete(earlier: ReadonlySet<string>, device = 1) {
 const approveOnce: Approver = () => ({ action: "once" });
 /** Every request waits for a decision; `bunkerUri()` then gives the minimal scope (no sign kinds). */
 const holdRequests: Approver = () => "hold";
+const denyAll: Approver = () => ({ action: "deny" });
 const askNothing: Approver = () => {
   throw new Error("An approval was requested");
 };
@@ -215,6 +216,30 @@ function notifier(origin: string) {
   );
 }
 
+async function timed<T>(work: Promise<T>): Promise<{ answer: T; ms: number }> {
+  const start = Date.now();
+  const answer = await work;
+  return { answer, ms: Date.now() - start };
+}
+
+/** Every signature share sent for one claim, so that a claim is seen to give at most one for each nonce. */
+function sharesByClaim() {
+  const shares = new Map<string, Set<string>>();
+  return {
+    shares,
+    note: ({ id, action, body }: JobPost) => {
+      if (!isRecord(body) || body["signature_share"] === undefined) return;
+      const nonce = action === "complete" || body["step"] === "defer" ? "response" : "user";
+      const key = JSON.stringify([id, body["lease"], nonce]);
+      const sent = shares.get(key) ?? new Set();
+      shares.set(
+        key,
+        sent.add(JSON.stringify([body["device_commitment"], body["signature_share"]])),
+      );
+    },
+  };
+}
+
 const secretOf = (uri: string) => required(new URL(uri).searchParams.get("secret"));
 
 describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 2)", () => {
@@ -230,6 +255,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let approver = approveOnce;
   let route = primaryOnly;
   let syncFault: ((device: number, page: SyncRecords) => void) | undefined;
+  let beforeAppend: ((device: number) => Promise<void>) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
   const units = new Map<
@@ -305,6 +331,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         syncFault(index, records);
         return Response.json(records);
       }
+      if (path === "/v1/sync/records") await beforeAppend?.(index);
       const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(path);
       const bytes = init?.body;
       if (match?.[1] === undefined || match[2] === undefined || !(bytes instanceof Uint8Array))
@@ -1815,12 +1842,191 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(result.user_signature).toBeUndefined();
       expect(result.response_event_id).toBeUndefined();
       expect(signSteps(job)).toBe(0);
+      // The job is still open. Unanswered, the server would deliver it into the next cases.
+      syncFault = undefined;
+      expect((await backup.log.catchUp(written.seq)).result).toBe("current");
+      approver = denyAll;
+      await handle(2, required(arrivals.find(({ push }) => push.job_id === job)).push);
+      expect(await jobOutcome(job)).toMatchObject({ state: "completed" });
+      expect(signSteps(job)).toBe(0);
     } finally {
+      approver = approveOnce;
       syncFault = undefined;
       route = primaryOnly;
     }
-    expect((await backup.log.catchUp(written.seq)).result).toBe("current");
   });
+
+  // ───── t520: requests at the same moment ─────
+
+  /** Answers within this do not wait for the server's next delivery of a job, 15 seconds after the last one. */
+  const AT_ONCE_MS = 12_000;
+
+  test.each([
+    ["one device", primaryOnly],
+    ["two devices", everyDevice],
+  ])(
+    "t520: two and five requests at the same moment are all answered within seconds (%s)",
+    async (_name, devicesAwake) => {
+      await ensureBackup();
+      const client = await bunker();
+      const { shares, note } = sharesByClaim();
+      const seen = seenJobs();
+      route = devicesAwake;
+      intercept = (_device, post) => {
+        note(post);
+        return post.send();
+      };
+      try {
+        for (const count of [2, 5]) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- one burst after the other
+          const answers = await Promise.all(
+            Array.from({ length: count }, (_, index) =>
+              timed(client.signEvent(draft(`${count} at once: ${index}`))),
+            ),
+          );
+          for (const { answer, ms } of answers) {
+            expect(verifyEvent({ ...answer })).toBe(true);
+            expect(ms).toBeLessThan(AT_ONCE_MS);
+          }
+        }
+        const jobs = newJobs(seen);
+        expect(jobs).toHaveLength(7);
+        for (const job of jobs) expect(signSteps(job)).toBe(1);
+        expect(shares.size).toBeGreaterThan(0);
+        expect([...shares.values()].filter((sent) => sent.size !== 1)).toEqual([]);
+      } finally {
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  test("t520: a request that hangs does not keep the next one of the same device waiting", async () => {
+    const client = await bunker();
+    const paused = Promise.withResolvers<string>();
+    const wake = Promise.withResolvers<void>();
+    let hanging: string | undefined;
+    intercept = async (_device, post) => {
+      if (post.action === "complete") hanging ??= post.id;
+      if (post.action === "complete" && post.id === hanging) {
+        paused.resolve(post.id);
+        await wake.promise;
+      }
+      return post.send();
+    };
+    try {
+      const first = client.signEvent(draft("hangs"));
+      void first.catch(() => {});
+      await paused.promise;
+      const next = await timed(client.signEvent(draft("comes next")));
+      expect(verifyEvent({ ...next.answer })).toBe(true);
+      expect(next.ms).toBeLessThan(AT_ONCE_MS);
+      wake.resolve();
+      expect(verifyEvent({ ...(await first) })).toBe(true);
+    } finally {
+      wake.resolve();
+      intercept = forwardJob;
+      await client.close();
+    }
+  }, 60_000);
+
+  const restrictApp = (key: Uint8Array, kind: "revoke" | "logout" | "block" = "revoke") =>
+    append(d1.log, {
+      kind: "restrict",
+      client: getPublicKey(key),
+      effect: { kind },
+      operationId: opId(),
+    });
+
+  // A revoked app stays connected, so its request is asked instead of signed.
+  test.each([
+    ["revoke", "approval_denied", 1],
+    ["logout", "not_connected", 0],
+    ["block", "blocked", 0],
+  ] as const)(
+    "t520: a %s between the first and the second judgement is obeyed: %s, within seconds",
+    async (restriction, expected, asked) => {
+      const key = clientKey();
+      const client = await bunker(key);
+      // The device records the finished connection after its answer. That append is not the one to disturb.
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      let restricted = 0;
+      beforeAppend = async (device) => {
+        if (device !== 1 || restricted > 0) return;
+        restricted += 1;
+        await restrictApp(key, restriction);
+      };
+      approver = denyAll;
+      try {
+        const seen = seenJobs();
+        const { answer, ms } = await timed(answerOf(client.signEvent(draft("judged twice"))));
+        expect(restricted).toBe(1);
+        expect(answer).toBe(expected);
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        const job = required(newJobs(seen)[0]);
+        expect(approvals.filter((entry) => entry.job === job)).toHaveLength(asked);
+        expect(jobPosts(job).filter(({ step }) => step === "sign_user_event")).toEqual([]);
+      } finally {
+        approver = approveOnce;
+        beforeAppend = undefined;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  test.each([
+    ["sign_user_event", "another app", "answered without an error"],
+    ["sign_user_event", "this app", "permission_changed"],
+    ["complete", "another app", "answered without an error"],
+    ["complete", "this app", "permission_changed"],
+    ["ecdh_partial", "another app", "answered without an error"],
+  ])(
+    "t520: just before %s, a revoke of %s: %s, within seconds and with one share for each nonce",
+    async (point, target, expected) => {
+      const other = clientKey();
+      await (await bunker(other)).close();
+      const key = clientKey();
+      const client = await bunker(key);
+      const { shares, note } = sharesByClaim();
+      let revoked = 0;
+      intercept = async (_device, post) => {
+        note(post);
+        if (revoked === 0 && (stepOf(post.body) ?? post.action) === point) {
+          revoked += 1;
+          await restrictApp(target === "this app" ? key : other);
+        }
+        return post.send();
+      };
+      try {
+        const seen = seenJobs();
+        const { answer, ms } = await timed(
+          answerOf(
+            point === "ecdh_partial"
+              ? client.nip44Encrypt(getPublicKey(generateSecretKey()), "moved")
+              : client.signEvent(draft(`moved at ${point}`)),
+          ),
+        );
+        expect(revoked).toBe(1);
+        expect(answer).toBe(expected);
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        const job = required(newJobs(seen)[0]);
+        const signs =
+          point === "complete" || (point !== "ecdh_partial" && target === "another app");
+        expect(signSteps(job)).toBe(signs ? 1 : 0);
+        expect(shares.size).toBeGreaterThan(0);
+        expect([...shares.values()].filter((sent) => sent.size !== 1)).toEqual([]);
+      } finally {
+        intercept = forwardJob;
+        await client.close();
+      }
+    },
+    60_000,
+  );
 
   test("L79 (A): with the server row still known, a logged block and narrowing stop a new job on the other device before A signs", async () => {
     const backup = await ensureBackup();

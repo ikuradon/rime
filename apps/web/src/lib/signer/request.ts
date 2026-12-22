@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-classes-per-file -- the two reasons to give no reply
 import type { JobClaim, NostrEvent } from "@rime/api-types";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -15,6 +16,8 @@ import {
 
 export const NIP46_KIND = 24133;
 export class NoReply extends Error {}
+/** Another record came first: the same request can be judged again from the newer log. */
+export class LogMoved extends NoReply {}
 
 export interface ApprovalRequest {
   accountId: string;
