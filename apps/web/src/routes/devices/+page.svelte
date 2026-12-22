@@ -55,11 +55,12 @@
     knownShareLoad,
     MAX_BROWSERS_NOTE,
     MAX_KNOWN_SHARES,
-    STATE_LABELS,
+    stateLabel,
   } from "../../lib/ui/devices.ts";
   import { describeError, describeKitFailure, failureCode } from "../../lib/ui/messages.ts";
   import { KIT_STORAGE_LOST } from "../../lib/ui/storage-lost.ts";
   import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
+  import { LIST_OLD, LIST_READING, ListReading } from "../../lib/ui/list-reading.svelte.ts";
   import { REGISTRATION_BUSY_TEXT } from "../../lib/ui/registration-busy.ts";
   import { RegistrationBusy } from "../../lib/storage/index.ts";
   import { parseLogBasis, verifyLogBasis } from "../../lib/sync/log-basis.ts";
@@ -76,6 +77,12 @@
 
   /** 閉じた後の読み直しの時間の上限（今の一覧の更新と同じ。`app.svelte.ts` の `DEVICE_REFRESH_TIMEOUT_MS`）。 */
   const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
+
+  const LIST_UNREAD =
+    "端末の一覧を読めませんでした。下の表示は最後に読めたときのもので、今の状態と違うことがあります。";
+  /** 追加は済んだ。残りは許可の公開で、終わる前に画面を閉じると、次に Rime を開くまで新しい端末は署名できない。 */
+  const HANDING_OVER =
+    "新しい端末にアプリの許可を渡しています。終わるまで、この画面を開いたままにしてください。";
 
   /** Safari のタブ（ホーム画面に追加していない）で開いているか。 */
   const safariTab = unsupportedReason(globalThis) === "install";
@@ -177,17 +184,23 @@
     for (const attempt of stale) void attempt?.ran.finally(staleReturned);
     shown = undefined;
     settling = undefined;
+    addedKey = undefined;
     messages.add.error = "";
     messages.add.notice = "";
     addSheetClosed();
   }
 
   const list = $derived(app.list);
+  const reading = new ListReading();
+  /** 一覧が古いか、読めていない。表示中の状態を今のものとして出さない（復旧の続きと同じ決まり）。 */
+  const stale = $derived(reading.stale);
   const load = $derived(list === undefined ? null : knownShareLoad(list));
   const visible = $derived(
     list?.devices.filter((device) => device.state !== "revoked" || false) ?? [],
   );
-  const kitCount = $derived(countKits(list));
+  /** 権限ログの公開を、まだ一度も確かめていない。 */
+  const unchecked = $derived(app.publishedMembers === undefined);
+  const kitCount = $derived(stale ? undefined : countKits(list));
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
   // キットの文は、出した時点ではなく今の一覧の状態に合わせる: 有効になったらキットのページでの操作を求めず、有効で
@@ -200,7 +213,21 @@
     if (notice === KIT_WAITING_NOTICE) return active ? KIT_REGISTERED_NOTICE : notice;
     return active ? notice : "";
   });
-  const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
+  /** この画面で追加が済んだブラウザの鍵（QR・貼り付け）。 */
+  let addedKey = $state<string>();
+  /** 追加が済んだブラウザが、まだ権限ログの鍵を受け取っていない（公開の途中か、失敗して次の読み直しを待っている）。 */
+  const handingOver = $derived.by(() => {
+    const attempt = shown ?? settling;
+    const key = attempt?.added === true ? attempt.peer : addedKey;
+    return (
+      key !== undefined &&
+      list?.devices.find((device) => device.device_key === key)?.state !== "revoked" &&
+      app.publishedMembers?.has(key) !== true
+    );
+  });
+  const pendingPublication = $derived(
+    !stale && visible.some((device) => kitPublicationPending(device)),
+  );
 
   /** 端末の追加の、長い操作の途中で閉じるときの決まり（4.2 の端末の行）。 */
   const addGuard = $derived.by<SheetGuard | null>(() => {
@@ -369,7 +396,7 @@
         {
           offerSas: (...args) => deviceEnv().offerSas(...args),
           before: (wait) => checkLogBasis(account, form.logBasis, wait),
-          after: () => app.refreshMembership(),
+          after: () => app.refreshDevices(),
           pollMs: 3000,
         },
         ui,
@@ -383,6 +410,7 @@
   function retireSettled(): void {
     settling?.retire();
     settling = undefined;
+    addedKey = undefined;
   }
 
   /** 失敗の後の「照合画面を閉じる」: 入力の段階に戻す（`run` が返った後だけ出る。2.7）。 */
@@ -410,7 +438,10 @@
   async function load2(): Promise<void> {
     const account = app.account;
     if (account === undefined) return;
-    const refreshing = app.refreshDevices().catch(ignore);
+    const refreshing = reading
+      .reload()
+      .then(() => app.refreshMembership())
+      .catch(ignore);
     try {
       const all = await deviceEnv().transfers(account.api);
       outgoing = all.outgoing.filter((t) => t.state === "pending");
@@ -620,7 +651,12 @@
       messages.add.notice = job.retryingSigner
         ? "残りの追加の準備ができました。新しい端末の画面で完了を待っています。"
         : "追加の準備ができました。新しい端末の画面で完了を待っています。";
-      void settle(job);
+      const origin = app.account?.api.origin;
+      const key =
+        origin === undefined
+          ? undefined
+          : deviceEnv().pairingInvite(submitted.invite, origin).device_key;
+      void settle(job, key);
     } else {
       const jobToPublish = { key: kitKey, finish: job.finish };
       kitJob = jobToPublish;
@@ -698,7 +734,7 @@
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
-  async function settle(job: NonNullable<typeof qrJob>): Promise<void> {
+  async function settle(job: NonNullable<typeof qrJob>, key: string | undefined): Promise<void> {
     const life = pageLifetime;
     /* oxlint-disable eslint/no-await-in-loop */
     try {
@@ -707,8 +743,12 @@
         if (qrJob !== job || life.signal.aborted) return;
         if ((await job.completed()) && qrJob === job) {
           await job.finish().catch(ignore);
-          await app.refreshMembership().catch(ignore);
-          if (qrJob === job) messages.add.notice = "端末が追加されました。";
+          // 追加はもう済んだ。許可の公開（通信が遅いと 1 分近くかかる）は待たずに言う。
+          void app.refreshDevices().catch(ignore);
+          if (qrJob === job) {
+            messages.add.notice = "端末が追加されました。";
+            addedKey = key;
+          }
           return;
         }
       }
@@ -773,6 +813,12 @@
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "revoked"}
     <DeviceRevoked />
+  {:else if app.phase === "failed"}
+    <!-- サーバーに届かないまま開いた: 登録済みでないとは言わない。 -->
+    <p class="error" role="alert">端末の一覧を読めませんでした。{app.failure}</p>
+    <div class="actions">
+      <button type="button" onclick={() => location.reload()}>もう一度読む</button>
+    </div>
   {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
@@ -812,6 +858,7 @@
           再読み込み
         </button>{/if}
       {#if addNotice}<p class="success" role="status">{addNotice}</p>{/if}
+      {#if handingOver}<p role="status">{HANDING_OVER}</p>{/if}
       {#if settling?.listLine}
         <!-- 閉じた照合の試行の文（4.3 の契約 3・4。確かめてから。一か所だけ）。 -->
         {@const attempt = settling}
@@ -877,9 +924,22 @@
     {/if}
 
     <h2 class="section">一覧</h2>
+    {#if stale && (reading.unread || reading.readAt !== undefined)}
+      <p class="warning" role="alert">{reading.unread ? LIST_UNREAD : LIST_OLD}</p>
+      <div class="actions">
+        <button
+          type="button"
+          class="secondary"
+          disabled={reading.refreshing}
+          onclick={() => void load2()}
+        >
+          もう一度読む
+        </button>
+      </div>
+    {/if}
     <ul class="list devices">
       {#each visible as device (device.device_key)}
-        {@const grace = kitGraceMessage(device, now)}
+        {@const grace = kitGraceMessage(device, now, true, stale)}
         {@const pending = kitPublicationPending(device)}
         <li class="linked">
           <button
@@ -896,11 +956,14 @@
                 {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
               </b>
               <span>
-                {KIND_LABELS[device.kind]}・{pending
-                  ? "権限ログの公開待ち"
-                  : STATE_LABELS[device.state]}・追加 {when(device.created_at)}
+                {KIND_LABELS[device.kind]}・{stateLabel(device, {
+                  pending,
+                  stale,
+                  unchecked,
+                })}・追加 {when(device.created_at)}
                 {#if device.kit_generation !== undefined}
                   ・世代 {device.kit_generation}{!pending &&
+                  !stale &&
                   device.kit_generation === list?.current_kit_generation
                     ? "（最新）"
                     : ""}
@@ -910,8 +973,8 @@
             <span class="go"><Icon name="chev" /></span>
           </button>
           {#if grace !== undefined}
-            <p class="warning row-note" role="alert">{grace}</p>
-          {:else if kitGraceEnded(device, now)}
+            <p class="warning row-note" role={stale ? undefined : "alert"}>{grace}</p>
+          {:else if !stale && kitGraceEnded(device, now)}
             <p class="warning row-note" role="status">
               失効の期限に達しました。もう取り消せません。一覧を更新しています。
             </p>
@@ -919,6 +982,8 @@
         </li>
       {/each}
     </ul>
+    <!-- 一覧の下に置く: 読み終えて消えたときに、押そうとしている行を動かさない。 -->
+    {#if stale && reading.refreshing}<p role="status">{LIST_READING}</p>{/if}
     {#if revoked.length > 0}
       <details class="revoked">
         <summary class="muted">失効済み（{revoked.length}）</summary>
@@ -979,6 +1044,8 @@
     {now}
     current={list?.current_kit_generation}
     pending={kitPublicationPending(device)}
+    {stale}
+    {unchecked}
     {busy}
     gate={revocation.gate.state}
     onRecheck={() => {
@@ -1006,6 +1073,7 @@
       </button>{/if}
     {#if formError}<p class="error" role="alert">{formError}</p>{/if}
     {#if addNotice}<p class="success" role="status">{addNotice}</p>{/if}
+    {#if handingOver && shown === undefined}<p role="status">{HANDING_OVER}</p>{/if}
     {#if formNotice}<p class="success" role="status">{formNotice}</p>{/if}
     <p class="muted">
       新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
@@ -1013,6 +1081,7 @@
     </p>
     {#if shown !== undefined}
       <D1SasPanel attempt={shown} controller={sheets} onReset={resetSas} />
+      {#if handingOver}<p role="status">{HANDING_OVER}</p>{/if}
     {:else}
       <details>
         <summary>停止した端末からの照合情報</summary>

@@ -1,7 +1,8 @@
+/* oxlint-disable eslint/max-lines -- One phone and its model serve one long journey. */
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP values. */
 import { expect } from "@playwright/test";
 import { bunkerApp } from "../../../packages/crypto-interop/tools/bunker-app.ts";
-import { device, pair, register } from "./browser.mjs";
+import { button, device, historyOn, pair, register } from "./browser.mjs";
 import { makeBunkerUri, stage, test } from "./flow.mjs";
 import { pushReceiver } from "./push-receiver.mjs";
 import { webOrigin } from "./server.mjs";
@@ -136,6 +137,9 @@ async function phoneWithPush(browser, server, receiver) {
   };
 }
 
+// 履歴 counts the app's own connection as automatic too.
+const used = expect.stringContaining("署名");
+
 const bodies = (notices) => notices.map(({ body }) => body);
 
 const once = (page) => page.getByRole("button", { name: /今回だけ/u });
@@ -174,13 +178,13 @@ test("a request leaves one true notice on the phone, and none once it has ended"
       pushes: () => phone.received() - before,
     };
   };
-  /** Opens the notice, as the user's tap does, and allows the request once. */
-  const allow = async ({ page }, { navigate }) => {
+  /** Opens the notice, as the user's tap does, and answers the request: by default, allows it once. */
+  const allow = async ({ page }, { navigate }, choice = once(page)) => {
     // The slow phone matters until the notice shows. The rest runs at full speed.
     await phone.set({ delay: 0 });
     await page.goto(navigate);
-    await expect(page.getByText("要求の状態を確認しています。").or(once(page))).toBeVisible();
-    await once(page).click({ timeout: 10_000 });
+    await expect(page.getByText("要求の状態を確認しています。").or(choice)).toBeVisible();
+    await choice.click({ timeout: 10_000 });
   };
   try {
     const owner = await stage("a phone with push, and an app", async () => {
@@ -220,6 +224,14 @@ test("a request leaves one true notice on the phone, and none once it has ended"
       await phone.close();
     });
 
+    await stage("a request that the user refuses", async () => {
+      const { answer, notices } = await ask(20);
+      const [notice] = await notices();
+      await allow(phone, notice, button(phone.page, "拒否"));
+      expect(await answer).not.toBe("signed");
+      await phone.close();
+    });
+
     await stage("the approval also shows when the server's reply to the wait is lost", async () => {
       await phone.set({ lostWait: true });
       const { answer, notices } = await ask(20);
@@ -244,6 +256,11 @@ test("a request leaves one true notice on the phone, and none once it has ended"
         await phone.settled();
       },
     );
+
+    // Before the pairing: a new device starts a new epoch of the log, which confirms the history so far.
+    await stage("Rime lists what it handled while it was closed, and the last use", async () => {
+      expect(await historyOn(phone.page)).toEqual({ automatic: 2, allowed: 3, denied: 2, used });
+    });
 
     await stage("a request that another device answers", async () => {
       await phone.open();
@@ -282,6 +299,12 @@ test("a request leaves one true notice on the phone, and none once it has ended"
           await expect.poll(() => waiting(one), { timeout: 10_000 }).toEqual([]);
         }),
       );
+    });
+
+    await stage("both devices list the same, also what the other one handled", async () => {
+      const seen = await Promise.all([historyOn(phone.page), historyOn(other.page)]);
+      const handled = { automatic: 2, allowed: 4, denied: 2, used };
+      expect(seen).toEqual([handled, handled]);
     });
   } finally {
     app?.close();

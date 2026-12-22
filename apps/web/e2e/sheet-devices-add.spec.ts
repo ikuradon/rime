@@ -99,7 +99,7 @@ for (const [label, device] of [
       const sheet = addSheet(page);
       await expect(sheet.getByLabel("招待コード")).toBeVisible();
       await expect(sheet.getByRole("button", { name: "QR を読み取る" })).toBeVisible();
-      await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toBeVisible();
+      await expect(sheet.getByLabel("照合コード（32 桁の英数字）")).toBeVisible();
       await expect(sheet.getByLabel("招待コード")).not.toBeFocused();
       expect(await page.evaluate(() => document.body.style.position)).toBe("fixed");
       const tree = await exposed(page);

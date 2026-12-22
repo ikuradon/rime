@@ -154,6 +154,8 @@ function finish(app: AppState, config: HarnessAppConfig): void {
       useHarnessDeviceEnv(
         harnessDeviceEnv(app, config.devices, config.sas === undefined ? {} : { sas: config.sas }),
       );
+    // サーバーの無い作り物でも、一覧は読めたことにする（読めない一覧は、今の状態として出さない）。
+    else app.refresh = () => Promise.resolve(app.list);
     app.phase = "ready";
   } else if (config.phase === "failed") {
     app.failure = "試しの起動の失敗";

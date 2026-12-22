@@ -88,7 +88,7 @@ const CRYPTO_ACTIONS: Readonly<Record<CryptoMethod, string>> = {
   nip04_decrypt: "復号（NIP-04）",
 };
 
-/** 「最後の利用 2 時間前（署名）」の値。版 2 の、端末に残る履歴の範囲だけから作る。 */
+/** 「最後の利用 2 時間前（署名）」の値。版 2 の、端末の記録にある範囲だけから作る。 */
 export function lastUsedText(row: ClientRow, now: number): string {
   const used = row.lastUsed;
   if (used === undefined) return "記録なし";

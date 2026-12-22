@@ -1042,10 +1042,9 @@ fn binary_retains_legacy_diagnostics_until_log_scrubbing_is_enabled() {
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(
-      stdout.contains("signers_only relay has an empty signer_keys list"),
-      !json
-    );
+    // The fixed text of a message is shown in both forms, the text of an error is not.
+    assert!(stdout.contains("signers_only relay has an empty signer_keys list"));
+    assert!(!json || !stdout.contains("Address already in use"));
     assert_eq!(stderr.contains("failed to bind"), !json);
     assert_eq!(stderr.contains("Address already in use"), !json);
     if json {

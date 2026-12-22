@@ -5,7 +5,7 @@ import { kitOrigin, webOrigin } from "./server.mjs";
 
 export const button = (page, name) => page.getByRole("button", { name, exact: true });
 const KIT_ACTIVE = "復旧キットが有効になりました。";
-const link = (page, name) => page.getByRole("link", { name, exact: true });
+export const link = (page, name) => page.getByRole("link", { name, exact: true });
 const status = (page, text) =>
   expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
 
@@ -150,7 +150,11 @@ export async function register(page) {
 const comparison = (page) => page.getByRole("list", { name: /.+/u }).filter({ visible: true });
 const matches = (page) => page.getByRole("button", { name: /同じ順で同じ/u });
 
-export async function pair(first, second) {
+/**
+ * The code goes into the default field as the other screen shows it, and the add ends on both screens. With `slow`,
+ * the first device cannot publish the permissions for the new one before the caller releases it.
+ */
+export async function pair(first, second, slow) {
   await second.goto(`${webOrigin}/join`);
   await button(second, "カメラを使わず絵文字で照合する").click();
   const code = second.getByRole("textbox", { name: "照合コード", exact: true });
@@ -159,7 +163,11 @@ export async function pair(first, second) {
   await button(first, "端末を追加する").click();
   const add = first.getByRole("dialog", { name: "端末を追加" });
   await add.getByLabel("名前", { exact: true }).fill("Paired browser");
-  await add.getByLabel("照合コード（8 桁の数字）").fill(await code.inputValue());
+  const entry = add.getByRole("form", { name: "照合コード" }).getByRole("textbox");
+  await entry.click();
+  // Typed, not pasted: a phone has no clipboard in common with the other screen.
+  await first.keyboard.type(await code.inputValue());
+  await expect(entry).toHaveValue(await code.inputValue());
   await button(add, "絵文字で照合する").click();
   // Compare the accessible values produced by the two implementations. No
   // assumptions about number of symbols, punctuation or the order of UI elements.
@@ -171,7 +179,12 @@ export async function pair(first, second) {
     true,
   );
   await Promise.all([matches(first).click(), matches(second).click()]);
+  await status(second, "追加されました。");
   await status(add, "端末が追加されました。");
+  await expect(add.getByText("端末の追加を続けています…")).toHaveCount(0);
+  const handing = add.getByText("新しい端末にアプリの許可を渡しています");
+  if (slow) await expect(handing).toBeVisible();
+  else await expect(handing).toHaveCount(0);
   await link(second, "ホームへ").click();
 }
 
@@ -259,4 +272,23 @@ export async function replaceKit(page, path) {
   ]);
   await saveKit(page, path);
   await popup.close();
+}
+
+/** How many requests 履歴 lists under each filter, and the last use of the one app, on this device. */
+export async function historyOn(page) {
+  await page.goto(`${webOrigin}/history`);
+  const rows = page.getByRole("tabpanel").getByRole("listitem");
+  await expect(rows.first()).toBeVisible();
+  await expect(page.getByText("結果を確かめています")).toHaveCount(0);
+  const listed = async (filter) => {
+    await button(page, filter).click();
+    return rows.count();
+  };
+  const counts = {
+    automatic: await listed("自動"),
+    allowed: await listed("確認して許可"),
+    denied: await listed("拒否"),
+  };
+  await page.goto(`${webOrigin}/clients`);
+  return { ...counts, used: await page.getByTestId("last-used").textContent() };
 }
