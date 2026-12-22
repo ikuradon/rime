@@ -5,6 +5,7 @@ import {
   probeFromTitle,
   runProbe,
 } from "./notification-probe.ts";
+import { NOTICE_SHARED_JOB } from "./notice.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 import type { DiagnosticProbeVariant } from "../storage/index.ts";
 
@@ -122,7 +123,7 @@ it.each([
     await vi.advanceTimersByTimeAsync(ms - 1);
     const notificationTag = `rime-job:${"0".repeat(64)}:${reservation_id.replaceAll("-", "").padEnd(64, "0")}`;
     expect(showNotification).toHaveBeenCalledExactlyOnceWith(title, {
-      body: "新しい要求があります",
+      body: NOTICE_SHARED_JOB,
       tag: notificationTag,
       requireInteraction: false,
       renotify: false,
