@@ -16,7 +16,12 @@ import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/s
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { shortKey } from "../../../apps/web/src/lib/ui/client-meta.ts";
 import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
-import type { PermissionsV2 } from "../../../apps/web/src/lib/sync/types.ts";
+import type {
+  AppendResult,
+  LogRecord,
+  PermissionSnapshot,
+  PermissionsV2,
+} from "../../../apps/web/src/lib/sync/types.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
@@ -1113,7 +1118,8 @@ interface ProductionShared {
   device: Awaited<ReturnType<typeof owner>>;
   client: Uint8Array;
   jobs: Jobs;
-  request: (id: string, method: string, params: string[]) => Promise<string>;
+  /** `key` のアプリから（省けば、つながったアプリから）要求を送り、そのジョブの処理が終わるまで待つ。 */
+  request: (id: string, method: string, params: string[], key?: Uint8Array) => Promise<string>;
   failures: unknown[];
   /** この接続への、要求 `id` の応答（kind 24133）を待つ。購読を始めてから解決する（返り値は応答を待つ関数）。 */
   nextReply: (id: string) => Promise<() => Promise<unknown>>;
@@ -1190,15 +1196,23 @@ async function productionShared(
     await delay(1100);
     const client = generateSecretKey();
     const conversation = nip44.utils.getConversationKey(client, signerKey);
-    const request = async (id: string, method: string, params: string[]): Promise<string> => {
+    const request = async (
+      id: string,
+      method: string,
+      params: string[],
+      key = client,
+    ): Promise<string> => {
       delivered = Promise.withResolvers<string>();
-      const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
+      const content = nip44.encrypt(
+        JSON.stringify({ id, method, params }),
+        nip44.utils.getConversationKey(key, signerKey),
+      );
       await Promise.any(
         pool.publish(
           [fixture.builtin],
           finalizeEvent(
             { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
-            client,
+            key,
           ),
         ),
       );
@@ -1280,11 +1294,53 @@ async function productionShared(
   }
 }
 
+/**
+ * t507: ワーカーは前の要求で読んだサーバの時刻を覚えている。その後に端末の時計を 30 秒戻しても、少し前に切れた URI は
+ * 使えない（サーバは 60 秒までの時計のずれを通すので、要求そのものは止まらない）。
+ */
+async function expiredStaysExpired({ api, device, request, failures }: ProductionShared) {
+  const secret = opId();
+  // 製品の期限はいつも 600 秒なので、同じ形の記録を残り 1 秒で書く。
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the log's own append, without the fixed life
+  const writer = device.log as unknown as {
+    append(after: PermissionSnapshot, record: LogRecord): Promise<AppendResult>;
+  };
+  const written = await writer.append(await current(device.log), {
+    kind: "issue_secret",
+    secret,
+    permissionsV2: { signKinds: [1], crypto: [] },
+    expiresAt: api.now() + 1,
+  });
+  expect(written.result).toBe("appended");
+  await delay(2500);
+  const stranger = generateSecretKey();
+  const { signer_key: signerKey } = await devices(api);
+  const real = Date.now.bind(Date);
+  const clock = vi.spyOn(Date, "now");
+  try {
+    // アプリは正しい時刻で要求に署名する。その直後に、署名する端末の時計だけを戻す。
+    const done = request("late-connect", "connect", [signerKey, secret], stranger);
+    clock.mockImplementation(() => real() - 30_000);
+    await done;
+  } finally {
+    clock.mockRestore();
+  }
+  expect(failures).toEqual([]);
+  const snapshot = await current(device.log);
+  const app = getPublicKey(stranger);
+  expect(snapshot.currentRequest(app, "late-connect")?.original.decision).toEqual({
+    kind: "deny",
+    reason: "secret_invalid",
+  });
+  expect(snapshot.clients.get(app)).toBeUndefined();
+}
+
 // 同じファイルで本番の共有のセッションを二度起こすと、ワーカーの接続の状態がモジュールに残るので、一つの試験で続けて確かめる。
 test.skipIf(!e2eEnabled)(
-  "production shared session connects by bunker URI with a notice and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1)",
+  "production shared session connects by bunker URI with a notice and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1); t507: a device clock set back after an earlier answer of the server does not revive an expired URI",
   () =>
-    productionShared(async ({ api, device, client, jobs, request, failures, nextReply }) => {
+    productionShared(async (shared) => {
+      const { api, device, client, jobs, request, failures, nextReply } = shared;
       const clientKey = getPublicKey(client);
       await append(device.log, {
         kind: "restrict",
@@ -1321,6 +1377,8 @@ test.skipIf(!e2eEnabled)(
         "auto-sign",
       ]);
       expect(JSON.stringify(autoSigned)).not.toContain(blocked);
+      // 時計を動かすので最後に置く（ワーカーは、動かした間に読んだ補正をしばらく使う）。
+      await expiredStaysExpired(shared);
     }),
   30_000,
 );

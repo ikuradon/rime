@@ -1,5 +1,5 @@
 import { ApiFailure } from "../api/index.ts";
-import { bunkerNow } from "../sync/bunker.ts";
+import { bunkerClock } from "../sync/bunker.ts";
 import type { PermissionLog } from "../sync/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 import { BunkerClockMismatch } from "./bunker-clock.ts";
@@ -26,7 +26,7 @@ export async function createBunkerUri(
     if (reply.result === "appended") {
       const { bunker } = await current(log);
       // Each clock counts towards the end of the URI, so on a device whose clock is far off it is already over.
-      if (bunker?.secret === reply.secret && bunkerNow(api) + minimumLife > bunker.expiresAt)
+      if (bunker?.secret === reply.secret && bunkerClock(api) + minimumLife > bunker.expiresAt)
         throw new BunkerClockMismatch();
       uri.searchParams.set("secret", reply.secret);
       return uri.href;

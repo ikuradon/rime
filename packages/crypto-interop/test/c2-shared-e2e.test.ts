@@ -773,6 +773,23 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   }, 90_000);
 
+  test("t507: setting the device's clock ahead after the last answer of the server does not lengthen a new URI", async () => {
+    const real = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockImplementation(() => real() + 30_000);
+      const issued = await d1.log.issueBunkerSecret(
+        await current(d1.log),
+        expandTemplate("basic", null),
+      );
+      expect(issued.result).toBe("appended");
+      const end = required((await current(d1.log)).bunker, "live URI").expiresAt;
+      expect(end - Math.floor(real() / 1000)).toBeLessThanOrEqual(600);
+    } finally {
+      clock.mockRestore();
+    }
+  }, 60_000);
+
   test("t507: a blocked app is refused a live URI, and the URI stays unused", async () => {
     const key = clientKey();
     await (await bunker(key)).close();

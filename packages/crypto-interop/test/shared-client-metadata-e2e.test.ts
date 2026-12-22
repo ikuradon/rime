@@ -169,14 +169,14 @@ test.skipIf(!e2eEnabled)(
       });
       await delay(1100);
 
-      const connect = async (id: string, metadata: Record<string, string>) => {
+      const connect = async (id: string, metadata: Record<string, string>, wrong?: string) => {
         const issued = await d1.log.issueBunkerSecret(await current(d1.log), {
           signKinds: [],
           crypto: [],
         });
         if (issued.result !== "appended") throw new Error("Missing bunker secret");
         const sender = generateSecretKey();
-        const params = [signerKey, issued.secret, "", JSON.stringify(metadata)];
+        const params = [signerKey, wrong ?? issued.secret, "", JSON.stringify(metadata)];
         const seen = new Set(arrivals.keys());
         const content = nip44.encrypt(
           JSON.stringify({ id, method: "connect", params }),
@@ -237,6 +237,14 @@ test.skipIf(!e2eEnabled)(
         state: "connected",
         display: display(stopped.app, "Interrupted App", "int.example"),
       });
+
+      // 4. 有効な secret を持たない相手の申告は、断った記録に残さない。
+      const stranger = await connect("stranger", { name: "Stranger" }, "5e".repeat(32));
+      const refused = [...((await current(local.log)).shared?.historyCandidates.values() ?? [])]
+        .map(({ record }) => record)
+        .filter(({ client }) => client === stranger.app);
+      expect(refused).toMatchObject([{ result: "denied" }]);
+      expect(refused[0]?.display).toEqual(display(stranger.app));
 
       expect(
         issues.filter(

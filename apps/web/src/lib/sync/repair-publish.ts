@@ -114,7 +114,12 @@ async function saveRepaired(
   invariant(wrap !== undefined);
   const opened = verified.open(key, checkpoint, pinnedRound(round));
   try {
-    const state = readCheckpoint(opened, checkpoint.info.base, signerKey);
+    const state = readCheckpoint(
+      opened,
+      checkpoint.info.base,
+      signerKey,
+      checkpoint.header.rules_id,
+    );
     // 通常の読取りと同じく、公開した持ち越しの印を本文と照合して索引にする（tag_taken の照合に使う）。
     const index = carriedTagIndex(options, state, wrap, opened.carriedTags);
     const next = opened.anchor();

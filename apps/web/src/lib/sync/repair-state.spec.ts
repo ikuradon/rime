@@ -70,6 +70,7 @@ it("writes a candidate that the ordinary checkpoint reader accepts", () => {
     { state: plain, provisionalCount: 0, provisionalAt: () => {} },
     head,
     undefined,
+    undefined,
     3,
   );
   expect([...read.clients.keys()].toSorted()).toEqual([connected, blocked, later].toSorted());

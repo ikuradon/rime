@@ -135,13 +135,9 @@ function inbound(
     const eventId =
       request?.method === "sign_event" ? options.wasm.eventId(request.event) : undefined;
     const plain = displayFor(identity.client, options.userKey, request, eventId);
-    // The user sees which app used a bunker URI only afterwards, so its claimed name is always recorded. That needs
-    // no confirmed cutover: a reader without these records already stops at the URI's own record.
-    const pairing = request?.method === "connect" && request.secret !== null;
-    const display =
-      pairing || sharedClientMetadataWriter(options.api.protocol)
-        ? withClaimedClient(plain, request)
-        : plain;
+    const display = sharedClientMetadataWriter(options.api.protocol)
+      ? withClaimedClient(plain, request)
+      : plain;
     const input: Inbound = {
       options,
       context,
@@ -320,7 +316,7 @@ async function proposedDecision(
     return { ...base, decision: { kind: "allow" } };
   }
   const now =
-    parsed.request.method === "connect"
+    parsed.request.method === "connect" && parsed.request.secret !== null
       ? await bunkerTime(jobs.api)
       : request?.method === "sign_event"
         ? await signatureTime(jobs.api)
@@ -608,6 +604,11 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- the stage notifications mark each phase in order
 async function execute(input: Inbound, record: DecisionRecord): Promise<PushResult> {
+  // Only the live secret of a bunker URI connects here. The user sees which app used it only afterwards, so its
+  // claimed name is always recorded. That needs no confirmed cutover: a reader without these records already stops
+  // at the URI's own record.
+  if (record.effect?.kind === "connect")
+    input.display = withClaimedClient(input.display, input.request);
   const {
     options: { log, wasm },
     context,
@@ -705,8 +706,10 @@ async function beforeSign(
   return null;
 }
 
+/** Always asks the server: a device clock set back after an earlier answer would bring an expired URI back. */
 async function bunkerTime(api: SignerOptions["api"]): Promise<number> {
-  return Number.isNaN(await signatureTime(api)) ? Number.NaN : bunkerNow(api);
+  const fresh = await api.server().catch(() => null);
+  return fresh === null ? Number.NaN : bunkerNow(api, fresh);
 }
 
 async function signatureTime(api: SignerOptions["api"]): Promise<number> {

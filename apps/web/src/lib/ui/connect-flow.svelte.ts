@@ -13,7 +13,7 @@ import { untrack } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import { current } from "../signer/ledger.ts";
 import type { Permissions } from "../policy/index.ts";
-import { bunkerNow } from "../sync/bunker.ts";
+import { bunkerClock } from "../sync/bunker.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 import type {
   OutboundStatus,
@@ -57,7 +57,7 @@ const pageEnv: ConnectEnv = {
   shared: (account) => account.api.protocol === 2,
   signer: (account) => pageSigner(account),
   bunkerStatus: async (account, secret, expiresAt) =>
-    bunkerStatus(await current(account.log), secret, bunkerNow(account.api), expiresAt),
+    bunkerStatus(await current(account.log), secret, bunkerClock(account.api), expiresAt),
 };
 
 let harnessEnv: ConnectEnv | undefined;

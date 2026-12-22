@@ -14,7 +14,7 @@ import {
   type State,
 } from "./state.ts";
 import { readSharedCheckpoint, writeSharedCheckpoint } from "./shared-checkpoint.ts";
-import { readBunker } from "./bunker.ts";
+import { carryBunker } from "./bunker.ts";
 import { isClientMetadata, isPermissionsV2 } from "./shared-wire.ts";
 import { assertScopeReservations, isProvisional } from "./scope.ts";
 import {
@@ -97,6 +97,7 @@ export function readCheckpoint(
   opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
   base: SyncHead,
   signerKey?: string,
+  rulesId?: string,
   maximumVersion = 4,
 ): State {
   const raw = decode(opened.state);
@@ -121,7 +122,7 @@ export function readCheckpoint(
     invariant(hex(secret) && !state.secrets.has(secret));
     state.secrets.add(secret);
   }
-  if (raw["bunker"] !== undefined) state.bunker = readBunker(raw["bunker"], version);
+  carryBunker(state, raw["bunker"], version, rulesId);
   for (const request of raw["requests"] as unknown[]) {
     invariant(isRequestState(request, base.seq, version));
     const key = requestKey(request.original);

@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
+import { currentSyncRules } from "@rime/api-types";
 import { bunkerDeadline, bunkerNow, bunkerSeconds } from "./bunker.ts";
 import { checkpointState, readCheckpoint } from "./checkpoint.ts";
 import { applyRecord, emptyState, type State } from "./state.ts";
@@ -35,7 +36,10 @@ function fold(state: State, seq: number, record: LogRecord, at = issuedAt): Stat
   applyRecord(state, record, seq, at, author, 2);
   return state;
 }
-const server = (at: number) => ({ now: () => at });
+/** A server that says `at` now, and the time corrected with its answer. */
+const server = (at: number) => [{ now: () => at }, { server_time: at }] as const;
+/** The same after this device's clock moved by `by` since an earlier answer. */
+const moved = (at: number, by: number) => [{ now: () => at + by }, { server_time: at }] as const;
 const issued = () => fold(emptyState(), 1, issue());
 
 afterEach(() => {
@@ -76,6 +80,8 @@ test("a new URI, a cancellation and the deadline each end the old one, also afte
       provisionalAt: () => {},
     },
     { seq: 1, hash: "11".repeat(32) },
+    undefined,
+    currentSyncRules().rules_id,
   );
   expect(restored.bunker).toEqual({
     secret,
@@ -89,11 +95,15 @@ test("a new URI, a cancellation and the deadline each end the old one, also afte
 test("neither clock can lengthen a URI or bring back an expired one", () => {
   vi.useFakeTimers({ toFake: ["Date"], now: issuedAt * 1000 });
   // A server that is ahead when the URI is made, and one that goes back afterwards.
-  expect(bunkerDeadline(server(issuedAt + 9000))).toBe(issuedAt + bunkerSeconds);
+  expect(bunkerDeadline(...server(issuedAt + 9000))).toBe(issuedAt + bunkerSeconds);
   vi.setSystemTime((issuedAt + bunkerSeconds) * 1000);
-  expect(bunkerNow(server(issuedAt))).toBe(issuedAt + bunkerSeconds);
+  expect(bunkerNow(...server(issuedAt))).toBe(issuedAt + bunkerSeconds);
   // The same for this device's clock.
-  expect(bunkerDeadline(server(issuedAt))).toBe(issuedAt + bunkerSeconds);
+  expect(bunkerDeadline(...server(issuedAt))).toBe(issuedAt + bunkerSeconds);
   vi.setSystemTime(issuedAt * 1000);
-  expect(bunkerNow(server(issuedAt + bunkerSeconds))).toBe(issuedAt + bunkerSeconds);
+  expect(bunkerNow(...server(issuedAt + bunkerSeconds))).toBe(issuedAt + bunkerSeconds);
+  // The time corrected with an earlier answer moves together with this device's clock; the new answer does not.
+  expect(bunkerNow(...moved(issuedAt + bunkerSeconds, -30))).toBe(issuedAt + bunkerSeconds);
+  vi.setSystemTime((issuedAt + 30) * 1000);
+  expect(bunkerDeadline(...moved(issuedAt, 30))).toBe(issuedAt + bunkerSeconds);
 });

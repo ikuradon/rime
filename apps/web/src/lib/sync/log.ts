@@ -311,10 +311,15 @@ class DevicePermissionLog implements PermissionLog {
       const { api, wasm } = this.options;
       requireRequest((scope !== undefined) === (api.protocol === 2), "decision");
       const secret = wasm.newCandidate();
+      // The clocks may have moved since the last reading, so the end of the URI counts from a new one.
+      const scoped =
+        scope === undefined
+          ? {}
+          : { permissionsV2: scope, expiresAt: bunkerDeadline(api, await api.server()) };
       const reply = await this.append(after, {
         kind: "issue_secret",
         secret,
-        ...(scope === undefined ? {} : { permissionsV2: scope, expiresAt: bunkerDeadline(api) }),
+        ...scoped,
       });
       return reply.result === "appended" ? { ...reply, secret } : reply;
     } catch (error) {
