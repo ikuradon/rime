@@ -74,7 +74,7 @@ export function shared(history: ReturnType<typeof job>[] = [], policyState: unkn
     pendingApprovals: new Map(),
     choices: new Map(),
     once: new Map(),
-    historyCandidates: new Map(),
+    historyCandidates: new Map<string, unknown>(),
     history: new Map(history.map((row) => [row.record.jobId, row])),
     policy: policyState,
   };
@@ -85,6 +85,9 @@ export interface Fixtures {
   page: { url: URL };
   pages: unknown[];
   requests: string[];
+  /** 結果を尋ねたジョブと、サーバの答え（無ければ失敗）。 */
+  asked: string[];
+  outcomes: Map<string, unknown>;
   shared: unknown;
   /** true の間、サーバのフィードは通信に失敗する。 */
   offline: boolean;
@@ -97,8 +100,36 @@ export interface Fixtures {
   feedHook?: () => Promise<unknown>;
 }
 
+function fakeApi(fixtures: Fixtures) {
+  let index = 0;
+  const api = {
+    protocol: 2,
+    now: () => fixtures.clock?.() ?? NOW,
+    withSignal: () => api,
+    request: (_method: string, target: string) => {
+      const asked = /^\/v1\/jobs\/([0-9a-f]{64})\/outcome$/u.exec(target)?.[1];
+      if (asked !== undefined) {
+        fixtures.asked.push(asked);
+        const outcome = fixtures.outcomes.get(asked);
+        return outcome === undefined
+          ? Promise.reject(new Error("no answer"))
+          : Promise.resolve(outcome);
+      }
+      fixtures.requests.push(target);
+      if (fixtures.offline) return Promise.reject(new Error("offline"));
+      if (fixtures.feedHook !== undefined) return fixtures.feedHook();
+      const value = fixtures.pages[Math.min(index, fixtures.pages.length - 1)];
+      index += 1;
+      return Promise.resolve(value);
+    },
+  };
+  return api;
+}
+
 export function resetFixtures(fixtures: Fixtures): void {
   fixtures.requests = [];
+  fixtures.asked = [];
+  fixtures.outcomes = new Map();
   fixtures.pages = [feedPage([], 0)];
   fixtures.page.url = new URL("https://rime.example/history");
   fixtures.shared = shared();
@@ -108,7 +139,7 @@ export function resetFixtures(fixtures: Fixtures): void {
   fixtures.catchUpCalls = 0;
   delete fixtures.clock;
   delete fixtures.feedHook;
-  let index = 0;
+  const api = fakeApi(fixtures);
   Object.assign(fixtures.app, {
     phase: "ready",
     list: {
@@ -118,18 +149,7 @@ export function resetFixtures(fixtures: Fixtures): void {
     },
     account: {
       key: { publicKey: SELF },
-      api: {
-        protocol: 2,
-        now: () => fixtures.clock?.() ?? NOW,
-        request: (_method: string, target: string) => {
-          fixtures.requests.push(target);
-          if (fixtures.offline) return Promise.reject(new Error("offline"));
-          if (fixtures.feedHook !== undefined) return fixtures.feedHook();
-          const value = fixtures.pages[Math.min(index, fixtures.pages.length - 1)];
-          index += 1;
-          return Promise.resolve(value);
-        },
-      },
+      api,
       log: {
         catchUp: () => {
           fixtures.catchUpCalls += 1;

@@ -260,3 +260,22 @@ export async function replaceKit(page, path) {
   await saveKit(page, path);
   await popup.close();
 }
+
+/** How many requests 履歴 lists under each filter, and the last use of the one app, on this device. */
+export async function historyOn(page) {
+  await page.goto(`${webOrigin}/history`);
+  const rows = page.getByRole("tabpanel").getByRole("listitem");
+  await expect(rows.first()).toBeVisible();
+  await expect(page.getByText("結果を確かめています")).toHaveCount(0);
+  const listed = async (filter) => {
+    await button(page, filter).click();
+    return rows.count();
+  };
+  const counts = {
+    automatic: await listed("自動"),
+    allowed: await listed("確認して許可"),
+    denied: await listed("拒否"),
+  };
+  await page.goto(`${webOrigin}/clients`);
+  return { ...counts, used: await page.getByTestId("last-used").textContent() };
+}

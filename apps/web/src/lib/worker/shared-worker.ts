@@ -104,6 +104,8 @@ interface Delivery {
   /** The signer decided to ask the user. The server's reply to that may still be missing. */
   asked?: AskedRequest;
   shown?: "general" | "quiet" | "final";
+  /** The notice of this push was chosen before anything was known, so it does not say that the user is asked. */
+  neutral?: boolean;
 }
 
 /** The notice of a push that shows none of the job's own. It says what this push has verified, and nothing more. */
@@ -226,6 +228,9 @@ export class SharedWorker {
     } finally {
       clearTimeout(timer);
       await ensureNotice();
+      // The neutral notice came first, and the server's reply that shows the approval never arrived.
+      if (delivery.neutral === true && delivery.asked !== undefined && delivery.known === undefined)
+        await this.showLate(tag, account, job, delivery.asked, delivery);
       if (delivery.shown === undefined)
         this.options.diagnostic?.("notice-push-unshown", job, { attempt: delivery.instance });
     }
@@ -252,6 +257,18 @@ export class SharedWorker {
     if (delivery.shown === undefined) await this.showCommon(account, job, delivery);
   }
 
+  private async showLate(
+    tag: string,
+    account: string,
+    job: string,
+    asked: AskedRequest,
+    delivery: Delivery,
+  ): Promise<void> {
+    await this.present(tag, (release) =>
+      this.showAsked(account, job, asked, delivery, release, true),
+    ).catch(() => {});
+  }
+
   /** The approval notice from memory, while the server's reply or the stored form is still missing. */
   private async showAsked(
     account: string,
@@ -259,6 +276,7 @@ export class SharedWorker {
     { fence, client, display }: AskedRequest,
     delivery: Delivery,
     release: () => void,
+    late = false,
   ): Promise<void> {
     const tag = jobTag(account, job);
     const instance = delivery.instance;
@@ -269,7 +287,7 @@ export class SharedWorker {
       const settings = await this.withNotificationStorage((signal) =>
         notificationSettings(this.options.db, signal),
       );
-      if (delivery.shown !== undefined) return;
+      if (late ? delivery.shown === "final" : delivery.shown !== undefined) return;
       const { deadline } = delivery;
       const form = { account, job, deadline, fence, client, display };
       if (
@@ -295,6 +313,7 @@ export class SharedWorker {
     release: () => void,
   ): Promise<void> {
     const instance = crypto.randomUUID();
+    delivery.neutral = true;
     const { deadline, keepAlive } = delivery;
     const tag = jobTag(account, job);
     const spec = jobNotice(account, job, deadline, false);
@@ -420,9 +439,12 @@ export class SharedWorker {
     reason: NoticeReason,
   ): Promise<void> {
     const spec = commonNotice(account, job, delivery, silent);
+    delivery.neutral = delivery.asked === undefined && delivery.known === undefined;
     // oxlint-disable-next-line eslint/no-await-in-loop -- each retry gets its own bounded OS attempt
     for (let i = 0; i < COMMON_ATTEMPTS && delivery.shown === undefined; i++) {
-      const remaining = delivery.until - Date.now();
+      // iOS may stop the worker past the deadline. A push without any notice counts against the subscription, so the
+      // first attempt is always made.
+      const remaining = i === 0 ? COMMON_ATTEMPT_MS : delivery.until - Date.now();
       if (remaining <= 0) return;
       const instance = crypto.randomUUID();
       const display = this.show(spec, job, "temporary", instance, {
@@ -430,7 +452,7 @@ export class SharedWorker {
         reason,
         temporary: true,
         beforeIssue: () => {
-          if (delivery.shown !== undefined || Date.now() >= delivery.until)
+          if (delivery.shown !== undefined || (i > 0 && Date.now() >= delivery.until))
             throw commonDisplaySuperseded;
         },
       }).then((shown) => {
@@ -1128,7 +1150,8 @@ export class SharedWorker {
     )
       delivery.known = endedAs(outcome);
     else if (result.paired !== undefined) delivery.known = "paired";
-    else if (delivery.known === "pressed" && result.result !== "error")
+    // A recorded decision can also be resumed after the user was to be asked again.
+    else if ((delivery.known === "pressed" || result.pressed === true) && result.result !== "error")
       delivery.known = "delivered";
     else delivery.known = automaticStatus[result.result ?? "ok"];
   }

@@ -64,7 +64,8 @@ export type PushResult =
       eventId: string;
       display?: ApprovalDisplay;
       automatic?: boolean;
-      /** The answer the app got: the result, a refusal by the rules or the user, or another error. */
+      pressed?: boolean;
+      /** The answer the app got: the result, a refusal by the rules or the user (`pressed`), or another error. */
       result?: "ok" | "denied" | "error";
       client?: string;
       /** What a new connection by bunker URI was granted. */

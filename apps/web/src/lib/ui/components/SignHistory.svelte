@@ -11,7 +11,8 @@
   import type { IconName } from "../icons.ts";
   import Icon from "./Icon.svelte";
 
-  let { view, now }: { view: HistoryView; now: number } = $props();
+  // checking: 結果をサーバに尋ねている。
+  let { view, now, checking }: { view: HistoryView; now: number; checking: boolean } = $props();
 
   type Filter = "all" | "automatic" | "manual" | "denied";
   const FILTERS: readonly { id: Filter; text: string }[] = [
@@ -58,6 +59,8 @@
   </ul>
 {/if}
 
+{#if checking}<p class="muted small" role="status">結果を確かめています…</p>{/if}
+
 <div class="filters" role="group" aria-label="絞り込み">
   {#each FILTERS as item (item.id)}
     <button type="button" aria-pressed={filter === item.id} onclick={() => (filter = item.id)}>
@@ -90,9 +93,13 @@
     {/each}
   </ul>
 {:else}
-  {#if pending.length === 0}
+  {#if checking}
+    <!-- まだ無いとは言えない。 -->
+  {:else if view.rows.length > 0}
+    <p class="muted">この絞り込みに当てはまる記録はありません。</p>
+  {:else if pending.length === 0}
     <section class="card">
-      <h2>まだ記録がありません</h2>
+      <h2>直近 {HISTORY_HOURS} 時間の記録はありません</h2>
       <p class="muted">
         署名・暗号化・復号の結果が確定すると、ここに並びます。承認待ちは、結果が出るまで成功には数えません。
       </p>
@@ -103,6 +110,7 @@
 {/each}
 
 <p class="muted small">
-  通知の設定にかかわらず、自動の処理も、すべてここに残ります。メッセージの本文や秘密は残しません。この端末に残すのは、直近
-  {HISTORY_HOURS} 時間ぶんです。 申告されたアプリの名前は、確かめられていないので「未検証」と一緒に出しています。
+  通知の設定にかかわらず、Rime
+  が自動で処理した要求も、ほかの端末で処理した要求も、アプリへの応答をサーバが確かめたものをここに出します。出すのは直近
+  {HISTORY_HOURS} 時間ぶんです。メッセージの本文や秘密は残しません。申告されたアプリの名前は、確かめられていないので「未検証」と一緒に出しています。
 </p>
