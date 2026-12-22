@@ -192,8 +192,9 @@ impl WebPush {
         Some(work.version),
       )
       .await;
-    let retry = (outcome == Delivery::Retry).then(|| self.0.clock.now().saturating_add(5));
-    self.0.store.finish_approval_push(work, retry).await
+    let now = self.0.clock.now();
+    let retry = (outcome == Delivery::Retry).then(|| now.saturating_add(5));
+    self.0.store.finish_approval_push(work, retry, now).await
   }
 
   async fn deliver_queued(&self, work: PushDelivery) -> Result<()> {

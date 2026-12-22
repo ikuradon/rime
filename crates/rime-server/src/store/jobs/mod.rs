@@ -831,7 +831,7 @@ impl Database {
     Ok(id)
   }
 
-  fn claim_job(
+  pub(in crate::store) fn claim_job(
     &mut self,
     id: Id,
     account: Id,
@@ -911,7 +911,7 @@ impl Database {
     if request.is_some() {
       signing::check_ecdh_budget(&self.main, account, now)?;
     }
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     if let Some(old) = job.lease {
       drop_rounds(&tx, &old.id)?;
     }
@@ -967,9 +967,12 @@ impl Database {
     } else {
       self.terminal_intent(job, state, None)?
     };
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     if let Some(lease) = job.lease {
       drop_rounds(&tx, &lease.id)?;
+    }
+    if state == "queued" {
+      delivery::repeat_approval_push(&tx, job.id, now)?;
     }
     clear_lease(&tx, job.id, state, Some(now))?;
     let seq = shared::record_terminal_choice(&tx, job.id, op)?;
@@ -1119,6 +1122,14 @@ fn clear_lease(tx: &Connection, id: Id, state: &str, now: Option<u64>) -> rusqli
 }
 
 pub(super) fn invalidate_leases(tx: &Connection) -> rusqlite::Result<()> {
+  let leased = tx
+    .prepare("SELECT id FROM jobs WHERE state = 'leased'")?
+    .query_map([], |row| row.get(0))?
+    .collect::<rusqlite::Result<Vec<Id>>>()?;
+  for id in leased {
+    // No wall clock is needed: the notice is due 15 seconds after the last one.
+    delivery::repeat_approval_push(tx, id, 0)?;
+  }
   clear_matching_leases(
     tx,
     "SELECT id, lease_id FROM jobs WHERE state = 'leased'",

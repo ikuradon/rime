@@ -1,13 +1,44 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use rime_api::{Hex32, Nip46Request, PushMessage};
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{Clock, CounterKind, Database, Device, Id, IncomingJob, JobError, JobResult, Store};
 use crate::store::push::PUSH;
 
 const PUSH_INTERVAL: u64 = 15;
 pub(super) const JOB_LIFETIME: u64 = 120;
+
+/// How often one wait (one fence) can be announced again because an attempt on it ended unfinished.
+const APPROVAL_REPEATS: u32 = 5;
+
+/// Wakes the device again whose attempt on a waiting approval ended unfinished.
+///
+/// Call this before clearing such a lease. A device takes a lease on a job with
+/// a recorded wait to carry out a saved press, or to ask again after permissions
+/// were narrowed. Nobody else would finish either, so only that device is woken.
+/// Asking again records the wait under a new fence and starts a new count.
+pub(super) fn repeat_approval_push(tx: &Connection, job: Id, now: u64) -> rusqlite::Result<()> {
+  let due: Option<u64> = tx
+    .query_row(
+      "UPDATE job_approval_waits SET repeats = repeats + 1
+       WHERE job_id = ?1 AND repeats < ?2
+         AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND state = 'leased')
+       RETURNING max(?3, coalesce(pushed_at, started_at) + ?4)",
+      params![job, APPROVAL_REPEATS, now, PUSH_INTERVAL],
+      |row| row.get(0),
+    )
+    .optional()?;
+  if let Some(due) = due {
+    tx.execute(
+      "INSERT OR REPLACE INTO job_approval_pushes
+       SELECT j.id, s.device_key, s.version, ?2
+       FROM jobs j JOIN push_subscriptions s ON s.device_key = j.device_key WHERE j.id = ?1",
+      params![job, due],
+    )?;
+  }
+  Ok(())
+}
 
 pub(crate) struct ApprovalPush {
   pub job: Id,
@@ -28,6 +59,7 @@ impl Store {
           "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline
          FROM job_approval_pushes p JOIN jobs j ON j.id = p.job_id
          WHERE p.next_attempt_at <= ?1 AND j.deadline > ?1
+           AND NOT (j.state = 'leased' AND j.device_key = p.device_key)
          ORDER BY p.next_attempt_at, j.id, p.device_key LIMIT 16",
         )?;
         Ok(
@@ -51,20 +83,26 @@ impl Store {
     &self,
     work: ApprovalPush,
     retry_at: Option<u64>,
+    now: u64,
   ) -> anyhow::Result<()> {
     self.run(move |db| {
+      let tx = db.main.transaction()?;
       if let Some(retry_at) = retry_at {
-        db.main.execute(
+        tx.execute(
           "UPDATE job_approval_pushes SET next_attempt_at = ?4 WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
           params![work.job, work.device, work.version, retry_at],
         )?;
       } else {
-        db.main.execute(
+        tx.execute(
           "DELETE FROM job_approval_pushes WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
           params![work.job, work.device, work.version],
         )?;
+        tx.execute(
+          "UPDATE job_approval_waits SET pushed_at = ?2 WHERE job_id = ?1",
+          params![work.job, now],
+        )?;
       }
-      Ok(())
+      Ok(tx.commit()?)
     }).await
   }
 

@@ -776,7 +776,7 @@ impl Database {
     let fixed = check_ecdh_peer(job, purpose, peer)?;
     let peer_key = PublicKey::from_bytes(peer).map_err(|_| JobError::Invalid)?;
     let share = self.load_job_share(pair)?;
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     check_ecdh_budget(&tx, job.account, now)?;
     tx.execute(
       "INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)

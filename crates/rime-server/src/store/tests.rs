@@ -341,6 +341,8 @@ fn crash_worker() {
     assert!(db.confirm_restore(NOW).unwrap());
   } else if stage == "job_binding_intent_committed" {
     jobs::crash_after_binding_intent(&mut db);
+  } else if stage == "job_claim_local_committed" {
+    jobs::crash_in_claim(&mut db);
   } else if stage == "job_t1" {
     let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
     jobs::crash_after_job_t1(&mut db, id);
@@ -950,7 +952,6 @@ fn restore_reapplies_tombstone_and_preserves_replays() {
 fn nonce_consumption_is_durable_at_both_commit_boundaries() {
   for stage in [
     "before_nonce_commit",
-    "nonce_burning",
     "nonce_local_committed",
     "nonce_main_committed",
   ] {
@@ -978,14 +979,6 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
             .get::<_, i64>(0))
           .unwrap(),
         0
-      );
-    } else if stage == "nonce_burning" {
-      assert_eq!(
-        local
-          .query_row("SELECT burning FROM secret_nonces", [], |row| row
-            .get::<_, i64>(0))
-          .unwrap(),
-        1
       );
     } else {
       assert_eq!(count(&local, "secret_nonces"), 0);
@@ -1023,7 +1016,7 @@ fn dual_nonce_write_failure_closes_attempt_before_retry_and_after_restart() {
     let id = db.issue_nonce(&TARGET, PURPOSE, &initial, NONCE).unwrap();
     db.local
       .execute_batch(
-        "CREATE TRIGGER fail_burn BEFORE UPDATE OF burning ON secret_nonces
+        "CREATE TRIGGER fail_burn BEFORE DELETE ON secret_nonces
        BEGIN SELECT RAISE(ABORT, 'synthetic local failure'); END;",
       )
       .unwrap();
@@ -1072,6 +1065,31 @@ fn dual_nonce_write_failure_closes_attempt_before_retry_and_after_restart() {
       NONCE
     );
   }
+}
+
+#[test]
+fn nonce_whose_deletion_fails_is_never_released() {
+  let files = Files::new();
+  let mut db = files.open();
+  let id = db
+    .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
+    .unwrap();
+  db.local
+    .execute_batch(
+      "CREATE TRIGGER fail_burn BEFORE DELETE ON secret_nonces
+       BEGIN SELECT RAISE(ABORT, 'synthetic local failure'); END;",
+    )
+    .unwrap();
+  let consume = |db: &mut Database| db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None));
+  assert!(consume(&mut db).is_err());
+  db.local.execute_batch("DROP TRIGGER fail_burn;").unwrap();
+  // The envelope is still there, but main.db recorded the attempt.
+  assert_eq!(count(&db.local, "secret_nonces"), 1);
+  assert!(consume(&mut db).is_err());
+  drop(db);
+  let mut db = files.open();
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert!(consume(&mut db).is_err());
 }
 
 #[test]

@@ -255,7 +255,7 @@ impl Database {
     enrollment: &Id,
     guard: &NonceGuard,
     nonce: &PersistedCheckNonce,
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(
       enrollment,
@@ -271,7 +271,7 @@ impl Database {
     binding: &JobNonceBinding,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(binding.target(), binding.purpose(), guard, value, publish)
   }
@@ -282,7 +282,7 @@ impl Database {
     purpose: &str,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.check_nonce_guard(guard)?;
     let id: Id = random()?;
@@ -306,7 +306,7 @@ impl Database {
       "INSERT INTO secret_nonces (id, purpose, envelope) VALUES (?1, ?2, ?3)",
       params![id, purpose, envelope],
     )?;
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     tx.execute(
       "INSERT INTO nonce_refs VALUES (?1, ?2, ?3, 0)
        ON CONFLICT (target, purpose) DO UPDATE SET nonce_id = excluded.nonce_id, consumed = 0",
@@ -419,32 +419,25 @@ impl Database {
     )
   }
 
+  /// Takes the envelope out of `local.db` in one FULL commit. The caller gets it
+  /// only after that commit, so a nonce that was used cannot be found again.
   fn delete_nonce(&mut self, id: &Id, purpose: &str) -> Result<Option<Vec<u8>>> {
-    // The durable burning mark prevents fallback to a usable row if deletion fails.
-    let claim = self.local.transaction()?;
-    let claimed = claim.execute(
-      "UPDATE secret_nonces SET burning = 1 WHERE id = ?1 AND purpose = ?2 AND burning = 0",
-      params![id, purpose],
-    )?;
+    let tx = self.local.transaction()?;
+    let envelope = tx
+      .query_row(
+        "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 0 RETURNING envelope",
+        params![id, purpose],
+        |r| r.get(0),
+      )
+      .optional()?;
     #[cfg(test)]
     (self.checkpoint)("before_nonce_commit");
-    claim.commit()?;
-    if claimed != 1 {
-      return Ok(None);
-    }
-    #[cfg(test)]
-    self.at("nonce_burning");
-
-    let tx = self.local.transaction()?;
-    let envelope = tx.query_row(
-      "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 1 RETURNING envelope",
-      params![id, purpose], |r| r.get(0),
-    ).optional()?;
     tx.commit()?;
     Ok(envelope)
   }
 
   pub(super) fn prune_nonces(&mut self) -> Result<()> {
+    // Earlier versions marked a nonce before deleting it.
     self
       .local
       .execute("DELETE FROM secret_nonces WHERE burning = 1", [])?;

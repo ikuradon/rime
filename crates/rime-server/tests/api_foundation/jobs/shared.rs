@@ -1654,6 +1654,74 @@ async fn shared_first_defer_records_one_announcement_per_subscription() {
 }
 
 #[tokio::test]
+async fn approval_asked_again_gets_all_its_repeated_notices() {
+  let f = shared_fixture(300).await;
+  f.main()
+    .execute(
+      "INSERT INTO push_subscriptions VALUES (?1, 1)",
+      [f.device_id()],
+    )
+    .unwrap();
+  let id = f
+    .enqueue("asked again after permissions were narrowed")
+    .await;
+  let sent = |at: u64| {
+    let db = f.main();
+    db.execute("DELETE FROM job_approval_pushes WHERE job_id = ?1", [id])
+      .unwrap();
+    db.execute(
+      "UPDATE job_approval_waits SET pushed_at = ?2 WHERE job_id = ?1",
+      rusqlite::params![id, at],
+    )
+    .unwrap();
+  };
+  // Takes the waiting approval at a time, stops, and returns when the notice is due again.
+  let cut_off = async |approval: &rime_api::ApprovalWait, at: u64| -> Option<u64> {
+    f.files.clock.set(at);
+    let claim: JobClaim = ok(&f.job_post(id, "claim", &claim_for(approval)).await);
+    let release = JobRelease {
+      lease: lease(&claim),
+    };
+    assert_eq!(
+      f.job_post(id, "release", &release).await.0,
+      StatusCode::NO_CONTENT
+    );
+    f.main()
+      .query_row(
+        "SELECT max(next_attempt_at) FROM job_approval_pushes WHERE job_id = ?1",
+        [id],
+        |row| row.get(0),
+      )
+      .unwrap()
+  };
+
+  let first = f.claim_http(id).await;
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&first, 7, 8)).await);
+  let (_, narrowed) = wait(&f, id, &first).await;
+  sent(NOW);
+  // Nobody pressed: the device only tries to ask again.
+  for at in [20, 40, 60, 80, 100].map(|offset| NOW + offset) {
+    assert_eq!(cut_off(&narrowed, at).await, Some(at));
+    sent(at);
+  }
+  assert_eq!(cut_off(&narrowed, NOW + 105).await, None);
+  let again: JobClaim = ok(&f.job_post(id, "claim", &claim_for(&narrowed)).await);
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&again, 7, 8)).await);
+  let (_, approval) = wait(&f, id, &again).await;
+  assert_ne!(approval.fence, narrowed.fence);
+  assert_eq!(approval.deadline, narrowed.deadline);
+
+  // The user presses. The last notice was sent at 100, so the next one waits until 115.
+  assert_eq!(cut_off(&approval, NOW + 110).await, Some(NOW + 115));
+  sent(NOW + 115);
+  for at in [140, 160, 180, 200].map(|offset| NOW + offset) {
+    assert_eq!(cut_off(&approval, at).await, Some(at));
+    sent(at);
+  }
+  assert_eq!(cut_off(&approval, NOW + 220).await, None);
+}
+
+#[tokio::test]
 async fn shared_unbound_work_can_drain_then_start_legacy() {
   let f = shared_fixture(300).await;
   let id = f.enqueue("rollback before any binding").await;
