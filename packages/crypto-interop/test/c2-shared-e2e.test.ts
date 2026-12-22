@@ -813,10 +813,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     expect(
       await rawRequest(key, { method: "connect", params: [signerKey, secret, perms] }),
     ).toMatchObject({ result: "ack" });
-    expect((await current(d1.log)).permissionsV2?.(getPublicKey(key))).toEqual({
-      signKinds: [7],
-      crypto: [],
-    });
+    // The device confirms the session in the log just after it answers.
+    await expect
+      .poll(async () => (await current(d1.log)).permissionsV2?.(getPublicKey(key)), {
+        timeout: 15_000,
+      })
+      .toEqual({ signKinds: [7], crypto: [] });
   }, 60_000);
 
   test("t507: two apps use one URI at the same moment on two devices: one connects, the other gets an error, a resend repeats the answer", async () => {
