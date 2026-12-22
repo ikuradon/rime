@@ -320,6 +320,8 @@ S4 の制御（`controller.svelte.ts`、S4 の `:283-295` `requestClose`、`:322
 UI-S6 の計画の 4.6・5.2.1 の 2 と同じ形。**基点**は S5a の基点の main（S4・S6 の後）。S5a の製品の動作は基点と同じ
 なので、S5a の上で測った値を基点の値として固定する。
 
+- **削除（t503）**: 画面の側の基準の試験 `e2e/devices-sas-regression.spec.ts` と基準の値は、S5 の終了後に削除した。今の画面の
+  振る舞いは `e2e/sheet-devices-sas*.spec.ts` が確かめる。以下の記述は当時の計画。
 - **置き場所（PR ごと）**:
   - **S5a**: 基準の試験 `apps/web/src/lib/ui/sas-baseline.integration.spec.ts`（実 WASM・実サーバ。`sas-relay.integration.spec.ts`
     と同じ `launchDeviceServer` と HTTP の横取りで数える）と `apps/web/e2e/devices-sas-regression.spec.ts`（作り物の

@@ -10,8 +10,14 @@ default:
 install:
   pnpm install --frozen-lockfile
 
-# Every check CI runs: fmt, lint, type check and tests for Rust and TS.
+# Local check: fmt, lint, type check and tests for Rust and TS. apps/web tests run here without
+# the wasm package, so wasm-dependent tests are skipped; run `just build` and `just test-web-wasm`
+# for those. CI runs the web tests only that second way (see check-ci).
 check: check-rust check-ts
+
+# What the CI "check" step runs: `check` without the apps/web tests, which CI runs once, after the
+# build, with `just test-web-wasm`.
+check-ci: check-rust check-ts-ci
 
 # Rust: rustfmt, clippy (native and wasm32) with -D warnings, tests (native,
 # and wasm32 tests under Node).
@@ -28,6 +34,11 @@ check-rust:
 # .svelte, svelte-check, tests.
 check-ts:
   pnpm run check
+
+# check-ts without the apps/web tests.
+check-ts-ci:
+  pnpm run check:static
+  pnpm exec vp run --filter './apps/*' --filter './packages/*' --filter '!@rime/web' test
 
 # Apply every available formatter and autofix.
 fix:

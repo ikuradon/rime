@@ -32,11 +32,37 @@ const root = fileURLToPath(new URL("../../../../../", import.meta.url));
 const pkg = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
 const binary = resolve(root, process.env["CARGO_TARGET_DIR"] ?? "target", "debug/rime-server");
 const publicOrigin = "https://rime.example";
-const { mkdtemp, readFile, rm, writeFile } = promises;
+const { mkdtemp, readFile, readdir, rm, writeFile } = promises;
 
 export const available = existsSync(new URL("rime_wasm.js", pkg)) && existsSync(binary);
 if (!available && process.env["RIME_REQUIRE_WASM"] === "1") {
   throw new Error("Build rime-server and rime-wasm before running the device integration tests");
+}
+
+/** A live owner, including one this user may not signal. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+  }
+}
+
+/**
+ * A spec that times out, throws or is killed never reaches `close()`, so its directory stays. The
+ * name carries the owner's process ID: remove only directories whose owner has exited, so a parallel
+ * run keeps its own. Best effort; another user's directory cannot be removed and is left.
+ */
+async function removeAbandonedDirectories(): Promise<void> {
+  const temporary = tmpdir();
+  await Promise.all(
+    (await readdir(temporary)).map(async (name) => {
+      const owner = /^rime-device-(\d+)-/u.exec(name)?.[1];
+      if (owner === undefined || running(Number(owner))) return;
+      await rm(join(temporary, name), { recursive: true, force: true }).catch(() => {});
+    }),
+  );
 }
 
 export function requestUrl(input: string | URL | Request): string {
@@ -243,7 +269,8 @@ export async function launchDeviceServer(
     initSync(input: { module: Uint8Array }): unknown;
   };
   wasm.initSync({ module: await readFile(new URL("rime_wasm_bg.wasm", pkg)) });
-  const directory = await mkdtemp(join(tmpdir(), "rime-device-"));
+  await removeAbandonedDirectories();
+  const directory = await mkdtemp(join(tmpdir(), `rime-device-${process.pid}-`));
   let server: ChildProcess | undefined;
   try {
     const keyFile = join(directory, "master.key");
