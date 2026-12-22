@@ -131,7 +131,7 @@ server・API の境目の型・core・wasm・CSP の変更は不要。R1d-1 の 
 
 ## 試験と受け入れ
 
-- **Chromium の push 配送なし。** 既存の `apps/web/scripts/test-confirmation-click.mjs` と UI-S の実ブラウザ試験を使う。
+- **Chromium の push 配送なし。** 当時の `apps/web/scripts/test-confirmation-click.mjs`（CI で動かさず、t503 で削除）と UI-S の実ブラウザ試験を使う。
   `RIME_UI_HARNESS` 等と同様の試験用ビルド定数で、SW の **push の処理中だけ** `approval.changed` の
   BroadcastChannel と SW→ページの `postMessage` を落とし、注入した回の配送先の窓を 0 と記録する。
   push の保存・outcome・確認画面を通し、両方の受信が無いことを確かめる。ページ起点の decide/resume の配送・受信は維持し、

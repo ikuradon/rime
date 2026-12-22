@@ -530,6 +530,7 @@ S4 の端末の失効の動きは変えない）:
 同じなので、S6a の上で通る値が main の値）。S6b はこの試験を変えずに通す。S6 で良くなる順だけ、期待する値を
 main の値以下に書き換え、その行に「S6 で減る」と書く。増える行があれば退行で、受け入れない。
 
+- 削除（t503）: 次の二つの基準の試験と基準の値は、S6 の終了後に削除した。以下は当時の計画。
 - 置き場所: 結合試験 `apps/web/src/lib/ui/client-regression.integration.spec.ts`（本物の流れ・今の結合試験と同じ偽の
   ログ・二つの「文書」で共有する Web Lock と保存。`fake-indexeddb`）と、Playwright `apps/web/e2e/clients-regression.spec.ts`
   （作り物の流れ。画面の文と呼び出しの数）。

@@ -48,7 +48,7 @@ import {
  * 値（`sas-baseline-values.ts`）を記録する。S5a は製品を変えないので、ここで通る値が main の値。S5b はこの試験を、
  * 4.1 の「S5 で変わる」行（N2a・N2b・N3・N6a〜c・N7・N8）の操作の経路と文のほかは変えずに通す（数は基準以下）。
  *
- * ページの側（画面の文・呼び出しの数・ガード・再読み込み・タブ・リンク・R1c）は `e2e/devices-sas-regression.spec.ts`。
+ * ページの側（画面の文・ガード・再読み込み・リンク・R1c）は `e2e/sheet-devices-sas*.spec.ts`。
  * UI-S5b: 同じ観測の点と数え方で、本物の試行（`D1SasAttempt` と `runD1Sas`）の止め方を `sas-stop.integration.spec.ts`
  * で測り、ここの基準の値（`SAS_FLOW_BASELINE`）以下であることを比べる（L125 の 1・2）。共通の手順は
  * `sas-integration/integration-support.ts` に移した（中身は変えていない）。
