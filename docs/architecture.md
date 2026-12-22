@@ -391,6 +391,7 @@ Web Push の購読や他端末の失効要求はサーバへの操作で、上�
   文書の ID と畳んだ件数だけを保存する。
 - `app-state`（t511）。ビルド ID、通知の許可（`default`・`denied`・`granted`・`unsupported`）、購読の有無
   （`present`・`absent`・`unsupported`）が変わったときだけ書く。購読の endpoint や鍵は読んでも保存しない。
+  購読の有無は通知が `granted` のときだけ調べる（アプリが起動時に購読を読むのもこの状態だけ）。
 
 `push-windows`、`click-windows`、`notification-issued`、`notification-tapped`、`probe-received`、`push-done` と
 `probe-declarative-*` は SW の書き込みに限る。診断には任意の URL・本文・例外文字列・資格情報を保存しない。
