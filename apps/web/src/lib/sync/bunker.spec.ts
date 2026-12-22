@@ -43,7 +43,7 @@ afterEach(() => {
 });
 
 test("every device refuses a use outside the chosen scope, a second use and a longer life", () => {
-  expect(() => fold(issued(), 2, connect({ signKinds: [1, 0], crypto: [] }))).toThrow(InvalidLog);
+  expect(() => fold(issued(), 2, connect({ signKinds: [0, 1], crypto: [] }))).toThrow(InvalidLog);
   expect(() =>
     fold(
       issued(),
