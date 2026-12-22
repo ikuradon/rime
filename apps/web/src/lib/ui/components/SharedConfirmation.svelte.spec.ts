@@ -12,6 +12,7 @@ import { displayHash } from "../../sync/shared-wire.ts";
 import { emptySharedState, historyKey } from "../../sync/shared-state.ts";
 import type { HistoryCandidate } from "../../sync/shared-types.ts";
 import type { CatchUpResult } from "../../sync/types.ts";
+import { ApiFailure } from "../../api/error.ts";
 import { requestExpiredNotice } from "../../signer/shared-proposal.ts";
 import type { Account } from "../account-flow.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
@@ -156,6 +157,45 @@ test.each([
     expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("ready");
   },
 );
+
+test("opening the link of a request no device took starts it once, however often the page reads the server", async () => {
+  mocks.outcome.mockResolvedValue({ job_id: job, state: "open", session_applied: false });
+  await setup();
+  expect(await screen.findByText("要求の状態を確認しています。")).toBeTruthy();
+  await waitFor(() => {
+    expect(mocks.wake).toHaveBeenCalledOnce();
+  });
+  expect(mocks.wake).toHaveBeenCalledWith({ type: "approval.resume", account: accountId, job });
+  const reads = mocks.outcome.mock.calls.length;
+  await waitFor(() => {
+    // A read that is still running takes no other one.
+    window.dispatchEvent(new Event("pageshow"));
+    expect(mocks.outcome.mock.calls.length).toBeGreaterThan(reads);
+  });
+  await screen.findByText("要求の状態を確認しています。");
+  expect(mocks.wake).toHaveBeenCalledOnce();
+});
+
+test("a request another device is working on is not started from the link", async () => {
+  mocks.outcome.mockResolvedValue({
+    job_id: job,
+    state: "open",
+    lease_expires_at: 1060,
+    session_applied: false,
+  });
+  await setup();
+  expect(await screen.findByText("要求の状態を確認しています。")).toBeTruthy();
+  expect(mocks.outcome).toHaveBeenCalled();
+  expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+test("a link to an unknown or foreign request starts nothing and says so", async () => {
+  mocks.outcome.mockRejectedValue(new ApiFailure("not_found", 404));
+  await setup();
+  expect(await screen.findByText(/この要求は見つかりません/u)).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(mocks.wake).not.toHaveBeenCalled();
+});
 
 test("a reopened waiting form requires the same persisted fence and deadline", async () => {
   mocks.outcome.mockResolvedValue(wait);

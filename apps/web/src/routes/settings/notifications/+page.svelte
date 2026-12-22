@@ -21,11 +21,7 @@
   import { afterStartup } from "../../../lib/ui/sheet/availability.ts";
   import { createSheetController } from "../../../lib/ui/sheet/controller.svelte.ts";
   import DiagnosticsPanel from "../../diagnostics/DiagnosticsPanel.svelte";
-  import {
-    NOTICE_APPROVAL_FALLBACK,
-    NOTICE_SHARED_JOB,
-    NOTICE_UPDATE,
-  } from "../../../lib/worker/notice.ts";
+  import { JOB_NOTICES, NOTICE_SHARED_JOB } from "../../../lib/worker/notice.ts";
 
   const push = $derived(pushState(app.push));
   // 通知の診断のシート（docs/ui-sheets.md 3.5）。通知の設定から開くときだけシート。直リンク・試験の通知の着地・
@@ -195,9 +191,9 @@
         <p class="error" role="alert">通知の設定を保存できませんでした。{saveFailure}</p>
       {/if}
       <p class="muted small">
-        要求を受け取った直後は、設定にかかわらず「{NOTICE_SHARED_JOB}」と表示することがあります。
-        承認待ちの詳細をすぐに表示できないときは、「{NOTICE_APPROVAL_FALLBACK}」と知らせます。
-        自動処理の通知をオフにしていても、「{NOTICE_UPDATE}」という音の鳴らない一時通知が出ることがあります。
+        処理の結果がすぐに分からないときは、設定にかかわらず「{NOTICE_SHARED_JOB}」と表示します。
+        承認待ちの詳細をすぐに表示できないときは、「{JOB_NOTICES.approval}」と知らせます。
+        自動処理の通知をオフにしていても、「{JOB_NOTICES.automatic}」のように結果だけを知らせる、音の鳴らない通知が出ます。
       </p>
 
       <h2 class="section">ロック画面での見え方（例）</h2>

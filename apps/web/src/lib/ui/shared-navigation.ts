@@ -162,7 +162,14 @@ export function approvalOutcome(
 }
 
 /** How a completed request ended, as the encrypted history of the server's selected response says. */
-export type EndResult = "approved" | "denied" | "failed" | "signature_expired";
+export type EndResult =
+  | "approved"
+  | "denied"
+  /** Rime answered by the saved permissions. Nobody was asked. */
+  | "automatic"
+  | "refused"
+  | "failed"
+  | "signature_expired";
 
 /**
  * Match the encrypted history to the server's selected response. The outcome alone does not tell an approval from a
@@ -193,13 +200,15 @@ function resultOf({
   record,
 }: NonNullable<ReturnType<typeof historyFromOutcome>>): EndResult | undefined {
   if (record.kind !== "job_history") return undefined;
-  if (record.result === "ok") return "approved";
+  const manual = record.mode === "manual";
+  if (record.result === "ok") return manual ? "approved" : "automatic";
   if (
     (record.display.eventKind === 27235 || record.display.eventKind === 24242) &&
     record.display.summary === requestExpiredNotice
   )
     return "signature_expired";
-  return record.result === "denied" ? "denied" : "failed";
+  if (record.result !== "denied") return "failed";
+  return manual ? "denied" : "refused";
 }
 
 /** The server gives a new job this long, from the moment it received the request (`JOB_LIFETIME`, rime-server). */
