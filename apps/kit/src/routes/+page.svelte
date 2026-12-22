@@ -1,6 +1,6 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- The F9 diagnosis joins the file check. The page coordinates file verification and the recovery popup.
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import {
     activateReplacementKit,
     BrowserSlotsFull,
@@ -61,6 +61,11 @@
   let error = $state("");
   let busy = $state(false);
   let done = $state(false);
+  /** 選んだファイルの名前。欄の表示（ブラウザごとに違う）に頼らず、受け取ったことを欄のすぐ下に出す。 */
+  let filename = $state("");
+  /** 今の結果の文が、ファイルの照合のもの（欄のすぐ下に出す）。 */
+  let fileResult = $state(false);
+  let results = $state<HTMLElement>();
   let ready = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
@@ -91,8 +96,8 @@
   async function checkFile(event: Event & { currentTarget: HTMLInputElement }) {
     const input = event.currentTarget;
     const file = input.files?.[0];
-    input.value = "";
     if (!file || busy) return;
+    filename = file.name;
     // 別のファイルを選んだら、前のファイルで観測した時刻は使わない。
     forgetPending();
     unconfirmedSince = undefined;
@@ -121,6 +126,7 @@
     repairNotice = [];
     error = "";
     status = "端末一覧と権限ログを照合しています。";
+    fileResult = true;
     busy = true;
     try {
       if (window.location.origin !== kitOrigin || window.top !== window)
@@ -162,6 +168,9 @@
     } finally {
       busy = false;
     }
+    // ブラウザのバーの後ろに隠れない位置に、照合の結果を出す。
+    await tick();
+    results?.scrollIntoView({ block: "center" });
   }
 
   /**
@@ -238,9 +247,11 @@
     const fragment = mode === "replace" ? `replace-${nonce}` : nonce;
     const peer = window.open(new URL(`/recover#${fragment}`, webOrigin), "_blank", "popup");
     if (!peer) {
+      fileResult = false;
       error = "ポップアップを許可してから、もう一度お試しください。";
       return;
     }
+    fileResult = false;
     error = "";
     busy = true;
     channel = new RecoveryChannel(peer, webOrigin, nonce);
@@ -411,6 +422,11 @@
   <title>復旧キット | Rime</title>
 </svelte:head>
 
+{#snippet outcome()}
+  {#if status}<p role="status" class="status">{status}</p>{/if}
+  {#if error}<p role="alert" class="error">{error}</p>{/if}
+{/snippet}
+
 <main>
   <p class="brand">Rime</p>
   <h1>{creating ? "復旧キットを作る" : "復旧キットで端末を復旧"}</h1>
@@ -441,8 +457,18 @@
       type="file"
       accept=".json,.rime,application/json"
       disabled={busy || capacity !== undefined}
+      onclick={(event) => {
+        // 同じファイルを選び直しても `change` が起きるように、選ぶ直前に空にする。
+        event.currentTarget.value = "";
+      }}
       onchange={checkFile}
     />
+    {#if filename}
+      <div bind:this={results}>
+        <p class="file">選んだファイル: {filename}</p>
+        {#if fileResult}{@render outcome()}{/if}
+      </div>
+    {/if}
     <button type="button" disabled={!kit || busy || capacity !== undefined} onclick={start}>
       復旧を開始
     </button>
@@ -496,12 +522,7 @@
     </p>
   {/if}
   <SaveKit bind:this={saveKit} />
-  {#if status && !creating}
-    <p role="status" class="status">{status}</p>
-  {/if}
-  {#if error && !creating}
-    <p role="alert" class="error">{error}</p>
-  {/if}
+  {#if !creating && (!fileResult || done)}{@render outcome()}{/if}
   {#if done && !creating}
     <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- WebApp origin -->
     <a href={webOrigin}>Rime を開く</a>
@@ -573,6 +594,11 @@
 
   a {
     color: #0b415c;
+  }
+
+  .file {
+    margin: 0 0 0.75rem;
+    overflow-wrap: anywhere;
   }
 
   .status,

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { File } from "node:buffer";
 import { locks } from "node:worker_threads";
-import { afterEach, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Connection, currentDevicePublicKey, SchemaOutdatedError } from "../lib/storage/index.ts";
 import { freshFactory, rawDb, tab } from "../lib/storage/test-support.ts";
 import type { DbSource } from "../lib/storage/index.ts";
@@ -54,6 +54,10 @@ vi.mock("../lib/account/recovery-kit.ts", async (original) => ({
   },
 }));
 
+beforeEach(() => {
+  // jsdom has no scrolling.
+  Element.prototype.scrollIntoView = () => {};
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
