@@ -130,8 +130,8 @@ function click(cdp, text) {
     `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim() === ${JSON.stringify(text)})?.click()`,
   );
 }
-const minimalButton = `[...document.querySelectorAll("main button:enabled")]
-  .find(button => button.querySelector("span")?.textContent.trim() === "つなぐ（最小）")`;
+const connectButton = `[...document.querySelectorAll("main button:enabled")]
+  .find(button => button.querySelector("span")?.textContent.trim() === "つなぐ（基本）")`;
 
 function notices(cdp) {
   return cdp.eval(`(async () => {
@@ -475,8 +475,8 @@ try {
         );
       }
       try {
-        await until("minimal connect button enabled", () =>
-          viewing.eval(`location.pathname === "/confirm" && Boolean(${minimalButton})`),
+        await until("connect button enabled", () =>
+          viewing.eval(`location.pathname === "/confirm" && Boolean(${connectButton})`),
         );
       } catch (error) {
         const state = await viewing.eval(
@@ -543,7 +543,7 @@ try {
       const t = performance.now();
       assert.equal(
         await viewing.eval(`(() => {
-          const button = ${minimalButton};
+          const button = ${connectButton};
           if (!button) return false;
           button.click();
           return true;

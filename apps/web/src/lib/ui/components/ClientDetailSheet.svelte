@@ -12,6 +12,7 @@
   import { NO_META } from "../client-meta.ts";
   import {
     cryptoGrants,
+    keepsPeerDecryption,
     kindSwitches,
     largeRanges,
     SHARED_GRANT_NOTE,
@@ -46,6 +47,7 @@
     onapprove,
     onunblockshared,
     onsetkind,
+    onsetdecryptall,
     onrevokegrant,
     onrevokerange,
     onrevokeall,
@@ -73,6 +75,8 @@
     onapprove: (permissions: Permissions) => void;
     onunblockshared: () => void;
     onsetkind: (kind: number, on: boolean) => void;
+    /** DM の読み取り。ON の前の警告は、ページが窓で出す。 */
+    onsetdecryptall: (on: boolean) => void;
     onrevokegrant: (grant: CryptoGrant) => void;
     onrevokerange: (range: RangeSummary) => void;
     onrevokeall: () => void;
@@ -225,6 +229,38 @@
               範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます（大きな範囲は、上の「範囲をまとめて取り消す」で取り消せます）。
             </p>
           {/if}
+          <h3 class="section">DM の読み取り</h3>
+          {@const reads = row.permissionsV2?.decryptAll === true}
+          <div class="list switches">
+            <label class="inline switch-row">
+              <input
+                type="checkbox"
+                role="switch"
+                class="sw"
+                checked={reads}
+                disabled={busy}
+                onchange={(event) => {
+                  const on = event.currentTarget.checked;
+                  event.currentTarget.checked = reads;
+                  onsetdecryptall(on);
+                }}
+              />
+              <span class="tx">
+                <b>DM をすべて読む</b>
+                <span class={reads ? "warn-text" : ""}>
+                  {reads
+                    ? "どの相手との DM も、古いものも含めて、確認なしで読めます"
+                    : "DM を読むたびに、相手ごとに確認"}
+                </span>
+              </span>
+            </label>
+          </div>
+          <p class="muted small">
+            許可するのは読み取りだけです。DM を送ることや署名は、これとは別に確認します。
+            {#if keepsPeerDecryption(row)}
+              相手を決めて許可した復号は、これを切っても残ります。下の「個別の許可」で取り消せます。
+            {/if}
+          </p>
           <h3 class="section">「今後自動」にした個別の許可</h3>
           {@const grants = cryptoGrants(row, userKey)}
           {#if grants.length === 0}

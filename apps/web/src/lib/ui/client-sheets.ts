@@ -22,6 +22,7 @@ import {
 import {
   revokeRange,
   revokeScope,
+  setDecryptAll,
   saveGrant,
   setSignKind,
   unblockClient,
@@ -53,6 +54,7 @@ export interface ClientEnv {
   saveGrant: typeof saveGrant;
   revokeRange: typeof revokeRange;
   setSignKind: typeof setSignKind;
+  setDecryptAll: typeof setDecryptAll;
   revokeScope: typeof revokeScope;
 }
 
@@ -74,6 +76,7 @@ const pageEnv: ClientEnv = {
   saveGrant: (...args) => saveGrant(...args),
   revokeRange: (...args) => revokeRange(...args),
   setSignKind: (...args) => setSignKind(...args),
+  setDecryptAll: (...args) => setDecryptAll(...args),
   revokeScope: (...args) => revokeScope(...args),
 };
 
@@ -237,6 +240,16 @@ export const clientQuestions = {
     body: `このアプリの許可を取り消し、サーバにブロックを要求します。もう一度使うには、ブロックを解除して承認し直してください。${shared ? "" : LEGACY_IN_FLIGHT}`,
     stay: "やめる",
     leave: "ブロックする",
+  }),
+  /** 付ける前の警告。範囲（すべての相手・古い DM・自分宛てのデータ）と、戻せないことを先に言う。 */
+  decryptAll: (row: ClientRow): SheetQuestion => ({
+    stage: questionStage(row),
+    title: "DM の読み取りを許可しますか？",
+    body: "許可すると、このアプリは、あなたの DM をすべて、確認なしで読めるようになります。これまでの古い DM も、これから届く DM も、どの相手とのものも含みます。あなたが自分宛てに暗号化したデータ（下書き・設定・ウォレットの情報など）も読めます。許可するのは読み取りだけで、DM を送ることや署名は、今までどおりです。あとで取り消せますが、それまでに読まれた内容は取り戻せません。",
+    stay: "やめる",
+    leave: "読み取りを許可する",
+    changed:
+      "このアプリの接続が変わったため、DM の読み取りの確認を閉じました。一覧を確かめてから、もう一度操作してください。",
   }),
 };
 

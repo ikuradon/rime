@@ -1,6 +1,7 @@
 import type { EventTemplate } from "nostr-tools/core";
 import { BunkerSigner, createNostrConnectURI } from "nostr-tools/nip46";
 import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
+import { kindDraft } from "./c3-client.ts";
 
 /** A nostr-tools client that starts the connection with its own nostrconnect:// code. */
 export function nostrConnectClient() {
@@ -14,7 +15,8 @@ export function nostrConnectClient() {
         relays,
         secret: "one-time-secret",
         name: "Journey client",
-        perms: ["sign_event:1"],
+        // Names no kind, as some clients do.
+        perms: ["sign_event"],
       }),
     /** Subscribes at once and settles when the signer answers with the secret of the code. */
     async listen(uri: string) {
@@ -25,6 +27,10 @@ export function nostrConnectClient() {
         async author(draft: EventTemplate): Promise<string | undefined> {
           const event = await signer.signEvent(draft);
           return verifyEvent(event) && event.content === draft.content ? event.pubkey : undefined;
+        },
+        /** Asks for a signature of any kind; the answer may need an approval, so it is not awaited. */
+        askKind(kind: number): void {
+          signer.signEvent(kindDraft(kind)).catch(() => {});
         },
         close: () => signer.close(),
       };

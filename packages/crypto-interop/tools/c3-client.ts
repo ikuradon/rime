@@ -11,6 +11,16 @@ import {
 } from "nostr-tools/pure";
 import type { EventTemplate } from "nostr-tools/core";
 
+/** A plain event of `kind`, enough for the signer to decide whether to ask. */
+export function kindDraft(kind: number): EventTemplate {
+  return {
+    kind,
+    content: kind === 0 ? "{}" : "journey",
+    tags: [],
+    created_at: Math.floor(Date.now() / 1000),
+  };
+}
+
 function received(
   event: Parameters<typeof verifyEvent>[0],
   conversation: Uint8Array,
@@ -131,7 +141,13 @@ export async function c3Client(uri: string, relayUrl: string) {
       transport = await subscribeReplies(relayUrl, signer, key, conversation, replies);
       await transport.ready;
     },
-    connect: () => send("connect", [signer, bunkerSecret, "sign_event:1"]),
+    /** `perms`: what the app asks for; null leaves it out. */
+    connect: (perms: string | null = "sign_event:1") =>
+      send("connect", [signer, bunkerSecret, ...(perms === null ? [] : [perms])]),
+    /** Asks for a signature of any kind; the answer may need an approval. */
+    async askKind(kind: number) {
+      await send("sign_event", [JSON.stringify(kindDraft(kind))]);
+    },
     async sign(content: string) {
       const draft = { kind: 1, content, tags: [], created_at: Math.floor(Date.now() / 1000) };
       const id = await send("sign_event", [JSON.stringify(draft)]);

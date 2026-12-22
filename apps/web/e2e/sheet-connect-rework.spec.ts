@@ -35,7 +35,7 @@ async function confirmCode(page: Page): Promise<Locator> {
   const sheet = connectSheet(page);
   await sheet.getByLabel("nostrconnect://").fill(code);
   await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-  const approve = sheet.getByRole("button", { name: /^つなぐ（最小）/u });
+  const approve = sheet.getByRole("button", { name: /^つなぐ（基本）/u });
   await expect(approve).toBeVisible();
   return approve;
 }

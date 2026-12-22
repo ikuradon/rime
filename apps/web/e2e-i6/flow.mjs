@@ -66,10 +66,30 @@ export async function jobAfter(server, client, previous) {
 
 /** API 2: the scope is chosen before the URI exists, and the app that pastes it needs no approval. */
 export async function makeBunkerUri(page) {
-  const scope = page.getByRole("group", { name: "bunker URI で許す範囲を選ぶ" });
-  await scope.getByRole("radio", { name: /^基本/u }).check();
+  // Nothing is chosen: 「基本」 is preselected.
   await page.getByRole("button", { name: /^bunker URI を作る（基本/u }).click();
   return page.getByLabel("bunker URI", { exact: true });
+}
+
+/** t508: the default scope. Posts and reactions are signed with no tap; profile, follow list and deletion ask. */
+export async function signsPostsAndAsksTheRest(server, signer, client, askKind) {
+  const expected = [
+    [1, "completed", 1],
+    [7, "completed", 1],
+    [0, "awaiting_approval", 0],
+    [3, "awaiting_approval", 0],
+    [5, "awaiting_approval", 0],
+  ];
+  for (const [kind, state, signed] of expected) {
+    const before = server.latest(client.key)?.job;
+    /* oxlint-disable eslint/no-await-in-loop -- one client, one request at a time */
+    await askKind(kind);
+    await signer.deliver(await jobAfter(server, client, before));
+    await expect
+      .poll(() => server.latest(client.key), { message: `kind ${kind}` })
+      .toMatchObject({ state, signed });
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
 }
 
 async function connectClient(first, server, protocol) {

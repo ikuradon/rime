@@ -32,14 +32,21 @@ import {
   type ReapprovalState,
 } from "./client-reapproval.ts";
 import { basisFresh } from "./client-start-deadline.ts";
-import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-grants.ts";
+import {
+  isV2,
+  nothingLeft,
+  reduces,
+  unchangedSince,
+  withDecryptAll,
+  withKindV2,
+} from "./kind-grants.ts";
 
 /*
  * アプリごとの権限の設定（5.1「アプリ別設定で許可を一件ずつ取り消せる」）。保存は権限ログへの追記だけ
  * （client-settings の append ＝ 型付きの書き込み口。ページは保存に直接触れない）。
- * - 版 2 の kind の OFF・暗号の個別の取り消し: restrict の revoke_scope（4.4.5: 同じ 1 項目を取り消し、旧範囲は分割）。
+ * - 版 2 の kind の OFF・暗号の個別の取り消し・DM の読み取りの OFF: restrict の revoke_scope（4.4.5: 同じ 1 項目を取り消し、旧範囲は分割）。
  *   狭める記録なので、記録した時点で効き、L17 の「最後に狭めた位置」も進む。
- * - 広げる変更（版 2 の kind の ON、版 1 の承認し直しで減らないもの）: approve_session の reauthorize
+ * - 広げる変更（版 2 の kind と DM の読み取りの ON、版 1 の承認し直しで減らないもの）: approve_session の reauthorize
  *   （仮の記録 → StartSessionRequest → 確定。画面に出した権限・接続の位置・狭める位置との照合つき、clients.ts の R2・R2a・R2b）。
  * - そのほかの合計の許可が減る変更（版 2 の範囲のまとめての取り消し、版 1 の「詳しく設定する」で減らす編集）は
  *   2 段の縮小（`narrowTo`、I3b-2t）: まず restrict の revoke（既存の狭める記録。L17 の位置を進め、処理中の承認や
@@ -325,16 +332,37 @@ export async function setSignKind(
 ): Promise<void> {
   const shown = row.permissionsV2;
   if (shown === undefined) throw new ApiFailure("invalid_request");
-  if (!on) {
-    await revokeScope(settings, row.client, { signKind: kind });
-    return;
-  }
-  await approveSingle(settings, row.client, (recorded) =>
+  if (on) await widenV2(settings, row, shown, withKindV2(shown, kind));
+  else await revokeScope(settings, row.client, { signKind: kind });
+}
+
+/**
+ * 版 2 の DM の読み取り（どの相手とのやりとりも復号できる。暗号化と署名は含まない）。kind のスイッチと同じく、ON は
+ * 承認し直し、OFF は 1 項目の取り消し。ON の前の警告と確かめは、ページが出す。
+ */
+export async function setDecryptAll(
+  settings: ClientSettings,
+  row: Row,
+  on: boolean,
+): Promise<void> {
+  const shown = row.permissionsV2;
+  if (shown === undefined) throw new ApiFailure("invalid_request");
+  if (on) await widenV2(settings, row, shown, withDecryptAll(shown));
+  else await revokeScope(settings, row.client, { decryptAll: true });
+}
+
+function widenV2(
+  settings: ClientSettings,
+  row: Row,
+  shown: PermissionsV2,
+  next: PermissionsV2,
+): Promise<void> {
+  return approveSingle(settings, row.client, (recorded) =>
     approveClient(
       settings,
       row.client,
       "reauthorize",
-      withKindV2(shown, kind),
+      next,
       shownAt(row),
       { permissions: shown, connectionSeq: row.connectionSeq },
       recorded,
@@ -342,11 +370,11 @@ export async function setSignKind(
   );
 }
 
-/** 版 2: 一つの許可（署名の kind、またはメソッドと相手の組）だけを取り消す。狭める変更なので先にログに書く。 */
+/** 版 2: 一つの許可（署名の kind、メソッドと相手の組、または DM の読み取り）だけを取り消す。狭める変更なので先にログに書く。 */
 export async function revokeScope(
   settings: ClientSettings,
   client: string,
-  scope: { signKind: number } | { method: CryptoMethod; peer: string },
+  scope: { signKind: number } | { method: CryptoMethod; peer: string } | { decryptAll: true },
 ): Promise<void> {
   await append(settings, {
     kind: "restrict",
@@ -358,7 +386,7 @@ export async function revokeScope(
 
 /**
  * 版 2: 旧版から持ち越した大きな範囲を、まとめて取り消す（一つずつには展開しない範囲のため）。
- * 同じ端点の範囲（重複して保存されたものも）を除いた集合へ `narrowTo` で狭める。暗号の許可・個別の kind・ほかの範囲は残す。
+ * 同じ端点の範囲（重複して保存されたものも）を除いた集合へ `narrowTo` で狭める。暗号・DM の読み取りの許可、個別の kind、ほかの範囲は残す。
  */
 export async function revokeRange(
   settings: ClientSettings,

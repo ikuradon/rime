@@ -73,7 +73,7 @@ async function startSending(): Promise<void> {
     target: { value: code },
   });
   await fireEvent.click(within(sheet).getByRole("button", { name: "内容を確かめる" }));
-  await fireEvent.click(await within(sheet).findByRole("button", { name: /^つなぐ（最小）/u }));
+  await fireEvent.click(await within(sheet).findByRole("button", { name: /^つなぐ（基本）/u }));
   await waitFor(() => {
     expect(flow.sending).toBe(true);
   });

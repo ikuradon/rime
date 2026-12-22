@@ -9,12 +9,17 @@ import type { PermissionsV2 } from "../sync/types.ts";
 
 const byNumber = (a: number, b: number) => a - b;
 
-/** 版 2: 画面に出した集合に 1 kind を足した集合（暗号の許可と旧版の範囲はそのまま）。 */
+/** 版 2: 画面に出した集合に 1 kind を足した集合（暗号・DM の読み取りの許可と旧版の範囲はそのまま）。 */
 export function withKindV2(shown: PermissionsV2, kind: number): PermissionsV2 {
   return {
     ...shown,
     signKinds: [...new Set([...shown.signKinds, kind])].toSorted(byNumber),
   };
+}
+
+/** 版 2: 画面に出した集合に、DM の読み取りだけを足した集合。 */
+export function withDecryptAll(shown: PermissionsV2): PermissionsV2 {
+  return { ...shown, decryptAll: true };
 }
 
 export function coversKind(ranges: readonly { from: number; to: number }[], kind: number): boolean {
@@ -38,6 +43,7 @@ function canonical(grant: Permissions | PermissionsV2): string {
       (a, b) => a.from - b.from || a.to - b.to,
     ),
     crypto: grant.crypto.map(({ method, peer }) => `${method}:${peer}`).toSorted(),
+    decryptAll: grant.decryptAll === true,
   });
 }
 
@@ -115,6 +121,7 @@ export function reduces(
   if (isV2(shown))
     return (
       !isV2(next) ||
+      (shown.decryptAll === true && next.decryptAll !== true) ||
       shown.crypto.some(
         ({ method, peer }) =>
           !next.crypto.some((item) => item.method === method && item.peer === peer),
@@ -128,6 +135,7 @@ export function nothingLeft(next: Permissions | PermissionsV2): boolean {
   return isV2(next)
     ? next.signKinds.length === 0 &&
         next.crypto.length === 0 &&
+        next.decryptAll !== true &&
         (next.legacyKindRanges ?? []).length === 0
     : next.methods.length === 0;
 }

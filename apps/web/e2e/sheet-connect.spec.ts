@@ -72,7 +72,7 @@ async function send(page: Page, key: string): Promise<void> {
   const sheet = connectSheet(page);
   await sheet.getByLabel("nostrconnect://").fill(code(key));
   await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-  const approve = sheet.getByRole("button", { name: /^つなぐ（最小）/u });
+  const approve = sheet.getByRole("button", { name: /^つなぐ（基本）/u });
   await expect(approve).toBeVisible();
   await approve.click();
   await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeVisible();
@@ -337,7 +337,7 @@ test.describe("接続のシート（送信の結果）", () => {
     ).toBeVisible();
     await sheet.getByLabel("nostrconnect://").fill(code("e"));
     await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-    await expect(sheet.getByRole("button", { name: /^つなぐ（最小）/u })).toBeVisible();
+    await expect(sheet.getByRole("button", { name: /^つなぐ（基本）/u })).toBeVisible();
     const leaked = () =>
       page.evaluate(
         (secrets) => {

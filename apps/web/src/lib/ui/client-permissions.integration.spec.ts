@@ -12,7 +12,7 @@ import { sharedEffect } from "../signer/shared-ledger.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import { expandTemplate } from "../signer/templates.ts";
 import { snapshotOf } from "./client-settings.ts";
-import { revokeScope, setSignKind } from "./client-permissions.ts";
+import { revokeRange, revokeScope, setDecryptAll, setSignKind } from "./client-permissions.ts";
 import { kindSwitches, largeRanges } from "./client-view.ts";
 import {
   approveClient,
@@ -264,6 +264,47 @@ test.skipIf(!available)(
       await setSignKind(settings, row, 6, true);
       expect((await rowOf(settings, client)).permissionsV2).toEqual({
         signKinds: [1, 6, 7],
+        crypto: [],
+      });
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "shared (API 2): DM reading survives the other permission changes, and only its own revocation or a full one ends it",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      let row = await rowOf(settings, client);
+      const range = { from: 100, to: 400 };
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        { signKinds: [], crypto: [], legacyKindRanges: [range] },
+        shownAt(settings, generation(row)),
+      );
+      await setDecryptAll(settings, await rowOf(settings, client), true);
+      // 範囲を取り消すと、残る許可は DM の読み取りだけ。「何も残らない」とは扱わない。
+      expect(await revokeRange(settings, await rowOf(settings, client), range)).toBe("reapproved");
+      row = await rowOf(settings, client);
+      expect(row.permissionsV2).toEqual({ signKinds: [], crypto: [], decryptAll: true });
+      await setSignKind(settings, row, 7, true);
+      row = await rowOf(settings, client);
+      expect(row.permissionsV2).toEqual({ signKinds: [7], crypto: [], decryptAll: true });
+      // 取り消しの前の一覧からの ON は、別のタブの取り消しを戻さない。
+      await setDecryptAll(settings, row, false);
+      await expect(setSignKind(settings, row, 1, true)).rejects.toMatchObject({ code: "conflict" });
+      row = await rowOf(settings, client);
+      expect(row.permissionsV2).toEqual({ signKinds: [7], crypto: [] });
+      await setDecryptAll(settings, row, true);
+      await restrictClient(settings, client, "revoke", generation(await rowOf(settings, client)));
+      expect((await rowOf(settings, client)).permissionsV2).toEqual({
+        signKinds: [],
         crypto: [],
       });
     } finally {

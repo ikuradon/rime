@@ -169,7 +169,7 @@ test.describe("貼り付けの欄とキーボード（iPhone の幅、visualView
     expect(await sheet.evaluate((element) => element.getAttribute("style"))).toBeNull();
     // 確かめると、アプリの表示とテンプレートのカードの後に「つなぐ」が出る（今の画面と同じ順。下の帯に固定しない）。
     await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-    await expect(sheet.getByRole("button", { name: /^つなぐ（最小）/u })).toBeVisible();
+    await expect(sheet.getByRole("button", { name: /^つなぐ（基本）/u })).toBeVisible();
     await expect(page.locator(".sheet-foot")).toHaveCount(0);
     await sheet.getByRole("button", { name: "閉じる", exact: true }).click();
     await expect(sheet).toHaveCount(0);
@@ -214,7 +214,7 @@ async function sending(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/\?sheet=connect$/u);
   await sheet.getByLabel("nostrconnect://").fill(code);
   await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-  await sheet.getByRole("button", { name: /^つなぐ（最小）/u }).click();
+  await sheet.getByRole("button", { name: /^つなぐ（基本）/u }).click();
   await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeVisible();
 }
 
@@ -305,7 +305,7 @@ test.describe("表示中の失効（接続のシート）", () => {
     const sheet = dialog(page, TITLE);
     await sheet.getByLabel("nostrconnect://").fill(code);
     await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-    await sheet.getByRole("button", { name: /^つなぐ（最小）/u }).click();
+    await sheet.getByRole("button", { name: /^つなぐ（基本）/u }).click();
     await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeVisible();
     await harnessCall(page, "revoke");
     await expect(sheet.getByText("登録済みの端末でだけ使えます。")).toBeVisible();

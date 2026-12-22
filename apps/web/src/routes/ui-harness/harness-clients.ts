@@ -905,11 +905,32 @@ export function harnessClientEnv(config: HarnessClientsConfig): {
         next,
       );
     },
+    setDecryptAll: (_settings, row, on) => {
+      const { decryptAll: _, ...rest } = rowOf(row.client)?.permissionsV2 ?? {
+        signKinds: [],
+        crypto: [],
+      };
+      const next: PermissionsV2 = on ? { ...rest, decryptAll: true } : rest;
+      return operate(
+        "setDecryptAll",
+        row.client,
+        on ? "on" : "off",
+        () => {
+          grant(row.client, next);
+        },
+        undefined,
+        next,
+      );
+    },
     revokeScope: (_settings, client, scope) =>
       operate(
         "revokeScope",
         client,
-        "method" in scope ? scope.method : `kind ${scope.signKind}`,
+        "method" in scope
+          ? scope.method
+          : "signKind" in scope
+            ? `kind ${scope.signKind}`
+            : "decryptAll",
         () => {
           const v2 = rowOf(client)?.permissionsV2;
           if (v2 === undefined) return;
@@ -922,7 +943,9 @@ export function harnessClientEnv(config: HarnessClientsConfig): {
                       (entry) => entry.method !== scope.method || entry.peer !== scope.peer,
                     ),
                   }
-                : { ...v2, signKinds: v2.signKinds.filter((kind) => kind !== scope.signKind) },
+                : "signKind" in scope
+                  ? { ...v2, signKinds: v2.signKinds.filter((kind) => kind !== scope.signKind) }
+                  : { signKinds: v2.signKinds, crypto: v2.crypto },
           });
         },
       ),
