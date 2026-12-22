@@ -14,15 +14,20 @@ function serverTimeKnown(now: number): boolean {
 /**
  * 設計書 4.6 の文面。キットの失効が 72 時間の猶予に入っているときに見せる。
  * サーバ時刻がまだ分からないときは、残りを推し量らず何も言わない（`undefined`）。
+ * `advise` を偽にすると、期限だけを言い、取り消しを勧めない（利用者が今頼んだ失効。復旧の続き）。
  */
-export function kitGraceMessage(device: DeviceInfo, now: number): string | undefined {
+export function kitGraceMessage(
+  device: DeviceInfo,
+  now: number,
+  advise = true,
+): string | undefined {
   if (device.kind !== "recovery_kit" || device.state !== "revocation_pending") return undefined;
   if (!serverTimeKnown(now)) return undefined;
   if (kitGraceEnded(device, now)) return undefined;
   const left = Math.max(0, (device.revocation_at ?? now) - now);
   const days = Math.ceil(left / 86_400);
   const when = left < 86_400 ? `あと ${Math.max(1, Math.ceil(left / 3600))} 時間` : `${days} 日後`;
-  return `キットの失効が ${when} に効きます。心当たりがなければ取り消してください`;
+  return `キットの失効が ${when} に効きます。${advise ? "心当たりがなければ取り消してください" : ""}`;
 }
 
 /**
@@ -66,6 +71,17 @@ export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {
   browser: "ブラウザ",
   recovery_kit: "復旧キット",
 };
+
+/** 同じ名前の端末を見分けるための、種類・追加の日時・鍵の先頭（復旧の続きの一覧と、失効の確かめの窓）。 */
+export function deviceFacts(device: DeviceInfo): string {
+  const added = new Date(device.created_at * 1000).toLocaleString("ja-JP");
+  return `${KIND_LABELS[device.kind]}・追加 ${added}・鍵 ${keyStart(device)}`;
+}
+
+/** 端末鍵の先頭（照合に使える全桁ではないので、続きがあることを示す）。 */
+export function keyStart(device: DeviceInfo): string {
+  return `${device.device_key.slice(0, 8)}…`;
+}
 
 /**
  * ホームの「復旧キット」の数と同じ数え方（有効と、失効の猶予の間）。一覧を読めていなければ `undefined`

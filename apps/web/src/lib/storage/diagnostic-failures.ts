@@ -250,6 +250,25 @@ function summary(state: Pending["state"]): DiagnosticFailureSummary {
   return result;
 }
 
+const reasons: Readonly<Record<string, string>> = {
+  StorageStalledError: "時間切れ",
+  TimeoutError: "時間切れ",
+  AbortError: "中断",
+  QuotaExceededError: "容量不足",
+  UnknownError: "保存の接続の失敗",
+  InvalidStateError: "保存の接続の失敗",
+  TransactionInactiveError: "保存の接続の失敗",
+  ConstraintError: "データの不一致",
+  DataError: "データの不一致",
+  NotFoundError: "データの不一致",
+  VersionError: "版の不一致",
+};
+
+/** The class of a failed write's error name, for the person who reads the diagnostics (t511). */
+export function failureReason(error: string | undefined): string {
+  return (error === undefined ? undefined : reasons[error]) ?? "その他";
+}
+
 function errorName(error: unknown): string {
   const name = error instanceof Error || error instanceof DOMException ? error.name : undefined;
   return name !== undefined && errorNames.has(name) ? name : "other";

@@ -525,7 +525,7 @@
   {#if !creating && (!fileResult || done)}{@render outcome()}{/if}
   {#if done && !creating}
     <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- WebApp origin -->
-    <a href={webOrigin}>Rime を開く</a>
+    <a href={new URL("/recover", webOrigin).href}>Rime で復旧の続きを開く</a>
   {/if}
 </main>
 

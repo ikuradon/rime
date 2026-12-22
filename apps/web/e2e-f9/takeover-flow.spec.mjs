@@ -228,7 +228,7 @@ test("F3: another kit takes over the occupied round from the kit screen and comp
     });
 
     await stage("N signs with a new approval and the original user key", async () => {
-      const key = db.devices().find(({ name }) => name === "Recovered browser")?.key;
+      const key = db.devices().find(({ name }) => name === "復旧したブラウザ")?.key;
       expect(key).toBeDefined();
       await recovered.ready(key);
       const client = await world.connect(recovered);

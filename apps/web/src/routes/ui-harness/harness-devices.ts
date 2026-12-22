@@ -675,13 +675,10 @@ export function harnessDeviceEnv(
       await held(undefined, revokes);
       const kit = server?.devices.find((device) => device.device_key === key)?.kind;
       const state = kit === "recovery_kit" ? "revocation_pending" : "revoked";
-      change(key, {
-        state,
-        ...(state === "revocation_pending"
-          ? { revocation_at: Math.floor(Date.now() / 1000) + 72 * 3600 }
-          : {}),
-      });
-      return { state, effective_at: 0, revoked_pairs: [] };
+      const grace = state === "revocation_pending" ? 72 * 3600 : 0;
+      const at = Math.floor(Date.now() / 1000) + grace;
+      change(key, { state, ...(grace > 0 ? { revocation_at: at } : {}) });
+      return { state, effective_at: at, revoked_pairs: [] };
     },
     cancelRevocation: async (api, key) => {
       log.cancelCalls += 1;

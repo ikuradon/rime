@@ -19,6 +19,7 @@ import { ApiFailure } from "../api/index.ts";
 import { probeMainDatabase, type Connection } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { addDevice } from "./device-flow.ts";
+import { deviceFacts } from "./devices.ts";
 import { offerSas } from "./sas-flow.ts";
 import type { SheetGuard, SheetQuestion } from "./sheet/controller.svelte.ts";
 
@@ -247,13 +248,14 @@ export const DEVICE_SENDING_GUARD: SheetGuard = {
   hold: true,
 };
 
-/** 失効の確かめの文（今の `window.confirm` の文のまま。1 章）。 */
+/** 失効の確かめの文。同じ名前の端末を取り違えないよう、種類・追加の日時・鍵の先頭も言う（1 章）。 */
 export function revokeText(device: DeviceInfo, self: string | undefined): string {
   if (device.device_key === self)
-    return "この端末自身を失効します。このブラウザでは署名できなくなります。よろしいですか？";
+    return `この端末自身（「${device.name}」・${deviceFacts(device)}）を失効します。このブラウザでは署名できなくなります。よろしいですか？`;
+  const target = `「${device.name}」（${deviceFacts(device)}）`;
   if (device.kind === "recovery_kit")
-    return "このキットを失効します。72 時間の猶予のあとに効きます。よろしいですか？";
-  return `「${device.name}」を失効します。すぐ署名できなくなります。よろしいですか？`;
+    return `${target}を失効します。72 時間の猶予のあとに効きます。よろしいですか？`;
+  return `${target}を失効します。すぐ署名できなくなります。よろしいですか？`;
 }
 
 /** 失効の確かめの窓の文が属する対象と段階。窓を出している間に変わったら、選び直してもらう。 */

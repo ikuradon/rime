@@ -19,6 +19,10 @@ vi.mock("../../lib/platform/requirements.ts", async (original) => ({
   ...(await original<object>()),
   unsupportedReason: () => platform.reason,
 }));
+// 復旧の続き（RecoverySteps）は、認証済みの一覧を読めない起動の失敗のままにする。
+vi.mock("../../lib/ui/app.svelte.ts", () => ({
+  app: { phase: "failed", failure: "接続できません。", init: () => Promise.resolve() },
+}));
 vi.mock("../../lib/account/recovery.ts", () => ({
   RecoveryBrowser: {
     open: () =>
@@ -60,23 +64,21 @@ test.each([
   expect(screen.getByRole("button", { name: "復旧を再開" }).hasAttribute("disabled")).toBe(false);
 });
 
-// t460: Safari のタブ（N）ではホームの画面を開けないので、4.7 の完了の後は「端末」へ案内する。
-test.each([
-  { reason: "install" as const, name: "端末一覧を開く", href: "/devices", other: "/" },
-  { reason: null, name: "Rime を開く", href: "/", other: "/devices" },
-])(
-  "after the 4.7 recovery, reason $reason links to $href",
-  async ({ reason, name, href, other }) => {
+// t513: 完了の後は、失くした端末の失効から始まる続きの手順に移り、それを飛ばす案内を出さない。一覧を読めなければ、
+// 失くした端末について何も確かめられていないと言う。
+test.each([{ reason: "install" as const }, { reason: null }])(
+  "after the 4.7 recovery, reason $reason goes on with the steps and claims nothing about an unread list",
+  async ({ reason }) => {
     platform.reason = reason;
     vi.stubGlobal("navigator", { locks });
     resume.mockResolvedValue(true);
     render(Page);
     await fireEvent.click(screen.getByRole("button", { name: "復旧を再開" }));
     expect(await screen.findByText("このブラウザを復旧しました。")).toBeTruthy();
-    expect(screen.getByRole("link", { name }).getAttribute("href")).toBe(href);
-    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).not.toContain(
-      other,
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "失くした端末が今も有効かどうかは、確かめられていません。",
     );
+    expect(screen.queryAllByRole("link")).toEqual([]);
   },
 );
 
@@ -130,5 +132,5 @@ test("a Safari tab shows the hint only at the fresh state, not while running, af
   running.resolve(true);
   expect(await screen.findByText("このブラウザを復旧しました。")).toBeTruthy();
   expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
-  expect(screen.getAllByRole("link", { name: "端末一覧を開く" })).toHaveLength(1);
+  expect(screen.queryByRole("link", { name: "端末一覧を開く" })).toBeNull();
 });

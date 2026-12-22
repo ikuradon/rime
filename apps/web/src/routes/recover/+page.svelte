@@ -19,7 +19,8 @@
     receiveRecovery,
     type RecoveryStep,
   } from "../../lib/account/recovery-flow.ts";
-  import { Connection } from "../../lib/storage/index.ts";
+  import { Connection, recoveryFollowup } from "../../lib/storage/index.ts";
+  import RecoverySteps from "../../lib/ui/components/RecoverySteps.svelte";
   import {
     receiveRepair,
     repairLifetime,
@@ -40,8 +41,14 @@
     repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
 
-  /** Safari のタブ（ホーム画面に追加していない）。ホームの画面は開けないので、完了の後は「端末」へ案内する。 */
+  /** Safari のタブ（ホーム画面に追加していない）。開ける画面が限られるので、そこへの道だけを出す。 */
   const tab = unsupportedReason(globalThis) === "install";
+  /** 復旧を終えたブラウザで開き直した（続きの段を出す）。 */
+  let recovered = $state(false);
+  /** 開いてすぐの読み取りが、古いタブのために待っている（後から始めた復旧も、同じ待ちの後ろに並ぶ）。 */
+  let blocked = $state(false);
+  /** キットのページから開いた、新しいキットの作成のための窓。 */
+  let replacing = $state(false);
   let status = $state("");
   let error = $state("");
   let done = $state(false);
@@ -315,6 +322,24 @@
     }
   }
 
+  /** 復旧を終えたブラウザなら、続きの段から始める。保存を読めなければ、ふだんの最初の画面のまま。 */
+  async function openFollowup() {
+    const db = new Connection({
+      onBlocked: () => {
+        blocked = true;
+      },
+    });
+    try {
+      const found = await recoveryFollowup(db, webOrigin);
+      if (!disposed && !busy) recovered = found !== undefined;
+    } catch {
+      // 復旧の再開は、この読み取りが無くても選べる。
+    } finally {
+      blocked = false;
+      db.close();
+    }
+  }
+
   function detach() {
     window.opener = null;
     replaceState(resolve("/recover"), {});
@@ -327,6 +352,7 @@
     }
     const fragment = window.location.hash.slice(1);
     const replacement = fragment.startsWith("replace-");
+    replacing = replacement;
     repairing = fragment.startsWith("repair-");
     const nonce = replacement
       ? fragment.slice("replace-".length)
@@ -339,6 +365,7 @@
       void run(channel, replacement);
     } else {
       window.opener = null;
+      void openFollowup();
     }
     return () => {
       disposed = true;
@@ -357,8 +384,8 @@
 
 <main>
   <h1>端末の復旧</h1>
-  {#if busy}
-    <p class="notice" role="status">{status}</p>
+  {#if busy || (blocked && !done)}
+    <p class="notice" role="status">{blocked ? storageBlockedMessage : status}</p>
   {/if}
   {#if error}
     <p class="error" role="alert">{error}</p>
@@ -396,16 +423,20 @@
     {/if}
   {:else if repairCancelled}
     <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
-  {:else if done && repairDone}
-    <p class="success" role="status">{REPAIR_DONE}</p>
-    <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
-  {:else if done}
-    <p class="success" role="status">このブラウザを復旧しました。</p>
-    {#if tab}
+  {:else if done && !busy}
+    {#if repairDone}
+      <p class="success" role="status">{REPAIR_DONE}</p>
       <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
-    {:else}
-      <p><a class="button" href={resolve("/")}>Rime を開く</a></p>
+    {:else if !replacing}
+      <p class="success" role="status">このブラウザを復旧しました。</p>
+    {:else if !error}
+      <p class="success" role="status">
+        新しいキットを登録しました。キットのページに戻り、「新しいキットを確認しました。」と出るまで待ってください。
+      </p>
     {/if}
+    <RecoverySteps />
+  {:else if recovered && !busy}
+    <RecoverySteps />
   {:else if !busy}
     {#if needsKit}
       <p class="warning" role="status">

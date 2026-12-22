@@ -129,6 +129,13 @@ const localEvents = [
   "storage-stalled",
   "push-done",
   "storage-lost",
+  // t511: the page's build, notification permission or push subscription changed.
+  "app-state",
+  // t511: the write marks as a context saw them on a stall (`write-snapshot.ts`).
+  "write-snapshot",
+  "write-started",
+  "write-queued",
+  "write-waited",
   // B1 (t442 options 2, 5, 6 and the section 8 device check): each SW event's start and end (with its settled and
   // still-open transactions), a job whose lock another SW global holds, a job whose fence release did not settle in
   // time, and the page's probe of the main database on the confirmation page.
@@ -174,6 +181,11 @@ const pageEvents = [
   "storage-stalled",
   "storage-lost",
   "main-db-probe",
+  "app-state",
+  "write-snapshot",
+  "write-started",
+  "write-queued",
+  "write-waited",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [
@@ -205,7 +217,7 @@ export type Diagnostic = DiagnosticFields & {
   probeVariant?: DiagnosticProbeVariant;
   probeLanding?: "load" | "hashchange";
 };
-export { DIAGNOSTIC_LIMIT } from "./diagnostic-rows.ts";
+export { DIAGNOSTIC_LIMIT, isKept, KEPT_LIMIT } from "./diagnostic-rows.ts";
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
 const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);

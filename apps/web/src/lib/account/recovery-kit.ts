@@ -12,6 +12,7 @@ import {
   type DbSource,
   type RegistrationLease,
 } from "../storage/index.ts";
+import { RECOVERED_BROWSER_NAME } from "./recovery-names.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead, type CrossedRepair } from "../sync/read.ts";
 import { throwLogBasisFailure, unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
@@ -180,7 +181,7 @@ export class RecoveryKit {
         api,
         sealed,
         invite,
-        "Recovered browser",
+        RECOVERED_BROWSER_NAME,
         "browser",
         purpose,
         ops[purpose],

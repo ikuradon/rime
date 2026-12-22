@@ -129,9 +129,9 @@ export async function twoDevices(world, afterRegistration) {
   return { first, second, owner, paired, client, keys };
 }
 
-export async function requestSignature(server, client, label) {
+export async function requestSignature(server, client, label, kind) {
   const before = server.latest(client.key).job;
-  const request = await client.sign(label);
+  const request = await client.sign(label, kind);
   return { request, job: await jobAfter(server, client, before) };
 }
 
