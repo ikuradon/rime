@@ -299,7 +299,9 @@ impl Store {
       let deadline = job.approval_deadline.unwrap_or_else(|| now.saturating_add(db.approval_timeout));
       let tx = db.main.transaction()?;
       tx.execute(
-        "INSERT INTO job_approval_waits VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO job_approval_waits
+           (job_id, lease_id, fence, device_key, started_at, body_hash, event)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(job_id) DO UPDATE SET lease_id = excluded.lease_id, fence = excluded.fence,
            device_key = excluded.device_key, started_at = excluded.started_at,
            body_hash = excluded.body_hash, event = excluded.event",

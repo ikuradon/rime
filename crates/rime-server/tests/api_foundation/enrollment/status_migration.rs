@@ -58,6 +58,8 @@ fn previous_schema(db: &Connection) {
   // Reconstruct 0603 on a populated, offline database or backup.
   db.execute_batch(
     "BEGIN;
+     ALTER TABLE job_approval_waits DROP COLUMN pushed_at;
+     ALTER TABLE job_approval_waits DROP COLUMN repeats;
      DROP TABLE repair_push_snapshots;
      ALTER TABLE devices_changed DROP COLUMN repair_target_count;
      DROP TABLE log_repair_publications;
@@ -72,7 +74,7 @@ fn previous_schema(db: &Connection) {
      ALTER TABLE enrollments DROP COLUMN activation_hash;
      ALTER TABLE enrollments DROP COLUMN activation_seq;
      DROP INDEX active_reshares_by_donor;
-     DELETE FROM schema_migrations WHERE number IN (604, 605);
+     DELETE FROM schema_migrations WHERE number IN (604, 605, 606);
      COMMIT;",
   )
   .unwrap();
@@ -87,9 +89,9 @@ fn assert_migrated(files: &Files) {
   assert_eq!(
     row_count(
       &db,
-      "SELECT count(*) FROM schema_migrations WHERE number IN (604, 605)"
+      "SELECT count(*) FROM schema_migrations WHERE number IN (604, 605, 606)"
     ),
-    2
+    3
   );
   assert_eq!(
     row_count(
