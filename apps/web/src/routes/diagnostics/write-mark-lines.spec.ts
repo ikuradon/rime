@@ -69,3 +69,21 @@ test("a later short wait does not push the longer stall off the top", () => {
   );
   expect(text).toContain("3 秒待って始まりました");
 });
+
+test("with no write waiting, a started mark is not said to hold storage: it may be left over", () => {
+  const mark: WriteMark = {
+    context: "page",
+    instance: worker,
+    stores: "meta",
+    state: "started",
+    since: START,
+  };
+  const live = writeMarkLines([mark], [], START + 10_000).join("\n");
+  const attempt = crypto.randomUUID();
+  const snapshot = stall(START, worker, attempt).filter(({ event }) => event !== "write-queued");
+  const recorded = writeMarkLines([], snapshot, START).join("\n");
+  for (const text of [live, recorded]) {
+    expect(text).toContain("残った印かもしれません");
+    expect(text).not.toMatch(/保存を持ってい(る|た)もの/u);
+  }
+});

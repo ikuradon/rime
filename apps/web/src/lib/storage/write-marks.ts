@@ -14,6 +14,10 @@
  * What it cannot see: a context that stops inside the very task that asked for the write (the request has not left it);
  * a stall that no running context sees; a context that runs an older build.
  *
+ * A mark says the context has not seen its write end, not that the database still runs it: a stopped context keeps the
+ * mark after the database has ended the write (the commit was sent, or the engine aborted it). A holder is proven only
+ * together with a waiting write.
+ *
  * It only listens to `IDBDatabase.prototype.transaction` (outside the census): it makes no caller wait and swallows its
  * own failures. Values are code names, store names, times and random IDs. Outside the sync-rules validation closure.
  */

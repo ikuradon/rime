@@ -57,6 +57,15 @@ const BLIND_SPOTS = [
   "  書き込みを頼んだ直後に止まったものと、この版より前の画面・サービスワーカーは出ません。",
 ];
 
+/**
+ * A context that stops keeps its mark even after the database has ended its write. So a started mark names a holder
+ * only while another write waits; with none it is shown as a mark that may be left over.
+ */
+const LEFT_OVER = [
+  "  止まった画面・サービスワーカーの印は、データベースがその書き込みを終わらせた後も残ります。",
+  "  持ち主と言えるのは、待っている書き込みがあるときだけです。",
+];
+
 function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now: number) {
   const { holders, waiting } = sortWriteMarks(marks, now);
   const block = (title: string, list: readonly WriteMark[]): string[] =>
@@ -65,6 +74,7 @@ function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now
       : [
           "",
           title,
+          ...(list === holders ? LEFT_OVER : []),
           ...list.flatMap((mark) =>
             markLines({ ...mark, label: mark.label, build: mark.build }, now, rows),
           ),
@@ -73,7 +83,12 @@ function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now
     ...(holders.length === 0 && waiting.length > 0
       ? ["", "今、始まって終わっていない書き込みは見えません", ...BLIND_SPOTS]
       : []),
-    ...block("今、保存を持っているもの（始まって終わっていない書き込み）", holders),
+    ...block(
+      waiting.length > 0
+        ? "今、保存を持っているもの（始まって終わっていない書き込み）"
+        : "今、始まって終わっていない書き込みの印（待っている書き込みはありません。残った印かもしれません）",
+      holders,
+    ),
     ...block("今、待っている書き込み（始まっていない）", waiting),
   ];
 }
@@ -120,13 +135,15 @@ function snapshotLines(snapshot: Diagnostic, rows: readonly Diagnostic[]): strin
     queued.length > 0
       ? "保存を持っていたもの: 始まった書き込みの記録はありません（待っていた書き込みだけがあります）"
       : "保存を持っていたもの: 始まった書き込みも、待っていた書き込みもありません";
+  const held =
+    queued.length > 0
+      ? "保存を持っていたもの（始まって終わっていない書き込み）"
+      : "始まって終わっていない書き込みの印（待っている書き込みはありませんでした。残った印かもしれません）";
   return [
     "",
     `保存の停止の記録 ${iso(snapshot.at)}`,
     ...outcomeLines(outcomeOf(snapshot, rows), queued.length > 0),
-    ...(started.length === 0
-      ? [none, ...BLIND_SPOTS]
-      : ["保存を持っていたもの（始まって終わっていない書き込み）", ...started]),
+    ...(started.length === 0 ? [none, ...BLIND_SPOTS] : [held, ...LEFT_OVER, ...started]),
     ...(queued.length === 0 ? [] : ["待っていた書き込み（始まっていない）", ...queued]),
   ];
 }

@@ -8,7 +8,7 @@ import { STORES } from "./schema.ts";
 
 /** A readwrite that has not started this long is shown as waiting (its mark is taken when it is asked for). */
 export const WAITING_MS = 2000;
-/** A started write this old that has not ended is a holder even when nothing waits behind it. */
+/** A started write this old that has not ended is listed even when nothing waits; it is not then a proven holder. */
 export const HOLDER_MS = 3000;
 /** The lock manager gets this long to answer. */
 const QUERY_MS = 2000;
