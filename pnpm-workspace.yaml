@@ -30,3 +30,7 @@ catalog:
 overrides:
   vite@*: "catalog:"
   cross-spawn@<7.1.0: "^7.1.0"
+  # welshman asks for @noble/hashes 2.0.x, which would give crypto-interop its own jsdom and so a
+  # second copy of vitest. Use the version the rest of the workspace resolves.
+  "@welshman/signer>@noble/hashes": 2.4.0
+  "@welshman/util>@noble/hashes": 2.4.0
