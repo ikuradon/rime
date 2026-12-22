@@ -202,15 +202,31 @@ function resultOf({
   return record.result === "denied" ? "denied" : "failed";
 }
 
+/** The server gives a new job this long, from the moment it received the request (`JOB_LIFETIME`, rime-server). */
+const JOB_LIFETIME_SEC = 120;
+/** The first wait of a job records `validUntilMax` as the job's deadline plus this (`signer/shared-job.ts`). */
+const FIRST_WAIT_MARGIN_SEC = 3600;
+/** The longest approval lifetime the server accepts (`RIME_JOB_APPROVAL_TIMEOUT_SECONDS`, 120 to 3600). */
+const MAX_APPROVAL_LIFETIME_SEC = 3600;
+
 /**
- * When Rime first received the request: the signed time of the first wait any device recorded for this job. A later
- * round of the same job writes a new record, so the earliest one counts.
+ * When the server received the request. The first wait can be recorded well after that (a lost or stopped wake is
+ * offered again after 30 s), but its `validUntilMax` is fixed from the receipt: received + 120 + 3600. A later round
+ * records the approval deadline instead, which is never more than the longest approval lifetime (3600) after the
+ * record was signed, so the two cannot be confused under any configured lifetime; such a record counts from its own
+ * signed time. The value can be trusted because the record is signed by one of the account's devices, which computes
+ * it from the deadline the server gave. It is wrong if the server's job lifetime changes without this constant.
+ * The time the request spent between the app and the server is not known.
  */
 export async function requestArrivedAt(account: Account, job: string): Promise<number | undefined> {
   const { shared } = await current(account.log);
-  const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) =>
-    record.kind === "approval_pending" && record.jobId === job ? [createdAt] : [],
-  );
+  const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) => {
+    if (record.kind !== "approval_pending" || record.jobId !== job) return [];
+    const firstWait = record.validUntilMax - createdAt > MAX_APPROVAL_LIFETIME_SEC;
+    return [
+      firstWait ? record.validUntilMax - FIRST_WAIT_MARGIN_SEC - JOB_LIFETIME_SEC : createdAt,
+    ];
+  });
   return times.length === 0 ? undefined : Math.min(...times);
 }
 

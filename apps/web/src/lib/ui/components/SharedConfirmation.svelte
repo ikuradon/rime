@@ -59,7 +59,7 @@
   let result = $state<EndResult>();
   let ended: JobOutcome | undefined;
   let arrivedAt = $state<number>();
-  let settling = $state(false);
+  let settling = $state(untrack(() => takeOpened(job)));
   let peerWarningAccepted = $state(false);
   // 接続のテンプレート。既定は最小（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
   let template = $state<PermissionTemplate>("minimal");
@@ -98,25 +98,26 @@
     return () => clearInterval(timer);
   });
 
+  // 結果の画面から開いた依頼は、フォームを初めて出してから少しの間、判断のボタンを止める。
+  const formReady = $derived(row?.phase === "ready");
   $effect(() => {
-    if (!takeOpened(job)) return;
-    settling = true;
+    if (!settling || !formReady) return;
     const timer = setTimeout(() => {
       settling = false;
     }, NEXT_SETTLE_MS);
     return () => clearTimeout(timer);
   });
 
-  // 経過時間の起点。ログの読みは判断の入口を待たせない。読めなければ次の読みでもう一度試す。
+  // 経過時間の起点。ログの読みは判断の入口を待たせない。読みは一つだけにし、本当に終わるまで次を始めない
+  // （ログの読みは書くこともあり、止まっている保存の後ろに書込みを積まない）。
   let asking = false;
   async function learnArrival(): Promise<void> {
     if (arrivedAt !== undefined || asking) return;
     asking = true;
     try {
-      const unknown: number | undefined = arrivedAt;
-      arrivedAt = await within(requestArrivedAt(account, job), EXPIRY_CLASSIFY_MS, unknown);
+      arrivedAt = await requestArrivedAt(account, job);
     } catch {
-      // 経過時間を出さないだけ。
+      // 経過時間を出さないだけ。次の読みでもう一度試す。
     } finally {
       asking = false;
     }
@@ -125,18 +126,24 @@
     arrivedAt === undefined ? undefined : Math.max(0, Math.floor(now - arrivedAt)),
   );
   const mayHaveLeft = $derived(
-    row?.phase === "ready" && age !== undefined && age > APP_MAY_HAVE_LEFT_SEC,
+    row?.phase === "ready" && remaining > 0 && age !== undefined && age > APP_MAY_HAVE_LEFT_SEC,
   );
 
-  function classify(outcome: JobOutcome, log: WorkerDiagnostics): Promise<EndResult | undefined> {
-    const none: EndResult | undefined = void 0;
-    const read = endResult(account, outcome, log).catch(() => none);
-    return within(read, EXPIRY_CLASSIFY_MS, none);
+  // 結果の読みも一つだけ。待つのをやめた後で終わった読みの結果も使い、分かった結果は消さない。
+  let resultRead: Promise<void> | undefined;
+  async function readResult(outcome: JobOutcome, log: WorkerDiagnostics): Promise<void> {
+    try {
+      const found = await endResult(account, outcome, log);
+      result = found ?? result;
+    } catch {
+      // 確認できていないまま。次の読みでもう一度試す。
+    } finally {
+      resultRead = undefined;
+    }
   }
-
-  async function reread(outcome: JobOutcome): Promise<void> {
-    const found = await classify(outcome, diagnostics);
-    result ??= found;
+  function classify(outcome: JobOutcome, log: WorkerDiagnostics): Promise<void> {
+    resultRead ??= readResult(outcome, log);
+    return within(resultRead, EXPIRY_CLASSIFY_MS, void 0);
   }
 
   // 結果をまだ確認できていなければ、読み直す。
@@ -144,7 +151,7 @@
     if (phase !== "completed" || result !== undefined) return;
     const timer = setInterval(() => {
       if (ended === undefined || document.visibilityState !== "visible") return;
-      void reread(ended);
+      void classify(ended, diagnostics);
     }, EXPIRY_CLASSIFY_MS);
     return () => clearInterval(timer);
   });
@@ -254,10 +261,9 @@
   ): Promise<void> {
     row = undefined;
     readStalled = false;
-    const found = state === "completed" ? await classify(outcome, diagnostics) : undefined;
+    if (state === "completed") await classify(outcome, diagnostics);
     signal.throwIfAborted();
     ended = outcome;
-    result = found;
     phase = state;
   }
 

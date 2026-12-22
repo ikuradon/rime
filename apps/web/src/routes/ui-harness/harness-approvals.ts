@@ -19,6 +19,8 @@ let outcomes = 0;
  * （`awaiting_approval` のまま・`completed`・`expired_with_response`・`closed`）を試験が置く。
  */
 const fixed = new Map<string, JobOutcome>();
+/** 試験が決めた、ジョブの照合の答えを遅らせる時間（ミリ秒）。 */
+const delays = new Map<string, number>();
 
 /** 試験が置く権限の記録: 依頼の受付の時刻（承認待ちの行）と、終わった依頼の履歴。 */
 const shared = emptySharedState();
@@ -42,6 +44,11 @@ export function harnessApprovalRequest(
     outcomes += 1;
     const answer = fixed.get(job);
     if (answer !== undefined) return answer;
+    const delay = delays.get(job);
+    if (delay !== undefined)
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delay);
+      });
     const row = await mailbox.read({ account, device, job });
     if (row?.phase !== "ready") throw new Error("ui-harness: no approval");
     return {
@@ -53,6 +60,26 @@ export function harnessApprovalRequest(
   };
 }
 
+function installArrivalHooks(hooks: ReturnType<typeof harnessHooks>): void {
+  hooks["delayOutcome"] = (job: string, ms: number) => {
+    delays.set(job, ms);
+  };
+  /** 最初の待ちの記録: サーバが受けた時刻から数える上限（受付 + 120 + 3600）と、記録の署名の時刻。 */
+  hooks["arrived"] = (job: string, receivedAgo: number, recordedAgo: number) => {
+    const now = Math.floor(Date.now() / 1000);
+    const record = {
+      kind: "approval_pending",
+      jobId: job,
+      approvalFence: 1,
+      validUntilMax: now - receivedAgo + 3720,
+    };
+    shared.pendingApprovals.set(job, {
+      record,
+      createdAt: now - recordedAgo,
+    } as never);
+  };
+}
+
 /** 試験の仕掛け: 照合の回数と、見張りが動いているか。 */
 export function installApprovalHooks(): void {
   const hooks = harnessHooks();
@@ -61,13 +88,7 @@ export function installApprovalHooks(): void {
     if (outcome === null) fixed.delete(job);
     else fixed.set(job, outcome);
   };
-  hooks["arrived"] = (job: string, secondsAgo: number) => {
-    const record = { kind: "approval_pending", jobId: job, approvalFence: 1 };
-    shared.pendingApprovals.set(job, {
-      record,
-      createdAt: Math.floor(Date.now() / 1000) - secondsAgo,
-    } as never);
-  };
+  installArrivalHooks(hooks);
   /** 終わった依頼の答えと履歴を、サーバが選んだ応答として置く。 */
   hooks["end"] = (job: string, result: "ok" | "denied") => {
     const record = {

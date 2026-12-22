@@ -27,7 +27,7 @@ function hook(page: Page, name: string, ...args: unknown[]): Promise<void> {
 }
 
 /** SW の push が保存するのと同じ形の行を、承認待ちの箱に置く。 */
-function put(page: Page, job: string): Promise<void> {
+function put(page: Page, job: string, until = DEADLINE): Promise<void> {
   return page.evaluate(
     ([id, account, deadline]) =>
       new Promise<void>((resolve, reject) => {
@@ -63,7 +63,7 @@ function put(page: Page, job: string): Promise<void> {
           });
         });
       }),
-    [job, ACCOUNT, DEADLINE] as const,
+    [job, ACCOUNT, until] as const,
   );
 }
 
@@ -102,7 +102,8 @@ test("依頼からの時間を出し、30 秒を過ぎたらアプリが待つ�
 }) => {
   await start(page);
   await put(page, JOB);
-  await hook(page, "arrived", JOB, 27);
+  // 受付は 27 秒前、最初の待ちの記録は今（起こし直しで記録が遅れた形）。受付から数える。
+  await hook(page, "arrived", JOB, 27, 0);
   await visit(page, JOB);
   await expect(page.getByTestId("request-age")).toContainText(/届いてから 2\d 秒/u);
   await expect(waitButton(page)).toBeEnabled();
@@ -112,6 +113,16 @@ test("依頼からの時間を出し、30 秒を過ぎたらアプリが待つ�
   await expect(page.getByText("承認はまだできます")).toBeVisible();
   await expect(waitButton(page)).toBeEnabled();
   expect(await waitButton(page).boundingBox()).toEqual(before);
+});
+
+test("受付の期限を過ぎたら、承認はまだできるとは言わない", async ({ page }) => {
+  await start(page);
+  await put(page, JOB, Math.floor(Date.now() / 1000) + 4);
+  await hook(page, "arrived", JOB, 60, 60);
+  await visit(page, JOB);
+  await expect(warning(page)).toBeVisible();
+  await expect(page.getByText("受付期限を過ぎました")).toBeVisible({ timeout: 8000 });
+  expect(await warning(page).isVisible()).toBe(false);
 });
 
 for (const [result, text] of [
@@ -134,10 +145,13 @@ test("結果の画面で次の依頼が来たら、ボタンを出してから�
   await visit(page, JOB);
   await expect(page.getByText("承認しました")).toBeVisible();
   await expect(page.getByRole("button", { name: "次の依頼を確認する" })).toHaveCount(0);
+  // 照合の答えが保留の時間より遅くても、フォームを出した時点では押せない。
+  await hook(page, "delayOutcome", OTHER, 1500);
   await put(page, OTHER);
   await expect(page.getByRole("button", { name: "次の依頼を確認する" })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`job=${OTHER}`, "u"), { timeout: 8000 });
-  await expect(waitButton(page)).toBeDisabled();
+  await waitButton(page).waitFor();
+  expect(await waitButton(page).isDisabled()).toBe(true);
   await expect(waitButton(page)).toBeEnabled();
 });
 

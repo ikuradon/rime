@@ -28,7 +28,7 @@
     const { search, searchParams } = new URL(url, location.origin);
     opened = parseConfirmQuery(searchParams)?.jobId;
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- resolve() したパスに、確認した検索語を足している
-    void goto(`${resolve("/confirm")}${search}`, { replaceState: true });
+    void goto(`${resolve("/confirm")}${search}`, { replace: true });
   }
 
   $effect(() => {
