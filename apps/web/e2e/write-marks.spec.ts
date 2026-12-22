@@ -56,8 +56,8 @@ function hold(page: Page, freezeMs: number): Promise<void> {
   );
 }
 
-/** 保持の後ろに並ぶメインの readwrite（始まらない）。 */
-function queue(page: Page): Promise<void> {
+/** 待つ側の接続は保持の前に開いておく（WebKit は、readwrite の実行中の `open` を待たせることがある）。 */
+function connect(page: Page): Promise<void> {
   return page.evaluate(
     () =>
       new Promise<void>((resolve, reject) => {
@@ -66,12 +66,19 @@ function queue(page: Page): Promise<void> {
           reject(new Error("database unavailable"));
         });
         open.addEventListener("success", () => {
-          const tx = open.result.transaction(["meta", "ops"], "readwrite");
-          tx.objectStore("meta").get("t511");
+          Reflect.set(globalThis, "rimeWaiterDb", open.result);
           resolve();
         });
       }),
   );
+}
+
+/** 保持の後ろに並ぶメインの readwrite（始まらない）。 */
+function queue(page: Page): Promise<void> {
+  return page.evaluate(() => {
+    const db = Reflect.get(globalThis, "rimeWaiterDb") as IDBDatabase;
+    db.transaction(["meta", "ops"], "readwrite").objectStore("meta").get("t511");
+  });
 }
 
 /** 診断の文の先頭にある、保存を持っていたものの部分（次の空行まで）。 */
@@ -94,6 +101,7 @@ test("始まって終わらない書き込みを持つ画面を、第三の画�
   const holder = await openApp(context);
   const waiter = await openApp(context);
   const reader = await openApp(context);
+  await connect(waiter);
   await hold(holder, FREEZE_MS);
   await queue(waiter);
   await reader.goto("/diagnostics");
