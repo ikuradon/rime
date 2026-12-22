@@ -171,8 +171,12 @@ impl Relay {
   }
 
   fn router(self: Arc<Self>) -> Router {
+    // Some clients normalize a relay URL to end in a slash, and WebSocket clients do not
+    // follow redirects. Serve both spellings.
+    let relay = get(upgrade_or_info).options(cors_preflight);
     Router::new()
-      .route("/relay", get(upgrade_or_info).options(cors_preflight))
+      .route("/relay", relay.clone())
+      .route("/relay/", relay)
       .with_state(self)
   }
 

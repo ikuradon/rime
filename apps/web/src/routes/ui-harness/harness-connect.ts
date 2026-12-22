@@ -192,7 +192,6 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
   };
   return {
     shared: () => config.shared === true,
-    outboundEnabled: () => true,
     signer: () => signer,
     inlineResult,
   };

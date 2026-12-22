@@ -110,120 +110,113 @@
 
     <section class="card">
       <h3>クライアントのコード（nostrconnect://）でつなぐ</h3>
-      {#if flow.shared && !flow.outboundEnabled}
-        <p class="notice" data-testid="outbound-unavailable">
-          この版では、QR・貼り付けでの接続はまだ使えません。アプリの「リモート署名器でログイン」に、上で作った
-          bunker URI を貼り付けてつないでください。
-        </p>
-      {:else}
-        <ConnectResults {flow} {...onList === undefined ? {} : { onList }} />
-        <p class="muted">
-          クライアントが出した nostrconnect:// を貼り付けると、この端末から接続を始めます。
-        </p>
-        <label for="nc">nostrconnect://</label>
-        <textarea
-          id="nc"
-          class="connect-paste"
-          bind:value={flow.pasted}
-          oninput={() => {
-            flow.edited();
+      <ConnectResults {flow} {...onList === undefined ? {} : { onList }} />
+      <p class="muted">
+        クライアントが出した nostrconnect:// を貼り付けると、この端末から接続を始めます。
+      </p>
+      <label for="nc">nostrconnect://</label>
+      <textarea
+        id="nc"
+        class="connect-paste"
+        bind:value={flow.pasted}
+        oninput={() => {
+          flow.edited();
+        }}
+        spellcheck="false"
+        rows="3"
+        disabled={flow.scanning}
+        placeholder="nostrconnect://…"></textarea>
+      {#if flow.scanning}
+        <QrScanner
+          onText={(text) => {
+            flow.scanned(text);
           }}
-          spellcheck="false"
-          rows="3"
-          disabled={flow.scanning}
-          placeholder="nostrconnect://…"></textarea>
-        {#if flow.scanning}
-          <QrScanner
-            onText={(text) => {
-              flow.scanned(text);
-            }}
-            pasteHint="下の欄にコードを貼り付けてください。"
-            onFailure={(message) => {
-              flow.scanFailed(message);
-            }}
-            onCancel={() => {
-              flow.scanning = false;
-            }}
+          pasteHint="下の欄にコードを貼り付けてください。"
+          onFailure={(message) => {
+            flow.scanFailed(message);
+          }}
+          onCancel={() => {
+            flow.scanning = false;
+          }}
+        />
+      {/if}
+      <div class="actions">
+        <button
+          type="button"
+          class="secondary"
+          onclick={() => {
+            flow.startScan();
+          }}
+          disabled={flow.busy || flow.scanning}
+        >
+          QR を読み取る
+        </button>
+        <button
+          type="button"
+          class="secondary"
+          onclick={() => {
+            flow.inspect();
+          }}
+          disabled={flow.busy || flow.scanning || flow.pasted.trim() === ""}
+        >
+          内容を確かめる
+        </button>
+      </div>
+      {#if flow.confirmed !== undefined}
+        {@const info = flow.confirmed.info}
+        <ConnectPreview {info} />
+        <!-- 読み取り・貼り付けだけでは接続しない。カードを選んでから「つなぐ」（5.5、オーナーの決定 3）。 -->
+        {#key flow.confirmed.id}
+          <TemplateChoice
+            requested={info.requestedRaw}
+            legacy={!flow.shared}
+            bind:template={flow.template}
           />
-        {/if}
-        <div class="actions">
+        {/key}
+        {#if flow.shared && flow.canReview(flow.targetStatus)}
           <button
             type="button"
             class="secondary"
+            disabled={flow.busy}
             onclick={() => {
-              flow.startScan();
+              void flow.reviewConnection();
             }}
-            disabled={flow.busy || flow.scanning}
           >
-            QR を読み取る
+            接続一覧から今の状態を確認
           </button>
+        {/if}
+        {#if flow.reviewed !== undefined}
+          <p class="notice" role="status">{sessionText[flow.reviewed.state]}</p>
+        {:else if flow.reviewUnavailable}
+          <p class="notice" role="status">現在の接続状態を確認できません。</p>
+        {/if}
+        <div class="actions stack">
+          {#if flow.mayApprove}
+            <button
+              type="button"
+              class="two"
+              disabled={flow.busy}
+              onclick={() => {
+                void flow.connect();
+              }}
+            >
+              <span>
+                {flow.reviewed === undefined ? "つなぐ" : "新しい接続を承認"}（{chosen?.label}）
+              </span>
+              <small>{chosen?.grants}</small>
+            </button>
+          {/if}
           <button
             type="button"
             class="secondary"
+            disabled={flow.busy}
             onclick={() => {
-              flow.inspect();
+              flow.discard();
             }}
-            disabled={flow.busy || flow.scanning || flow.pasted.trim() === ""}
           >
-            内容を確かめる
+            やめる
           </button>
         </div>
-        {#if flow.confirmed !== undefined}
-          {@const info = flow.confirmed.info}
-          <ConnectPreview {info} />
-          <!-- 読み取り・貼り付けだけでは接続しない。カードを選んでから「つなぐ」（5.5、オーナーの決定 3）。 -->
-          {#key flow.confirmed.id}
-            <TemplateChoice
-              requested={info.requestedRaw}
-              legacy={!flow.shared}
-              bind:template={flow.template}
-            />
-          {/key}
-          {#if flow.shared && flow.canReview(flow.targetStatus)}
-            <button
-              type="button"
-              class="secondary"
-              disabled={flow.busy}
-              onclick={() => {
-                void flow.reviewConnection();
-              }}
-            >
-              接続一覧から今の状態を確認
-            </button>
-          {/if}
-          {#if flow.reviewed !== undefined}
-            <p class="notice" role="status">{sessionText[flow.reviewed.state]}</p>
-          {:else if flow.reviewUnavailable}
-            <p class="notice" role="status">現在の接続状態を確認できません。</p>
-          {/if}
-          <div class="actions stack">
-            {#if flow.mayApprove}
-              <button
-                type="button"
-                class="two"
-                disabled={flow.busy}
-                onclick={() => {
-                  void flow.connect();
-                }}
-              >
-                <span>
-                  {flow.reviewed === undefined ? "つなぐ" : "新しい接続を承認"}（{chosen?.label}）
-                </span>
-                <small>{chosen?.grants}</small>
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="secondary"
-              disabled={flow.busy}
-              onclick={() => {
-                flow.discard();
-              }}
-            >
-              やめる
-            </button>
-          </div>
-        {/if}
       {/if}
     </section>
   {/if}

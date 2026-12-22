@@ -63,6 +63,7 @@ fn safe_server_failure(error: &anyhow::Error) -> &'static str {
       | "data directory is already locked"
       | "master key is already in use"
       | "RIME_VAPID_PRIVATE_KEY_FILE is required"
+      | "RIME_RELAY_PUBLIC must be 0 or 1"
       | "invalid RIME_KIT_ORIGIN"),
     ) => message,
     Some("RIME_ADDR must be a socket address such as 127.0.0.1:8080") => {

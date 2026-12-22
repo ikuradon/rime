@@ -15,12 +15,13 @@
 | `RIME_RELAY_URL`              | 端末に公開する relay の `wss://` URL                                                        |
 | `REGISTRATION`                | `invite`（既定）、`open`、`closed` のいずれか                                               |
 
-上表の設定がすべて未指定なら `/healthz` と `/relay` を提供する。いずれかを指定すると API も有効になり、主鍵・公開 HTTPS origin・VAPID の秘密鍵ファイルと公開鍵・relay URL が必要になる。API を有効にした場合は次の設定も利用できる。
+上表の設定がすべて未指定なら `/healthz` と `/relay`（`/relay/` も同じ）を提供する。いずれかを指定すると API も有効になり、主鍵・公開 HTTPS origin・VAPID の秘密鍵ファイルと公開鍵・relay URL が必要になる。API を有効にした場合は次の設定も利用できる。
 
 | 環境変数                            | 設定                                                                                                                               |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `RIME_PUSH_ALLOW`                   | 既定の push 宛先に追加する正確な DNS ホスト名のカンマ区切り。HTTPS/443 を使い、解決した全 IP を検査する                            |
 | `RIME_PUSH_DEV_LOOPBACK_CA_FILE`    | 開発用の DER 証明書。指定すると起動時に警告し、`localhost` とループバック IP の HTTPS を、指定した信頼根でのみ許可する。既定は無効 |
+| `RIME_RELAY_PUBLIC`                 | 公開 Relay（`wss://`、443）への接続。既定は `1`（許可）。`0` で `RIME_RELAY_ALLOW` の宛先だけにする。詳細は [Relay](relay.md)      |
 | `RIME_JOB_PROTOCOL`                 | `shared`（既定、API 2）または明示 `legacy`（API 1）。サーバーとデータを開く管理コマンドは同じモードを使う                          |
 | `RIME_JOB_APPROVAL_TIMEOUT_SECONDS` | `shared` で最初の承認待ちを確定してからの秒数。120〜3600 の整数で、既定は 300。確定済みの締め切りは設定変更後も維持する            |
 

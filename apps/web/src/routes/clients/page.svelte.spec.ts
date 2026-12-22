@@ -88,6 +88,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => {
     },
   };
 });
+// The connect sheet is closed here, so its saved results are never read.
+vi.mock("../../lib/ui/signer.ts", () => ({ pageSigner: () => ({ sharedOutbound: {} }) }));
 vi.mock("../../lib/ui/clients.ts", async () => {
   const actual = await vi.importActual<typeof ClientReapproval>(
     "../../lib/ui/client-reapproval.ts",
