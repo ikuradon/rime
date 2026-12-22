@@ -47,9 +47,10 @@ export async function perform(
   const { job_id: id, lease } = job;
   switch (request.method) {
     case "connect":
+      // Always "ack": NDK accepts nothing else, and only nostrconnect:// answers echo the secret (outbound).
       // With a verified known session, begin only checks the claim generation.
       return {
-        result: request.secret ?? "ack",
+        result: "ack",
         session: { begin: { client_generation: job.client_generation } },
       };
     case "logout":

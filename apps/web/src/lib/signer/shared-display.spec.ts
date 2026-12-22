@@ -7,7 +7,6 @@ import { sharedClientMetadataWriter, withClaimedClient } from "./shared-display.
 import { displayFor, sharedProposal, validSelection } from "./shared-proposal.ts";
 
 const user = "aa".repeat(32);
-const signer = "bb".repeat(32);
 const client = "cc".repeat(32);
 const secret = "dd".repeat(32);
 
@@ -19,7 +18,6 @@ function connect(name: string | null, url: string | null): Nip46Request {
   return {
     id: "c1",
     method: "connect",
-    signer,
     secret,
     requestedPermissions: "sign_event:1",
     metadata: name === null && url === null ? null : { name, url, image: null },
@@ -60,7 +58,7 @@ test("the claim changes only the display, never the automatic decision or select
     connect("Signer Admin", "https://rime.example"),
   ];
   const decisions = requests.map((request) =>
-    sharedProposal(snapshot(), client, signer, request, { now: 1000, userKey: user, relays: [] }),
+    sharedProposal(snapshot(), client, request, { now: 1000, userKey: user, relays: [] }),
   );
   expect(decisions[0]).toEqual({ kind: "ask" });
   expect(decisions.slice(1)).toEqual([decisions[0], decisions[0]]);

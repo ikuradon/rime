@@ -16,7 +16,6 @@ export type Nip46Method =
 export type Nip46Request = { id: string } & (
   | {
       method: "connect";
-      signer: string;
       secret: string | null;
       requestedPermissions: string | null;
       metadata: { name: string | null; url: string | null; image: string | null } | null;

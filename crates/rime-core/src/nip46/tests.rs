@@ -24,7 +24,6 @@ fn interprets_all_ten_methods() {
   assert_eq!(
     connect.method,
     Method::Connect {
-      signer: peer,
       secret: Some("token".into()),
       requested_permissions: Some("sign_event:1".into()),
       metadata: Some(ClientMetadata {
@@ -37,7 +36,6 @@ fn interprets_all_ten_methods() {
   assert_eq!(
     parse("connect", &json!([PEER])).unwrap().method,
     Method::Connect {
-      signer: peer,
       secret: None,
       requested_permissions: None,
       metadata: None,
@@ -98,10 +96,10 @@ fn interprets_all_ten_methods() {
 fn rejects_invalid_parameters_for_all_ten_methods() {
   for (name, params) in [
     ("connect", json!([])),
-    ("connect", json!(["bad key"])),
+    ("connect", json!([PEER, "", "", "not json"])),
     ("connect", json!([PEER, "", "", r#"{"name":false}"#])),
-    ("get_public_key", json!(["extra"])),
-    ("ping", json!(["extra"])),
+    ("get_public_key", json!(["", "extra"])),
+    ("ping", json!(["", "extra"])),
     ("sign_event", json!([r#"{"kind":1}"#])),
     ("sign_event", json!([DRAFT, "extra"])),
     ("nip44_encrypt", json!([PEER, ""])),
@@ -110,12 +108,98 @@ fn rejects_invalid_parameters_for_all_ten_methods() {
     ("nip04_decrypt", json!([PEER, 12])),
     ("switch_relays", json!(["wss://example.org"])),
     ("logout", json!({})),
+    (
+      "sign_event",
+      json!([{"kind":1,"created_at":1,"content":"","tags":[]}]),
+    ),
+    (
+      "sign_event",
+      json!([r#"{"kind":1,"created_at":1,"content":""}"#]),
+    ),
   ] {
     assert_eq!(
       parse(name, &params).unwrap_err().id(),
       Some("request-1"),
       "{name}"
     );
+  }
+}
+
+#[test]
+fn accepts_the_harmless_deviations_of_real_clients() {
+  let connect = |secret: &str| Method::Connect {
+    secret: Some(secret.into()),
+    requested_permissions: None,
+    metadata: None,
+  };
+  // NDK leaves the first parameter empty, or sends the user's key after a login.
+  for first in ["", A, PEER, "npub"] {
+    let request = parse("connect", &json!([first, "token"])).unwrap();
+    assert_eq!(request.method, connect("token"));
+  }
+  assert_eq!(
+    parse("connect", &json!([PEER, "token", "", ""]))
+      .unwrap()
+      .method,
+    connect("token")
+  );
+  let nulls = r#"{"name":null,"url":"https://example.org","image":null}"#;
+  assert_eq!(
+    parse("connect", &json!([PEER, "token", "", nulls]))
+      .unwrap()
+      .method,
+    Method::Connect {
+      secret: Some("token".into()),
+      requested_permissions: None,
+      metadata: Some(ClientMetadata {
+        name: None,
+        url: Some("https://example.org".into()),
+        image: None,
+      }),
+    }
+  );
+  assert_eq!(
+    parse("get_public_key", &json!([""])).unwrap().method,
+    Method::GetPublicKey
+  );
+  assert_eq!(parse("ping", &json!(["x"])).unwrap().method, Method::Ping);
+  let user = PublicKey::from_hex(A).unwrap();
+  let mut draft: Value = serde_json::from_str(DRAFT).unwrap();
+  draft["pubkey"] = json!("");
+  assert_eq!(
+    user_event(&draft.to_string(), user).unwrap(),
+    user_event(DRAFT, user).unwrap()
+  );
+  let extra = r#"{"id":"r","jsonrpc":"2.0","method":"ping","params":[],"x":{"a":[1e999]}}"#;
+  assert_eq!(parse_request(extra, user).unwrap().method, Method::Ping);
+}
+
+#[test]
+fn an_unusable_request_keeps_its_id_and_a_repeated_field_does_not() {
+  let user = PublicKey::from_hex(A).unwrap();
+  let deep = format!(
+    r#"{{"id":"r","method":"ping","params":{}{}}}"#,
+    "[".repeat(1000),
+    "]".repeat(1000)
+  );
+  for text in [
+    r#"{"id":"r"}"#,
+    r#"{"id":"r","params":[]}"#,
+    r#"{"id":"r","method":null,"params":[]}"#,
+    r#"{"id":"r","method":"ping","params":null}"#,
+    r#"{"id":"r","method":"ping","params":[1e999]}"#,
+    r#"{"id":"r","method":"nip44_encrypt","params":["x","\ud83d"]}"#,
+    &deep,
+  ] {
+    assert_eq!(parse_request(text, user).unwrap_err().id(), Some("r"));
+  }
+  for text in [
+    r#"{"id":"r","\u0069d":"r","method":"ping","params":[]}"#,
+    r#"{"id":"r","method":"ping","method":"logout","params":[]}"#,
+    r#"{"id":"r","method":"ping","params":[],"params":[]}"#,
+    r#"["r","ping",[]]"#,
+  ] {
+    assert_eq!(parse_request(text, user).unwrap_err().id(), None);
   }
 }
 

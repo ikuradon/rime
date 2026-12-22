@@ -2,7 +2,8 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::Router;
+use axum::{Router, body::Body, http::Request};
+use futures_util::SinkExt as _;
 use nostr_sdk::prelude::{
   Event, EventBuilder, EventSendStatus, Filter, FinalizeEvent, Keys, Kind, Relay, RelayMessage,
   RelayNotification, RelayUrl, StreamExt, Tag, Timestamp,
@@ -12,6 +13,8 @@ use rime_server::{
   router_with_relay,
 };
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt as _;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -161,6 +164,40 @@ async fn rust_nostr_delivers_only_live_matching_verified_events_without_auth() {
 
   publisher.disconnect();
   subscriber.disconnect();
+  server.abort();
+}
+
+/// NDK rewrites the relay URL to end in a slash. No client here follows redirects.
+#[tokio::test]
+async fn both_spellings_of_the_relay_path_serve_websocket_info_and_preflight() {
+  let (url, server) = start(rime_server::router()).await;
+  for suffix in ["", "/"] {
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("{url}{suffix}"))
+      .await
+      .unwrap();
+    socket
+      .send(Message::text(r#"["REQ","s",{"kinds":[24133]}]"#))
+      .await
+      .unwrap();
+    let reply = timeout(DEADLINE, socket.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(reply, Message::text(r#"["EOSE","s"]"#));
+
+    for (method, status) in [("GET", 200), ("OPTIONS", 204)] {
+      let request = Request::builder()
+        .method(method)
+        .uri(format!("/relay{suffix}"))
+        .header("accept", "application/nostr+json")
+        .body(Body::empty())
+        .unwrap();
+      let response = rime_server::router().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), status, "{method} /relay{suffix}");
+      assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    }
+  }
   server.abort();
 }
 

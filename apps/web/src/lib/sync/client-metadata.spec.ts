@@ -33,7 +33,6 @@ function connect(metadata?: { name?: string; url?: string }): Nip46Request {
   return {
     id: "connect-1",
     method: "connect",
-    signer,
     secret: null,
     requestedPermissions: null,
     metadata:

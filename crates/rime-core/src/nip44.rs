@@ -62,9 +62,15 @@ impl ConversationKey {
 
   /// Derives the stable NIP-46 request key and digest without exporting key material.
   ///
+  /// The digest covers the canonical `id`, `method` and `params`. A request
+  /// whose method or params have the wrong type has no canonical form here
+  /// and can only be refused; its digest covers the exact plaintext under
+  /// another domain, so different requests never share one.
+  ///
   /// # Errors
   ///
-  /// Fails for a user conversation key or an invalid NIP-46 request envelope.
+  /// Fails for a user conversation key, or if the request ID is not readable
+  /// and valid or a request field is repeated.
   pub fn response_binding(
     &self,
     account: &[u8; 32],
@@ -73,7 +79,7 @@ impl ConversationKey {
     plaintext: &str,
   ) -> Result<[[u8; 32]; 2]> {
     self.require(KeyPurpose::Signer)?;
-    let request = crate::nip46::binding_request(plaintext)?;
+    let request = crate::nip46::wire_request(plaintext)?;
     let hk =
       Hkdf::<Sha256>::from_prk(self.key.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
     let mut key = Zeroizing::new([0u8; 32]);
@@ -86,7 +92,7 @@ impl ConversationKey {
       mac.update(canonical.as_bytes());
       Ok(mac.finalize().into_bytes().into())
     };
-    // The envelope consists of strings and an array of strings. The JSON
+    // A canonical envelope is strings and an array of strings. The JSON
     // serializer's string escaping and this fixed field order give JCS.
     let identity = Zeroizing::new(
       serde_json::json!([
@@ -97,9 +103,12 @@ impl ConversationKey {
       ])
       .to_string(),
     );
+    let Some(call) = request.call else {
+      return Ok([tag(0, &identity)?, tag(2, plaintext)?]);
+    };
     let id = Zeroizing::new(serde_json::Value::String(request.id).to_string());
-    let method = Zeroizing::new(serde_json::Value::String(request.method).to_string());
-    let params = Zeroizing::new(request.params);
+    let method = Zeroizing::new(serde_json::Value::String(call.method).to_string());
+    let params = Zeroizing::new(call.params);
     let params_json = Zeroizing::new(
       serde_json::to_string(&*params)
         .map_err(|_| Error::Policy("invalid NIP-46 binding request"))?,
@@ -387,15 +396,10 @@ pub fn decrypt_rpc(key: &ConversationKey, payload: &str) -> Result<String> {
 /// check that this is a valid NIP-46 request or response (method, params,
 /// result, error) or that it fits the event it came in; the NIP-46 service
 /// must check the event's kind, signature, `p` tag and author, the method,
-/// the request id and the parameters. Parsing allocates copies of the
-/// plaintext's strings that are not zeroized.
+/// the request id and the parameters. Parsing allocates a copy of the `id`
+/// that is not zeroized.
 fn check_nip46_message(text: &str) -> Result<()> {
-  let value: serde_json::Value =
-    serde_json::from_str(text).map_err(|_| Error::Policy("not a NIP-46 message"))?;
-  match value.get("id") {
-    Some(serde_json::Value::String(_)) => Ok(()),
-    _ => Err(Error::Policy("not a NIP-46 message")),
-  }
+  crate::nip46::message_id(text).map(drop)
 }
 
 /// Encrypts the content of a kind 24133 (NIP-46) event (key B only).

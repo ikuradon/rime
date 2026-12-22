@@ -37,7 +37,7 @@ function autoSigned(permissions: PermissionsV2, kind: number): boolean {
     event: { kind, created_at: 1, tags: [], content: "", pubkey: "ee".repeat(32) },
   };
   return (
-    sharedProposal(snapshot, client, "cc".repeat(32), request, {
+    sharedProposal(snapshot, client, request, {
       now: 1,
       userKey: "ee".repeat(32),
       relays: [],

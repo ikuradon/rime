@@ -3,7 +3,7 @@
 // rime-server は WebApp の静的ファイルを配らない。iPhone の試験では WebApp・API・内蔵 Relay を
 // 1 つの https オリジンから出したいので、この小さなプロキシが 1 つのポートで次を受け持つ。
 //   /v1/*  /healthz  → rime-server（HTTP）
-//   /relay           → rime-server（HTTP と WebSocket）
+//   /relay, /relay/  → rime-server（HTTP と WebSocket）
 //   それ以外          → apps/web/build の静的ファイル（存在しない拡張子なしのパスは index.html）
 // トンネル（Tailscale Funnel / cloudflared）はこのポートを向ける。待ち受けは 127.0.0.1 だけ。
 // 依存は Node の標準ライブラリだけ。
@@ -57,8 +57,12 @@ const TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+function isRelay(path: string | null): boolean {
+  return path === "/relay" || path === "/relay/";
+}
+
 function proxied(path: string): boolean {
-  return path === "/healthz" || path === "/relay" || path.startsWith("/v1/");
+  return path === "/healthz" || isRelay(path) || path.startsWith("/v1/");
 }
 
 function forwardedHeaders(request: IncomingMessage): Record<string, string | string[] | undefined> {
@@ -147,14 +151,14 @@ function targetPath(target: string | undefined): string | null {
   }
 }
 
-// WebSocket（/relay）。ヘッダーごと rime-server へ渡し、あとはバイト列をそのまま流す。
+// WebSocket（/relay と /relay/）。ヘッダーごと rime-server へ渡し、あとはバイト列をそのまま流す。
 function relayUpgrade(
   request: IncomingMessage,
   socket: Socket,
   head: Buffer,
   upstream: Address,
 ): void {
-  if (targetPath(request.url) !== "/relay") {
+  if (!isRelay(targetPath(request.url))) {
     socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
     return;
   }

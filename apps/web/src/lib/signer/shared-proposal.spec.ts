@@ -10,7 +10,6 @@ import { displayFor, sharedProposal, validSelection } from "./shared-proposal.ts
 import { expandTemplate, parsePermissionClaims, templates } from "./templates.ts";
 
 const user = "aa".repeat(32);
-const signer = "bb".repeat(32);
 const client = "cc".repeat(32);
 const peer = "dd".repeat(32);
 const id = "ee".repeat(32);
@@ -53,7 +52,7 @@ function evaluate(
   relays: string[] = [],
   app = client,
 ) {
-  return sharedProposal(snapshot(permissions), app, signer, request, {
+  return sharedProposal(snapshot(permissions), app, request, {
     now,
     userKey: user,
     relays,
@@ -244,7 +243,7 @@ test("Blossom checks both 300-second bounds, recognized operations and delete", 
 });
 
 function evaluateAt(request: Nip46Request, time: number) {
-  return sharedProposal(snapshot(), client, signer, request, {
+  return sharedProposal(snapshot(), client, request, {
     now: time,
     userKey: user,
     relays: [],
@@ -308,7 +307,7 @@ test("app data preserves exact d bytes, limits length and distinguishes author a
     detail: { conflict: true },
   });
   expect(
-    sharedProposal(snapshot(), client, signer, appData("é"), {
+    sharedProposal(snapshot(), client, appData("é"), {
       now,
       userKey: peer,
       relays: [],
@@ -360,13 +359,11 @@ test("session control, unknown methods, and connect keep their policy order", ()
   const connect = {
     id,
     method: "connect",
-    signer,
     secret: null,
     requestedPermissions: null,
     metadata: null,
   } as const;
   expect(evaluate(connect)).toEqual({ kind: "deny", reason: "secret_required" });
-  expect(evaluate({ ...connect, signer: peer }).kind).toBe("deny");
   expect(evaluate({ ...connect, secret: "not-issued" }).kind).toBe("deny");
   for (const template of ["minimal", "basic", "broad"] as const)
     expect(validSelection(displayFor(client, user, connect), { action: "once", template })).toBe(

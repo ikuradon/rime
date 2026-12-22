@@ -242,7 +242,7 @@ target/debug/rime-server              # "rime-server listening addr=127.0.0.1:80
 ```
 
 ターミナル 2: 同一オリジンのプロキシ。`rime-server` は WebApp の静的ファイルを配らない。`packages/crypto-interop/tools/rime-origin.ts` が
-1 つのポートで、`/v1/*`・`/healthz`・`/relay`（WebSocket を含む）を rime-server へ、それ以外を `apps/web/build` に流す
+1 つのポートで、`/v1/*`・`/healthz`・`/relay`（`/relay/` と WebSocket を含む）を rime-server へ、それ以外を `apps/web/build` に流す
 （存在しない拡張子なしのパス、たとえば `/confirm` は `index.html` に落とす）。`127.0.0.1` だけで待ち受け、`--listen` と `--upstream` は loopback 以外を指定すると起動しない。`/` で始まらない・
 `//` や `\` を含むリクエスト先は 400 で拒否する。
 

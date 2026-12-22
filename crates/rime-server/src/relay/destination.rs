@@ -1,9 +1,11 @@
 use std::{
   collections::{HashMap, HashSet},
+  ffi::OsStr,
   net::SocketAddr,
   time::Duration,
 };
 
+use anyhow::Context as _;
 use futures_util::future::join_all;
 use rime_api::MAX_PREPARE_RELAYS;
 use rustls::pki_types::CertificateDer;
@@ -68,10 +70,11 @@ impl RelayDestinationPolicy {
   /// Reads the relay allowlist, public mode and optional development loopback CA.
   ///
   /// # Errors
-  /// Returns an error if the configured development CA file cannot be read.
+  /// Returns an error if `RIME_RELAY_PUBLIC` is neither `0` nor `1`, or the configured
+  /// development CA file cannot be read.
   pub fn from_env() -> anyhow::Result<Self> {
     let allow = std::env::var("RIME_RELAY_ALLOW").unwrap_or_default();
-    let public = std::env::var("RIME_RELAY_PUBLIC").is_ok_and(|value| value == "1");
+    let public = allows_public(std::env::var_os("RIME_RELAY_PUBLIC").as_deref())?;
     let mut policy = Self::new(allow.split(','), public);
     if let Some(path) = std::env::var_os("RIME_RELAY_DEV_LOOPBACK_CA_FILE") {
       policy.loopback_ca = Some(CertificateDer::from(std::fs::read(path)?));
@@ -198,6 +201,20 @@ impl RelayDestinationPolicy {
   }
 }
 
+/// Safe public relays are allowed unless the operator turns them off. An unknown value is
+/// an error: a typo must not leave outside connections on.
+fn allows_public(value: Option<&OsStr>) -> anyhow::Result<bool> {
+  match value {
+    None => Ok(true),
+    Some(value) => match value.to_str() {
+      Some("1") => Some(true),
+      Some("0") => Some(false),
+      _ => None,
+    }
+    .context("RIME_RELAY_PUBLIC must be 0 or 1"),
+  }
+}
+
 pub(crate) fn normalize(candidates: &[String]) -> Result<PreparedRelays, TooManyRelays> {
   let mut allowed = Vec::new();
   let mut rejected = Vec::new();
@@ -254,12 +271,43 @@ pub(super) fn normalize_url(input: &str) -> Option<String> {
 mod tests {
   use super::*;
 
-  #[test]
-  fn unset_external_relay_configuration_allows_no_destinations() {
-    let policy = RelayDestinationPolicy::new([""], false);
-    assert!(policy.allow.is_empty());
-    assert!(!policy.public);
-    assert!(policy.loopback_ca.is_none());
+  #[tokio::test]
+  async fn unset_external_relay_configuration_allows_only_safe_public_destinations() {
+    let unset = RelayDestinationPolicy::new([""], allows_public(None).unwrap());
+    assert!(unset.allow.is_empty());
+    assert!(unset.loopback_ca.is_none());
+    assert!(unset.allows_candidate("wss://relay.example"));
+    for refused in [
+      "ws://relay.example",
+      "wss://relay.example:8443",
+      "wss://8.8.8.8",
+      "wss://[2001:4860::8888]",
+    ] {
+      assert!(!unset.allows_candidate(refused), "{refused}");
+    }
+    let public = "8.8.8.8:443".parse::<SocketAddr>().unwrap();
+    for (answer, permitted) in [
+      (vec![public], true),
+      (vec![public, "10.0.0.1:443".parse().unwrap()], false),
+      (vec!["[::ffff:127.0.0.1]:443".parse().unwrap()], false),
+      (vec!["[64:ff9b::a00:1]:443".parse().unwrap()], false),
+    ] {
+      let checked = unset
+        .addresses_with("wss://relay.example", async |_, _| Ok(answer.clone()))
+        .await;
+      assert_eq!(checked.is_ok(), permitted, "{answer:?}");
+    }
+
+    let off = RelayDestinationPolicy::new(
+      ["listed.example"],
+      allows_public(Some("0".as_ref())).unwrap(),
+    );
+    assert!(!off.allows_candidate("wss://relay.example"));
+    assert!(off.allows_candidate("wss://listed.example"));
+    assert!(allows_public(Some("1".as_ref())).unwrap());
+    for typo in ["", "false", "off", "00"] {
+      assert!(allows_public(Some(typo.as_ref())).is_err(), "{typo:?}");
+    }
   }
 
   #[tokio::test]

@@ -659,11 +659,11 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(confirmation?.effect).toBeUndefined();
     expect(confirmation?.consumeSecret).toBeUndefined();
     expect(confirmation?.onceSource).toBeUndefined();
-    await inbound("wrong-b", "connect", [userKey, initialSecret]);
-    expect((await current(d1.log)).currentRequest(who, "wrong-b")?.original.decision).toEqual({
-      kind: "deny",
-      reason: "wrong_signer",
-    });
+    // Another first parameter still confirms the known session, without an effect.
+    await inbound("other-b", "connect", [userKey, initialSecret]);
+    const other = (await current(d1.log)).currentRequest(who, "other-b")?.original;
+    expect(other?.decision).toEqual({ kind: "allow" });
+    expect(other?.effect).toBeUndefined();
     const retryDevice = generateSecretKey();
     lostDeferReplies = 2;
     const interrupted = await inbound(
