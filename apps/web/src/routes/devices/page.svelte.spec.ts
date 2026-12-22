@@ -161,7 +161,8 @@ test("a kit's publication failure remains retryable without offering the kit aga
   const retry = screen.getByRole("button", { name: "キットの権限ログの公開を再試行" });
   expect(mocks.finish).not.toHaveBeenCalled();
   await fireEvent.click(retry);
-  expect(await screen.findByText(/キットの権限ログを公開しました/u)).toBeTruthy();
+  expect(await screen.findByText(/復旧キットが有効になりました/u)).toBeTruthy();
+  expect(screen.queryByText(/キットのページで/u, { selector: '[role="status"]' })).toBeNull();
   expect(mocks.settle).toHaveBeenCalledTimes(2);
   expect(mocks.finish).toHaveBeenCalledTimes(1);
 });

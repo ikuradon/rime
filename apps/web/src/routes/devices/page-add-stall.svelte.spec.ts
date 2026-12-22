@@ -37,7 +37,8 @@ const kit = {
   device_key: "11".repeat(32),
   name: "Kit",
   kind: "recovery_kit" as const,
-  state: "active" as const,
+  // These tests wait for the kit page: the kit is offered but not active yet.
+  state: "enrolling" as const,
   created_at: 0,
   kit_generation: 1,
   revocation_at: 0,

@@ -113,7 +113,7 @@ test("a lost storage connection shows the unconfirmed-publication copy and a rel
 
   // The job is intact: retrying in place still settles it once, and the reload offer goes away.
   await fireEvent.click(screen.getByRole("button", { name: "キットの権限ログの公開を再試行" }));
-  expect(await screen.findByText(/キットの権限ログを公開しました/u)).toBeTruthy();
+  expect(await screen.findByText(/復旧キットが有効になりました/u)).toBeTruthy();
   expect(mocks.settle).toHaveBeenCalledTimes(2);
   expect(mocks.finish).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "再読み込み" })).toBeNull();
