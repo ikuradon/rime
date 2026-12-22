@@ -161,35 +161,94 @@ export function approvalOutcome(
   );
 }
 
-/** Match the encrypted history to the server's selected response before showing its failure. */
-export async function signatureExpired(
+/** How a completed request ended, as the encrypted history of the server's selected response says. */
+export type EndResult = "approved" | "denied" | "failed" | "signature_expired";
+
+/**
+ * Match the encrypted history to the server's selected response. The outcome alone does not tell an approval from a
+ * refusal. Undefined means this device cannot confirm it (yet).
+ */
+export async function endResult(
   account: Account,
   outcome: JobOutcome,
   diagnostics?: WorkerDiagnostics,
-): Promise<boolean> {
-  if (outcome.state !== "completed" || outcome.response_event_id === undefined) return false;
+): Promise<EndResult | undefined> {
+  if (outcome.state !== "completed" || outcome.response_event_id === undefined) return undefined;
   const { shared } = await (diagnostics === undefined
     ? current(account.log)
     : measureConfirmationRead(diagnostics, outcome.job_id, "ledger", () => current(account.log)));
   const saved = shared?.history.get(outcome.job_id);
   if (saved !== undefined) {
     const confirmed = historyFromOutcome(saved, outcome);
-    return confirmed !== undefined && expired(confirmed);
+    return confirmed === undefined ? undefined : resultOf(confirmed);
   }
   for (const candidate of shared?.historyCandidates.values() ?? []) {
     const confirmed = historyFromOutcome(candidate, outcome);
-    if (confirmed !== undefined) return expired(confirmed);
+    if (confirmed !== undefined) return resultOf(confirmed);
   }
-  return false;
+  return undefined;
 }
 
-function expired({ record }: NonNullable<ReturnType<typeof historyFromOutcome>>): boolean {
-  return (
-    record.kind === "job_history" &&
-    record.result !== "ok" &&
+function resultOf({
+  record,
+}: NonNullable<ReturnType<typeof historyFromOutcome>>): EndResult | undefined {
+  if (record.kind !== "job_history") return undefined;
+  if (record.result === "ok") return "approved";
+  if (
     (record.display.eventKind === 27235 || record.display.eventKind === 24242) &&
     record.display.summary === requestExpiredNotice
+  )
+    return "signature_expired";
+  return record.result === "denied" ? "denied" : "failed";
+}
+
+/** The server gives a new job this long, from the moment it received the request (`JOB_LIFETIME`, rime-server). */
+const JOB_LIFETIME_SEC = 120;
+/** The first wait of a job records `validUntilMax` as the job's deadline plus this (`signer/shared-job.ts`). */
+const FIRST_WAIT_MARGIN_SEC = 3600;
+/** The longest approval lifetime the server accepts (`RIME_JOB_APPROVAL_TIMEOUT_SECONDS`, 120 to 3600). */
+const MAX_APPROVAL_LIFETIME_SEC = 3600;
+
+/**
+ * When the server received the request. The first wait can be recorded well after that (a lost or stopped wake is
+ * offered again after 30 s), but its `validUntilMax` is fixed from the receipt: received + 120 + 3600. A later round
+ * records the approval deadline instead, which is never more than the longest approval lifetime (3600) after the
+ * record was signed, so the two cannot be confused under any configured lifetime; such a record counts from its own
+ * signed time. The value can be trusted because the record is signed by one of the account's devices, which computes
+ * it from the deadline the server gave. It is wrong if the server's job lifetime changes without this constant.
+ * The time the request spent between the app and the server is not known.
+ */
+export async function requestArrivedAt(account: Account, job: string): Promise<number | undefined> {
+  const { shared } = await current(account.log);
+  const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) => {
+    if (record.kind !== "approval_pending" || record.jobId !== job) return [];
+    const firstWait = record.validUntilMax - createdAt > MAX_APPROVAL_LIFETIME_SEC;
+    return [
+      firstWait ? record.validUntilMax - FIRST_WAIT_MARGIN_SEC - JOB_LIFETIME_SEC : createdAt,
+    ];
+  });
+  return times.length === 0 ? undefined : Math.min(...times);
+}
+
+/** The first other request that still waits for this device's decision, by the mailbox and the server. */
+export async function nextApproval(account: Account, ended: string): Promise<string | undefined> {
+  const rows = await settleOnStall("mailbox-list", (signal) =>
+    new SharedMailbox(account.rt.db).list(account.accountId, account.key.publicKey, signal),
   );
+  const waiting = rows
+    .filter((row) => row.job !== ended && row.phase === "ready" && row.deadline > account.api.now())
+    .toSorted((a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job));
+  // A stale or unreachable row must not hide the ones after it.
+  const open = await Promise.all(
+    waiting.map((row) =>
+      approvalOutcome(account, row.job).then(
+        (outcome) => currentForm(row, outcome, account.api.now()),
+        () => false,
+      ),
+    ),
+  );
+  const row = waiting.find((_, index) => open[index] === true);
+  return row === undefined ? undefined : confirmUrl(account.accountId, row.job, row.deadline);
 }
 
 export function matchesApproval(row: SharedApprovalRow, outcome: JobOutcome): boolean {

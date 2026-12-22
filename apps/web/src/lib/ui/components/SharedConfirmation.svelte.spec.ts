@@ -89,7 +89,7 @@ async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
 test.each([
   [27235, 2, requestExpiredNotice],
   [24242, 2, requestExpiredNotice],
-  [24242, 3, "処理済み"],
+  [24242, 3, "承認か拒否かは、まだ確認できていません"],
 ])(
   "kind %i terminal display uses the selected execution fence %i",
   async (eventKind, executionFence, text) => {
@@ -139,8 +139,8 @@ test.each([
 );
 
 test.each([
-  ["completed", "処理済み"],
-  ["expired_with_response", "承認期限切れ"],
+  ["completed", "承認か拒否かは、まだ確認できていません"],
+  ["expired_with_response", "期限切れ"],
   ["closed", "終了しました"],
 ] as const)(
   "an old confirmation link for %s renders %s without a submit control",
@@ -299,7 +299,7 @@ test("records a suppressed refresh and the ledger read that precedes completed d
         shared: emptySharedState(),
       },
     });
-    expect(await screen.findByText("処理済み")).toBeTruthy();
+    expect(await screen.findByText("承認か拒否かは、まだ確認できていません")).toBeTruthy();
     await vi.waitFor(async () => {
       const rows = await diagnostics.read();
       expect(rows).toEqual(
