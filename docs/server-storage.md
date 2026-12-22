@@ -149,7 +149,8 @@ Web Push の `push_deliveries` は主 DB のバックアップに含む配信進
 - `0602-main.sql` はリースに結び付く認可へ識別子を追加する。移行時に以前の認可を破棄し、有効なリースは再度 authorize
   できる。T2 は T1 で照合した認可と同じ識別子・head・メンバー版・期限を照合する。
 - `0606-main.sql` は `job_approval_waits` に、案内をやり直した回数 `repeats` と最後に送った時刻 `pushed_at` を加える。
-  承認待ちから再開したリースが終わらずに切れたとき、そのリースの端末にだけ案内を登録し直す（architecture.md の 4.4.4）。
+  承認待ちから再開したリース（保存した判断の実行か、権限が狭められた後の聞き直し）が終わらずに切れたとき、そのリースの
+  端末にだけ案内を登録し直す。聞き直しが確定すると `repeats` は 0 に戻り、`pushed_at` は残る（architecture.md の 4.4.4）。
 - `0600-local.sql` は `shared_job_accounts`（共有モードの印）、`job_binding_intents`（代表選択）、
   `job_terminal_intents`（終端選択）を追加する。`0601-local.sql` は `shared_log_intents`（共有権限ログの書き込み）と
   `audit_cursors`、`audit_outbox`（監査の連番、事実、欠落）を追加する。通常の主 DB バックアップからの復元でも、副 DB と

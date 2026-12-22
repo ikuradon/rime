@@ -9,14 +9,15 @@ use crate::store::push::PUSH;
 const PUSH_INTERVAL: u64 = 15;
 pub(super) const JOB_LIFETIME: u64 = 120;
 
-/// How often one approval can be announced again because it was not carried out.
+/// How often one wait (one fence) can be announced again because an attempt on it ended unfinished.
 const APPROVAL_REPEATS: u32 = 5;
 
-/// Wakes the device again that was cut off while it carried out a saved choice.
+/// Wakes the device again whose attempt on a waiting approval ended unfinished.
 ///
-/// Call this before clearing a lease that ended unfinished. A device takes a
-/// lease on a job with a recorded wait only once the choice is in the
-/// permission log, so it does not ask again. Other devices are left alone.
+/// Call this before clearing such a lease. A device takes a lease on a job with
+/// a recorded wait to carry out a saved press, or to ask again after permissions
+/// were narrowed. Nobody else would finish either, so only that device is woken.
+/// Asking again records the wait under a new fence and starts a new count.
 pub(super) fn repeat_approval_push(tx: &Connection, job: Id, now: u64) -> rusqlite::Result<()> {
   let due: Option<u64> = tx
     .query_row(
