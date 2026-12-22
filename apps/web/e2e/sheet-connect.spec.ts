@@ -376,6 +376,8 @@ test.describe("接続のシート（送信の結果）", () => {
       await expect(sheet.getByTestId("bunker-scope")).toContainText(
         `この URI で許す範囲: ${label}`,
       );
+      // 作るボタンはシートの下の方にある。押した後、URI が見える位置に来る。
+      await expect(sheet.getByLabel("bunker URI")).toBeInViewport();
     };
     const status = sheet.getByTestId("bunker-status");
 
@@ -392,6 +394,7 @@ test.describe("接続のシート（送信の結果）", () => {
     expect(await harnessBunker(page, "bunkerScope")).toMatchObject({ signKinds: [] });
     await harnessBunker(page, "bunkerStatus", { kind: "expired" });
     await expect(status).toContainText("この URI は期限が切れました。");
+    await expect(status).toBeInViewport();
     await expect(sheet.getByLabel("bunker URI")).toHaveCount(0);
   });
 });

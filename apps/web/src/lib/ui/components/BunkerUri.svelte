@@ -27,8 +27,20 @@
   const granted = $derived(cards.find((card) => card.id === issued?.template));
 
   $effect(() => flow.watchBunker());
+
+  // URI を作るボタンも取り消すボタンも欄の下の端にある。中身が替わったら、URI や結果のある上の端を見せる
+  // （nostrconnect:// を貼っている途中は動かさない）。
+  let top = $state<HTMLElement>();
+  const shown = $derived(flow.bunker === "" ? status?.kind : "uri");
+  let before: string | undefined;
+  $effect(() => {
+    if (shown !== undefined && shown !== before && flow.pasted === "")
+      top?.scrollIntoView({ block: "start" });
+    before = shown;
+  });
 </script>
 
+<div bind:this={top} class="top"></div>
 {#if flow.bunker !== ""}
   <CopyBox label="bunker URI" value={flow.bunker} />
   <p>Nostr クライアントの「リモート署名器でログイン」に貼り付けてください。</p>
@@ -36,8 +48,8 @@
     <b>この URI で許す範囲: {granted?.label}</b><br />{granted?.grants}
   </p>
   <p class="warning">
-    期限までにこの URI を見た人は、確認なしで、この範囲でつなげます。人に見せたり、公開の場に
-    貼ったりしないでください。
+    期限までにこの URI
+    を見た人は、確認なしで、この範囲でつなげます。人に見せたり、公開の場に貼ったりしないでください。
   </p>
   <p role="status" data-testid="bunker-status">
     アプリの接続を待っています{#if status?.kind === "waiting"}（{remainingText(
@@ -95,8 +107,8 @@
     </div>
   {/if}
   <p class="muted">
-    先に、アプリに許す範囲を選びます。作った URI は {bunkerMinutes} 分だけ、一つのアプリに一回だけ使えます。
-    貼り付けたアプリは、確認なしでこの範囲でつながります。新しく作ると、前の URI は使えなくなります。
+    先に、アプリに許す範囲を選びます。作った URI は {bunkerMinutes} 分だけ、一つのアプリに一回だけ使えます。貼り付けたアプリは、確認なしでこの範囲でつながります。新しく作ると、前の
+    URI は使えなくなります。
   </p>
   <TemplateChoice
     requested={null}
@@ -119,3 +131,10 @@
     </button>
   </div>
 {/if}
+
+<style>
+  /* シートの見出しの帯に隠れない位置で止める。 */
+  .top {
+    scroll-margin-top: 4rem;
+  }
+</style>
