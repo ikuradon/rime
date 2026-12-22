@@ -4,6 +4,7 @@ import { observeRegistration } from "./registration-diagnostics.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
 
 export const button = (page, name) => page.getByRole("button", { name, exact: true });
+const KIT_ACTIVE = "復旧キットが有効になりました。";
 const link = (page, name) => page.getByRole("link", { name, exact: true });
 const status = (page, text) =>
   expect(page.getByRole("status").filter({ hasText: text })).toBeVisible();
@@ -199,6 +200,23 @@ export async function createKit(page, kit, path) {
   // The WebApp must publish the pairing offer before the kit reads it.
   await button(kit, "ファイルの作成へ進む").click();
   await saveKit(kit, path);
+  // Rime asks for nothing more on the kit page once the kit is active.
+  await status(add, KIT_ACTIVE);
+  await expect(add.getByRole("status").filter({ hasText: "キットのページで" })).toHaveCount(0);
+}
+
+// The message about the kit follows its state in the list: it goes away while the kit is being revoked.
+export async function revokeAndKeepKit(page) {
+  await button(page.getByRole("dialog", { name: "端末を追加" }), "閉じる").click();
+  await status(page, KIT_ACTIVE);
+  await page.getByRole("button", { name: /^Original kit/u }).click();
+  const kit = page.getByRole("dialog", { name: "Original kit" });
+  await button(kit, "失効する").click();
+  await button(page.getByRole("alertdialog", { name: "失効しますか？" }), "失効する").click();
+  await status(kit, "キットを失効する手続きを始めました。");
+  await expect(page.getByText(KIT_ACTIVE)).toHaveCount(0);
+  await button(kit, "失効を取り消す").click();
+  await status(kit, "キットの失効を取り消しました。");
 }
 
 export async function recover(deviceContext, kitFile) {
