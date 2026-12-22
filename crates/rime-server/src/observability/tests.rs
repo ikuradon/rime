@@ -205,14 +205,18 @@ pub(crate) struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
 impl LogBuffer {
   /// Collects this thread's events as the server writes them with `RIME_JSON_LOGS=1`.
-  pub(crate) fn json() -> (tracing::subscriber::DefaultGuard, Self) {
+  pub(crate) fn json() -> ((tracing::subscriber::DefaultGuard, tracing::Dispatch), Self) {
     let logs = Self::default();
     let write = logs.clone();
     let subscriber = tracing_subscriber::registry().with(LogLayer {
       json: true,
       write: move || write.clone(),
     });
-    (tracing::subscriber::set_default(subscriber), logs)
+    let guard = tracing::subscriber::set_default(subscriber);
+    // With a single subscriber, tracing asks only the thread that meets an event first whether the event is
+    // wanted. That can be another test. With a second one it asks them all.
+    let second = tracing::Dispatch::new(tracing_subscriber::registry());
+    ((guard, second), logs)
   }
 
   pub(crate) fn lines(&self) -> Vec<serde_json::Value> {
@@ -276,6 +280,16 @@ fn json_lines_carry_the_message_and_only_the_listed_fields() {
     "API storage operation failed"
   );
   tracing::warn!(intent = "binding", count = 1, job_ids = ?[&job], "unreconciled shared job intents");
+  tracing::warn!(
+    reason = "rate-limited: signer request queue is full",
+    total = 1,
+    "relay overload"
+  );
+  tracing::warn!(
+    reason = "relay fe80:: is full",
+    kind = "192.0.2.1:443",
+    "relay overload"
+  );
   let lines = logs.lines();
   assert_eq!(lines[0]["message"], "API storage operation failed");
   assert_eq!(
@@ -286,6 +300,11 @@ fn json_lines_carry_the_message_and_only_the_listed_fields() {
     lines[1]["fields"],
     serde_json::json!({ "intent": "binding", "count": 1, "job_ids": [job] })
   );
+  assert_eq!(
+    lines[2]["fields"],
+    serde_json::json!({ "reason": "rate-limited: signer request queue is full", "total": 1 })
+  );
+  assert!(lines[3].get("fields").is_none());
 }
 
 #[test]

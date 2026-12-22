@@ -107,6 +107,8 @@ fn plain(text: &str) -> bool {
   text.len() <= MAX_TEXT
     && text.split(' ').all(|word| {
       let word = word.trim_end_matches(['.', ',', ';']);
+      // One colon, as in "rate-limited: ...". An address can end with two.
+      let word = word.strip_suffix(':').unwrap_or(word);
       word.len() <= MAX_WORD
         && word
           .bytes()
