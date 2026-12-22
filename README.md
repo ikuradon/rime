@@ -29,7 +29,7 @@ apps/                   pnpm workspace（Vite+）
   ios-probe/            iPhone 実機確認用の使い捨て PWA（本番とは別物。docs/ios-probe.md）
 packages/
   api-types/            WebApp とサーバ間の型（TypeScript）と、Rust との共有フィクスチャ
-  crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証するテスト
+  crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証し、実サーバを実際のクライアントライブラリで試すテスト
 docs/                   設計メモ（部品の境目: architecture.md、暗号の技術検証: crypto-spike.md）
 ```
 
