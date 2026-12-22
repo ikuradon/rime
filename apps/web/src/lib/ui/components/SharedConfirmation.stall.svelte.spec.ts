@@ -48,7 +48,7 @@ vi.mock("../shared-navigation.ts", async (original) => ({
   ...(await original<typeof SharedNavigation>()),
   approvalOutcome: mocks.outcome,
   wakeApproval: mocks.wake,
-  signatureExpired: mocks.expired,
+  endResult: mocks.expired,
 }));
 const { default: SharedConfirmation } = await import("./SharedConfirmation.svelte");
 
@@ -226,7 +226,7 @@ test("a closed outcome shows during a storage stall without waiting for the mail
 });
 
 test(
-  "a completed outcome shows 処理済み when the expiry classification never settles",
+  "a completed outcome says the result is unconfirmed when reading the history never settles",
   { timeout: 15_000 },
   async () => {
     await setup();
@@ -239,7 +239,11 @@ test(
     });
     globalThis.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
     expect(
-      await screen.findByText("処理済み", {}, { timeout: EXPIRY_CLASSIFY_MS + 2000 }),
+      await screen.findByText(
+        "承認か拒否かは、まだ確認できていません",
+        {},
+        { timeout: EXPIRY_CLASSIFY_MS + 2000 },
+      ),
     ).toBeTruthy();
   },
 );
