@@ -5,7 +5,7 @@ import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import type { Pairing } from "../sync/types.ts";
 import { shortKey, toMeta, unverifiedText } from "../ui/client-meta.ts";
 import { scopeText } from "../ui/scope-text.ts";
-import { NOTICE_ASK } from "./notice.ts";
+import { JOB_NOTICES } from "./notice.ts";
 
 /** Only the two allowlisted kind-specific summaries are projected to the lock screen. */
 function detail(display: ApprovalDisplay): string | undefined {
@@ -84,21 +84,26 @@ export function pairingNoticeBody(
   details: boolean,
   { client, display, permissions }: Pick<Pairing, "client" | "display" | "permissions">,
 ): string {
-  if (!details) return "アプリがつながりました。開いて確かめてください";
+  if (!details) return JOB_NOTICES.paired;
   const app = display === undefined ? shortKey(client) : claimedApp(display, client);
   return `${app} がつながりました · ${scopeText(permissions)} · 切断はここから`;
 }
 
+const statusText = {
+  approval: "の承認が必要です",
+  automatic: "を自動処理しました",
+  refused: "を Rime が自動で断りました",
+  failed: "を処理できず、エラーを返しました",
+} as const;
+
 export function sharedNoticeBody(
   details: boolean,
-  automatic: boolean,
+  status: keyof typeof statusText,
   client?: string,
   display?: ApprovalDisplay,
 ): string {
-  if (!details || display === undefined || client === undefined)
-    return automatic ? "要求を自動処理しました" : NOTICE_ASK;
+  if (!details || display === undefined || client === undefined) return JOB_NOTICES[status];
   const app = claimedApp(display, client);
-  const status = automatic ? "を自動処理しました" : "の承認が必要です";
   const extra = detail(display);
-  return `${app} · ${operationLabel(display.method)}${status}${extra === undefined ? "" : ` · ${extra}`}`;
+  return `${app} · ${operationLabel(display.method)}${statusText[status]}${extra === undefined ? "" : ` · ${extra}`}`;
 }

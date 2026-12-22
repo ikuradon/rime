@@ -509,8 +509,12 @@ export class NotificationCleanup {
           entry.temporary &&
           (marker === undefined || Number(marker.headers.get("x-rime-keep-until")) <= now)
         ) {
-          // A request can surface long after its original cleanup mark expired.
-          await this.reserve(entry.instance, now + MINIMUM_AGE_MS);
+          // Its mark is gone because Rime did not run for a while. Waiting again would keep it until an app stays
+          // open that long, so an old notice closes at the first chance.
+          const due = entry.shownAt + MINIMUM_AGE_MS;
+          if (now < due) await this.reserve(entry.instance, due);
+          else if (!deferJobs || !JOB_TAG.test(notification.tag))
+            await this.collectInstance(notification, entry.instance);
           return;
         }
         if (marker === undefined) return;

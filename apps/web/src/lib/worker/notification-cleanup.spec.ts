@@ -344,10 +344,11 @@ it.each(["reject", "hang"])("still issues U when reservation will %s", async (fa
   const worker = env.make(true);
   await worker.show(updateNotice(), "temporary", { reason: "common", temporary: true });
   expect(await worker.current()).toMatchObject([{ data: { instance: "temporary" } }]);
-  vi.setSystemTime(150_000);
+  vi.setSystemTime(30_000);
   await worker.collect();
   expect(await worker.current()).toHaveLength(1);
-  vi.setSystemTime(181_000);
+  // The app opens minutes later, when the reservation has expired too: one sweep is enough.
+  vi.setSystemTime(150_000);
   await worker.collect();
   expect(await worker.current()).toEqual([]);
 });
