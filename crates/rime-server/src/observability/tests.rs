@@ -201,7 +201,28 @@ fn sentry_before_send_rebuilds_envelopes_without_untrusted_data() {
 }
 
 #[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl LogBuffer {
+  /// Collects this thread's events as the server writes them with `RIME_JSON_LOGS=1`.
+  pub(crate) fn json() -> (tracing::subscriber::DefaultGuard, Self) {
+    let logs = Self::default();
+    let write = logs.clone();
+    let subscriber = tracing_subscriber::registry().with(LogLayer {
+      json: true,
+      write: move || write.clone(),
+    });
+    (tracing::subscriber::set_default(subscriber), logs)
+  }
+
+  pub(crate) fn lines(&self) -> Vec<serde_json::Value> {
+    String::from_utf8(self.0.lock().unwrap().clone())
+      .unwrap()
+      .lines()
+      .map(|line| serde_json::from_str(line).unwrap())
+      .collect()
+  }
+}
 
 impl Write for LogBuffer {
   fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -239,6 +260,107 @@ fn repair_events_keep_fixed_names_and_error_types_under_scrubbing() {
     assert_eq!(line["error_type"], error_type);
     assert_eq!(line["level"], "ERROR");
   }
+}
+
+#[test]
+fn json_lines_carry_the_message_and_only_the_listed_fields() {
+  let (_guard, logs) = LogBuffer::json();
+  let job = "ab".repeat(32);
+  tracing::warn!(
+    category = "sqlite",
+    sqlite_code = ?rusqlite::ErrorCode::DiskFull,
+    sqlite_extended_code = 13,
+    error = %payload(),
+    cidr = "198.51.100.0/24",
+    endpoint = PROHIBITED[15],
+    "API storage operation failed"
+  );
+  tracing::warn!(intent = "binding", count = 1, job_ids = ?[&job], "unreconciled shared job intents");
+  let lines = logs.lines();
+  assert_eq!(lines[0]["message"], "API storage operation failed");
+  assert_eq!(
+    lines[0]["fields"],
+    serde_json::json!({ "category": "sqlite", "sqlite_code": "DiskFull", "sqlite_extended_code": 13 })
+  );
+  assert_eq!(
+    lines[1]["fields"],
+    serde_json::json!({ "intent": "binding", "count": 1, "job_ids": [job] })
+  );
+}
+
+#[test]
+fn a_listed_name_or_a_message_does_not_let_a_secret_through() {
+  let (_guard, logs) = LogBuffer::json();
+  let key = "cd".repeat(32);
+  for secret in [
+    &payload(),
+    PROHIBITED[15],
+    "203.0.113.42",
+    "2001:db8::1",
+    &key,
+  ] {
+    tracing::warn!(reason = secret, kind = ?secret, job_id = secret, job_ids = ?[secret], "{secret}");
+  }
+  let lines = logs.lines();
+  assert_eq!(lines.len(), 5);
+  for line in &lines {
+    assert_scrubbed(&line.to_string());
+    assert!(line.get("message").is_none());
+  }
+  // The names of job IDs are the only ones that take a whole ID.
+  assert_eq!(
+    lines[4]["fields"],
+    serde_json::json!({ "job_id": key, "job_ids": [key] })
+  );
+}
+
+/// The log layer cannot see whether a message was formatted, so no message may be.
+#[test]
+fn every_log_message_is_a_fixed_text() {
+  fn sources(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+      let path = entry.unwrap().path();
+      if path.file_stem().is_some_and(|name| name == "tests") {
+        continue;
+      }
+      if path.is_dir() {
+        sources(&path, found);
+      } else if path.extension().is_some_and(|extension| extension == "rs") {
+        found.push(path);
+      }
+    }
+  }
+  let mut files = Vec::new();
+  sources(
+    &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+    &mut files,
+  );
+  let mut events = 0;
+  for file in files {
+    let source = std::fs::read_to_string(&file).unwrap();
+    for level in ["error", "warn", "info", "debug", "trace"] {
+      for (_, rest) in source
+        .match_indices(&format!("tracing::{level}!("))
+        .map(|(at, name)| source[at..].split_at(name.len()))
+      {
+        let mut depth = 1;
+        let end = rest
+          .find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+          })
+          .unwrap();
+        assert!(
+          !rest[..end].contains('{'),
+          "{}: a formatted log message: {}",
+          file.display(),
+          &rest[..end]
+        );
+        events += 1;
+      }
+    }
+  }
+  assert!(events > 40, "found only {events} events");
 }
 
 #[test]

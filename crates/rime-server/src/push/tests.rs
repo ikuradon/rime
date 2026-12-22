@@ -556,6 +556,66 @@ async fn tls_delivery_decrypts_and_does_not_follow_redirects() {
 }
 
 #[tokio::test]
+async fn a_failed_delivery_says_why_and_names_the_device_and_the_job() {
+  let files = Files::new();
+  // The first connection never gets a TLS answer.
+  let (mut mock, _connected, _resume) = MockPush::start_paused(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  let subscription = mock.subscription("/secret-endpoint");
+  put(&store, &clock, FIRST, subscription.clone()).await;
+  let sender = files.sender(&store, clock.clone());
+  let target = PushTarget::Device(Hex32::from_bytes(&FIRST));
+  let id = Hex32::from_bytes(&[0xab; 32]);
+  let (_guard, logs) = crate::observability::tests::LogBuffer::json();
+
+  let response = sender.send(target.clone(), job([0xab; 32], NOW + 30));
+  assert_eq!(response.await.unwrap(), PushOutcome::Failed);
+  let response = sender.send(target.clone(), job([0xab; 32], NOW + 30));
+  let (_, status) = mock.next().await;
+  status.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+  assert_eq!(response.await.unwrap(), PushOutcome::Failed);
+  // Nothing listens on the port any more.
+  drop(mock);
+  let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let mut refused = subscription;
+  refused.endpoint = format!("https://{}/secret-endpoint", closed.local_addr().unwrap());
+  drop(closed);
+  put(&store, &clock, FIRST, refused).await;
+  let response = sender.send(target, job([0xab; 32], NOW + 30));
+  assert_eq!(response.await.unwrap(), PushOutcome::Failed);
+
+  let device = &Hex32::from_bytes(&FIRST).as_str()[..8].to_owned();
+  let failures: Vec<_> = logs
+    .lines()
+    .into_iter()
+    .filter(|line| line["event"] == "push_delivery_failed")
+    .collect();
+  assert_eq!(failures.len(), 3);
+  for line in &failures {
+    assert_eq!(line["message"], "push delivery failed");
+    assert_eq!(line["error_type"], "push_delivery");
+  }
+  assert_eq!(
+    failures[0]["fields"],
+    serde_json::json!({ "kind": "timeout", "device": device, "job_id": id })
+  );
+  assert_eq!(
+    failures[1]["fields"],
+    serde_json::json!({ "kind": "http_status", "status": 503, "device": device, "job_id": id })
+  );
+  assert_eq!(
+    failures[2]["fields"],
+    serde_json::json!({ "kind": "connection", "device": device, "job_id": id })
+  );
+  let output = serde_json::to_string(&logs.lines()).unwrap();
+  assert!(
+    !output.contains("secret-endpoint") && !output.contains(Hex32::from_bytes(&FIRST).as_str())
+  );
+}
+
+#[tokio::test]
 async fn gone_keeps_subscription_replaced_while_post_is_in_flight() {
   let files = Files::new();
   let mut mock = MockPush::start(&files).await;

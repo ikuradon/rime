@@ -1,8 +1,9 @@
 //! Opt-in server telemetry with fixed output schemas.
 
+mod fields;
 mod metrics;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
   collections::VecDeque,
@@ -13,6 +14,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use axum::http::StatusCode;
+use rime_api::Hex32;
 use sentry::{
   Client, ClientOptions, Hub, TransportFactory, TransportOptions,
   protocol::{Event, Exception, Level},
@@ -20,6 +23,7 @@ use sentry::{
   types::{Dsn, Scheme},
 };
 use serde::Serialize;
+use serde_json::{Map, Value};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::{
@@ -29,6 +33,7 @@ use tracing_subscriber::{
   util::SubscriberInitExt as _,
 };
 
+use self::fields::Shown;
 pub(crate) use metrics::{JobMode, RelayDirection, metrics, relay_connected};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -144,10 +149,7 @@ impl Config {
       let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
       tracing_subscriber::registry()
         .with(metrics_task.as_ref().map(|_| ReportLayer::new(None)))
-        .with(
-          tracing_subscriber::fmt::layer()
-            .with_filter(filter_fn(|meta| meta.target() != REPORT_TARGET).and(filter)),
-        )
+        .with(tracing_subscriber::fmt::layer().with_filter(filter_fn(in_text_log).and(filter)))
         .init();
     }
     Ok(Guard {
@@ -321,6 +323,58 @@ pub fn report(kind: ErrorType) {
   tracing::error!(target: REPORT_TARGET, error_type = kind.as_str());
 }
 
+/// Why a push did not reach the push service. None of these names the service or its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushFailure {
+  /// No answer in time.
+  Timeout,
+  /// The connection failed or was cut.
+  Connection,
+  /// The push service answered with this status.
+  Http(StatusCode),
+  /// The name of the push service did not resolve.
+  Dns,
+  /// The address of the push service is not allowed.
+  Destination,
+  /// This server could not build the request.
+  Request,
+  /// This server could not read or store what the delivery needs.
+  Storage,
+}
+
+impl PushFailure {
+  const fn kind(self) -> &'static str {
+    match self {
+      Self::Timeout => "timeout",
+      Self::Connection => "connection",
+      Self::Http(_) => "http_status",
+      Self::Dns => "dns",
+      Self::Destination => "destination",
+      Self::Request => "request",
+      Self::Storage => "storage",
+    }
+  }
+}
+
+const PUSH_FAILED_EVENT: &str = "rime.push_delivery_failed";
+
+/// Records a push that failed. The device is named by the first 8 digits of its public key.
+pub(crate) fn push_failed(failure: PushFailure, device: &[u8; 32], job: Option<&Hex32>) {
+  let device = Hex32::from_bytes(device);
+  let status = match failure {
+    PushFailure::Http(status) => Some(status.as_u16()),
+    _ => None,
+  };
+  tracing::error!(name: PUSH_FAILED_EVENT, target: REPORT_TARGET,
+    error_type = ErrorType::PushDelivery.as_str(), kind = failure.kind(), status,
+    device = &device.as_str()[..8], job_id = job.map(Hex32::as_str), "push delivery failed");
+}
+
+/// The other reports only count failures that have a line of their own.
+fn in_text_log(meta: &Metadata<'_>) -> bool {
+  meta.target() != REPORT_TARGET || meta.name() == PUSH_FAILED_EVENT
+}
+
 pub(crate) fn log_repair_publication_held() {
   tracing::error!(name: "rime.log_repair_publication_held", target: REPORT_TARGET,
     error_type = ErrorType::LogRepairHeld.as_str(), "log_repair_publication_held");
@@ -458,6 +512,10 @@ struct LogLine<'a> {
   addr: Option<SocketAddr>,
   #[serde(skip_serializing_if = "Option::is_none")]
   error_type: Option<&'static str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  message: Option<&'a str>,
+  #[serde(skip_serializing_if = "Map::is_empty")]
+  fields: &'a Map<String, Value>,
 }
 
 impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
@@ -466,6 +524,7 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
     if !is_server_event(meta) {
       return;
     }
+    let shown = Shown::of(event);
     let line = LogLine {
       timestamp_unix_ms: u64::try_from(
         SystemTime::now()
@@ -480,6 +539,8 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
       event: meta.name().strip_prefix("rime."),
       addr: listener_addr(event),
       error_type: event_error(event).map(ErrorType::as_str),
+      message: shown.message.as_deref(),
+      fields: &shown.fields,
     };
     // Serialize first and write the complete line in one operation.
     let output = if self.json {
@@ -495,12 +556,17 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
       )
     } else {
       format!(
-        "{} {} {}:{} {}\n",
+        "{} {} {}:{} {}{}\n",
         line.timestamp_unix_ms,
         line.level,
         line.module,
         line.line.unwrap_or_default(),
-        line.event.or(line.error_type).unwrap_or_default()
+        line
+          .message
+          .or(line.event)
+          .or(line.error_type)
+          .unwrap_or_default(),
+        shown.text()
       )
     };
     let _ = (self.write)().write_all(output.as_bytes());
