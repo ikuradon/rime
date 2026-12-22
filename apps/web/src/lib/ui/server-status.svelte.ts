@@ -20,7 +20,7 @@ export class ServerStatus {
   trouble = $state<ServerTrouble>();
   private misses = 0;
   /** 最後に分かった状態。`unknown` では変えない。 */
-  private last: Readiness = "ready";
+  private last: Exclude<Readiness, "answered"> = "ready";
   private timer: ReturnType<typeof setTimeout> | undefined;
   private checking = false;
   private started: Started | undefined;
@@ -48,9 +48,10 @@ export class ServerStatus {
   }
 
   private async ask({ rt, signal, recovered }: Started): Promise<void> {
-    const result = await readiness(rt, signal);
+    const answer = await readiness(rt, signal);
     this.checking = false;
     if (signal.aborted) return;
+    const result = this.known(answer);
     const back = result === "ready" && this.last !== "ready";
     if (result !== "unknown") this.last = result;
     this.misses = result === "unreachable" ? this.misses + 1 : 0;
@@ -64,7 +65,13 @@ export class ServerStatus {
     if (back) recovered();
   }
 
-  private show(result: Readiness): void {
+  /** 答えがあれば、つながらない状態は終わっている。保存できない状態が終わったとは言えない。 */
+  private known(answer: Readiness): Exclude<Readiness, "answered"> {
+    if (answer !== "answered") return answer;
+    return this.trouble === "failing" ? "unknown" : "ready";
+  }
+
+  private show(result: Exclude<Readiness, "answered">): void {
     if (result === "ready") this.trouble = undefined;
     else if (result === "failing") this.trouble = "failing";
     else if (result === "unreachable" && this.misses >= MISSES)

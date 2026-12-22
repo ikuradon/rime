@@ -1,8 +1,11 @@
 import { isRecord } from "../api/error.ts";
 import type { Runtime } from "./runtime.ts";
 
-/** `unknown` は、サーバーが遅いときなど。故障とは言わない。 */
-export type Readiness = "ready" | "failing" | "unreachable" | "unknown";
+/**
+ * `answered` は、つながったが、保存できるかは分からない（この入口を知らない前の版のサーバーなど）。`unknown` は、
+ * サーバーが遅いときなど。故障とは言わない。
+ */
+export type Readiness = "ready" | "failing" | "unreachable" | "answered" | "unknown";
 
 const TIMEOUT_MS = 10_000;
 
@@ -20,7 +23,7 @@ export async function readiness(
       signal: limit,
     });
     if (response.status === 204) return "ready";
-    if (![502, 503, 504].includes(response.status)) return "unknown";
+    if (![502, 503, 504].includes(response.status)) return "answered";
     // 手前のプロキシの 503 は、サーバーの答えではない。
     const body: unknown = await response.json().catch(() => null);
     const error = isRecord(body) ? body["error"] : undefined;

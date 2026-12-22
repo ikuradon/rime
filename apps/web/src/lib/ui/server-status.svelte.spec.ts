@@ -91,6 +91,31 @@ test("the server is not blamed while this device is offline", async () => {
   expect(status.trouble).toBe("offline");
 });
 
+test.each([
+  ["unreachable", true],
+  ["offline", false],
+] as const)("any answer of a server ends %s", async (trouble, onLine) => {
+  vi.spyOn(navigator, "onLine", "get").mockReturnValue(onLine);
+  answer = cut;
+  const status = start();
+  await wait(5);
+  expect(status.trouble).toBe(trouble);
+  answer = missing;
+  await wait(5);
+  expect(status.trouble).toBeUndefined();
+  expect(recovered).toHaveBeenCalledTimes(1);
+});
+
+test("an answer that says nothing about the storage does not end a failure to store", async () => {
+  answer = failing;
+  const status = start();
+  await wait(0);
+  answer = missing;
+  await wait(5);
+  expect(status.trouble).toBe("failing");
+  expect(recovered).not.toHaveBeenCalled();
+});
+
 test("a slow server, and one that does not know the question, are not called broken", async () => {
   vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
   answer = cut;
