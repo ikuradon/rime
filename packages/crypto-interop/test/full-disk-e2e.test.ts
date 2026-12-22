@@ -3,6 +3,7 @@
  * A server whose disk was full takes requests again by itself, with and without a restart. The write that
  * failed is settled. A request that it closed is never answered, and it does not stop later ones.
  */
+import { setTimeout } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { verifyEvent } from "nostr-tools/pure";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vite-plus/test";
@@ -24,13 +25,16 @@ const READY = { timeout: 45_000, interval: 500 };
 
 /**
  * For each row that a failed write leaves behind: the call of the phone that writes it, and how its job ends. A
- * job whose log write failed is still open, and is answered once its lease has run out.
+ * job whose log write failed is still open, and is answered once its lease has run out. With `late`, the disk
+ * stays full past the deadline of the job, so the server's timer and its clean-up both find the job. The test
+ * moves the deadline, which is two minutes away.
  */
 const writes = [
-  { left: "binding", call: "bind_request", after: "", ends: "closed" },
+  { left: "binding", call: "bind_request", after: "", ends: "closed", late: false },
+  { left: "binding", call: "bind_request", after: "", ends: "closed", late: true },
   // Without the last word, the disk would be full before the server chooses the answer.
-  { left: "terminal", call: "complete", after: "completed", ends: "closed" },
-  { left: "log", call: "records", after: "", ends: "completed" },
+  { left: "terminal", call: "complete", after: "completed", ends: "closed", late: false },
+  { left: "log", call: "records", after: "", ends: "completed", late: false },
 ] as const;
 
 type Fixture = Awaited<ReturnType<typeof launchSignerFixture>>;
@@ -80,6 +84,14 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
 
   const jobs = () => new Jobs(fixture.server.signed(phone.device.key));
 
+  async function stayFull(id: string, late: boolean): Promise<void> {
+    if (!late) return;
+    fixture.fullDiskForAll();
+    fixture.server.expireJob(id);
+    // The timer runs every second.
+    await setTimeout(3000);
+  }
+
   async function freeSpace(restart: boolean): Promise<void> {
     const free = () => {
       fixture.fullDisk(false);
@@ -95,16 +107,17 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
 
   describe.each([{ restart: false }, { restart: true }])("restart: $restart", ({ restart }) => {
     test.each(writes)(
-      "settles a $left row and answers the next request",
+      "settles a $left row and answers the next request (late: $late)",
       async (write) => {
+        const left = { binding: 0, terminal: 0, log: 0, [write.left]: 1 };
         next = write;
         // The app's connection to the built-in relay ends with a restart.
         void sign("old").catch(() => {});
-        await expect
-          .poll(() => fixture.server.unfinishedWrites(), SETTLED)
-          .toEqual({ binding: 0, terminal: 0, log: 0, [write.left]: 1 });
+        await expect.poll(() => fixture.server.unfinishedWrites(), SETTLED).toEqual(left);
         const id = job;
         await expect.poll(ready, SETTLED).toBe("failing");
+        await stayFull(id, write.late);
+        expect(fixture.server.unfinishedWrites()).toEqual(left);
 
         await freeSpace(restart);
         await expect
@@ -133,7 +146,7 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
         answered: outcome.response_event_id !== undefined,
       })),
     ).toEqual(old.map((write) => ({ ...write, answered: write.ends === "completed" })));
-    expect(old).toHaveLength(6);
+    expect(old).toHaveLength(8);
     const before = fixture.server.log().length;
     await fixture.server.restart();
     expect(await ready()).toBe("ready");

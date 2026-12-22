@@ -234,13 +234,13 @@ function faultyStorage(directory: string) {
   const source = fileURLToPath(new URL("faulty-storage.c", import.meta.url));
   execFileSync("cc", ["-shared", "-fPIC", "-O2", "-o", library, source, "-ldl"]);
   const setting = join(directory, "storage-fault");
-  const state = { slow: 0, full: false, after: "" };
+  const state = { slow: 0, full: 0, after: "" };
   return {
     env: { LD_PRELOAD: library, STORAGE_FAULT_FILE: setting },
     set(change: Partial<typeof state>) {
       Object.assign(state, change);
       // The server reads this at any moment, so it is replaced in one step.
-      writeFileSync(`${setting}.next`, `${state.slow} ${state.full ? 1 : 0} ${state.after}`);
+      writeFileSync(`${setting}.next`, `${state.slow} ${state.full} ${state.after}`);
       renameSync(`${setting}.next`, setting);
     },
   };
@@ -413,7 +413,12 @@ export async function launchSignerFixture(
       /** With `after`, the disk is full only once this word was written to the log of `local.db`. */
       fullDisk(full: boolean, after = "") {
         if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
-        storage.set({ full, after });
+        storage.set({ full: full ? 1 : 0, after });
+      },
+      /** Not even `local.db` can be written. */
+      fullDiskForAll() {
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ full: 2, after: "" });
       },
     };
   } catch (error) {

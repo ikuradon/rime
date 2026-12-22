@@ -170,6 +170,102 @@ fn interrupted_binding_latches_legacy_and_closes_its_job_without_an_answer() {
   assert_eq!(sequence(&open_shared(&files).main).unwrap(), choices);
 }
 
+/// Binds the job of the fixture while the main database refuses the row, and ends the job by its
+/// deadline before the storage is checked again.
+fn ended_before_its_binding_was_settled(files: &Files) -> Database {
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute_batch(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d';
+       CREATE TEMP TRIGGER full BEFORE INSERT ON job_request_bindings
+         BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+  assert!(
+    db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+      .is_err()
+  );
+  db.main.execute_batch("DROP TRIGGER full").unwrap();
+  db.maintain_jobs(NOW + 121).unwrap();
+  assert_eq!(job_state(&db, JOB), "expired");
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 0)]
+  );
+  db
+}
+
+#[test]
+fn a_job_that_ended_before_its_binding_was_settled_leaves_nothing_open() {
+  // The job row is there, or was removed long after its end. The server settles while it runs, or
+  // when it starts, as after an update from a version that left such rows.
+  for (pruned, restart) in [(false, false), (false, true), (true, true)] {
+    let files = Files::new();
+    let mut db = ended_before_its_binding_was_settled(&files);
+    if pruned {
+      db.main
+        .execute("DELETE FROM jobs WHERE id = ?1", [JOB])
+        .unwrap();
+    }
+    if restart {
+      drop(db);
+      db = open_shared(&files);
+    } else {
+      assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 1);
+    }
+    assert_eq!(
+      unreconciled(&db),
+      [("binding".into(), 0), ("terminal".into(), 0)]
+    );
+    // The job keeps its one end, and its request cannot be answered by another job.
+    assert_eq!(count(&db.main, "job_terminal_choices"), 1);
+    assert_eq!(count(&db.local, "job_terminal_intents"), 1);
+    assert!(pruned || job_state(&db, JOB) == "expired");
+    assert_eq!(
+      bind_again(&mut db).unwrap(),
+      rime_api::JobStepReply::RequestBound {
+        owner_job_id: Hex32::from_bytes(&JOB),
+        replay_event_id: None,
+      }
+    );
+    assert_eq!(count(&db.main, "job_outbox"), 0);
+    assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 0);
+  }
+}
+
+#[test]
+fn a_job_with_a_committed_answer_is_not_touched() {
+  // With the job row, and with only the terminal intent that names the answer.
+  for pruned in [false, true] {
+    let files = Files::new();
+    let mut db = ended_before_its_binding_was_settled(&files);
+    let answer = "state = 'expired_with_response', response_fence = 1";
+    db.local
+      .execute_batch(&format!(
+        "UPDATE job_terminal_intents SET {answer}, event_id = zeroblob(32)"
+      ))
+      .unwrap();
+    db.main
+      .execute_batch(&if pruned {
+        "DELETE FROM jobs".to_owned()
+      } else {
+        format!("UPDATE jobs SET {answer}, response_id = zeroblob(32)")
+      })
+      .unwrap();
+    let before = sequence(&db.main).unwrap();
+    assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 0);
+    assert_eq!(sequence(&db.main).unwrap(), before);
+    assert_eq!(count(&db.main, "job_request_bindings"), 0);
+    assert!(pruned || job_state(&db, JOB) == "expired_with_response");
+    // The answer itself agrees in both databases; only the contradiction is still reported.
+    assert_eq!(
+      unreconciled(&db),
+      [("binding".into(), 1), ("terminal".into(), 0)]
+    );
+  }
+}
+
 #[test]
 fn a_restore_keeps_interrupted_jobs_and_permission_logs_closed() {
   let files = Files::new();

@@ -43,6 +43,13 @@ fn binding(db: &Connection, table: &str, job: Id) -> rusqlite::Result<Option<Bin
   .optional()
 }
 
+/// What an interrupted write left open.
+enum Unfinished {
+  /// The job has ended without a response, but the main database does not have its binding.
+  Binding(BindingRow),
+  Job(Box<Closing>),
+}
+
 /// What it takes to close a job without a response.
 struct Closing {
   id: Id,
@@ -61,19 +68,21 @@ struct Closing {
   operation: Id,
 }
 
-/// The part of a terminal intent that a close without a response keeps.
+/// The part of a terminal intent that settling needs.
 struct TerminalRow {
   account: Id,
   signer: Id,
   client: Id,
   state: String,
   operation: Id,
+  answered: bool,
 }
 
 fn terminal(local: &Connection, job: Id) -> rusqlite::Result<Option<TerminalRow>> {
   local
     .query_row(
-      "SELECT account_id, signer_key, client_key, state, operation
+      "SELECT account_id, signer_key, client_key, state, operation,
+              event_id IS NOT NULL OR response_fence IS NOT NULL
        FROM job_terminal_intents WHERE job_id = ?1",
       [job],
       |row| {
@@ -83,10 +92,28 @@ fn terminal(local: &Connection, job: Id) -> rusqlite::Result<Option<TerminalRow>
           client: row.get(2)?,
           state: row.get(3)?,
           operation: row.get(4)?,
+          answered: row.get(5)?,
         })
       },
     )
     .optional()
+}
+
+/// Stores the binding as its intent has it.
+fn insert_binding(tx: &Connection, owner: Id, row: &BindingRow) -> Result<i64> {
+  tx.execute(
+    "INSERT INTO job_request_bindings VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    params![
+      row.account,
+      row.signer,
+      row.client,
+      row.key,
+      row.digest,
+      owner,
+      row.operation
+    ],
+  )?;
+  record_commit(tx, &row.operation)
 }
 
 impl Database {
@@ -178,24 +205,33 @@ impl Database {
     Ok(unfinished)
   }
 
-  /// Closes, without a response, the jobs whose write to the main database never completed.
+  /// Settles, without a response, the jobs whose write to the main database never completed.
   ///
   /// A response and its delivery are in the same main transaction as the terminal choice. So a job
-  /// without a choice has sent nothing. Its request stays bound to it, and is never answered.
+  /// without a choice has sent nothing, and is closed. A job can also end, by its deadline for
+  /// example, before its lost binding is settled. Then only the binding is stored.
+  /// The request stays bound to the job, and is never answered.
   /// The caller has made a commit on the main database.
   pub(in crate::store) fn close_unfinished_jobs(&mut self, now: u64) -> Result<Vec<String>> {
     let mut closed = Vec::new();
     for job in self.unfinished_jobs()? {
-      if let Some(closing) = self.check_unfinished_job(job)? {
-        self.close_unfinished_job(&closing, now)?;
-        closed.push(Hex32::from_bytes(&job).as_str().to_owned());
+      match self.check_unfinished_job(job)? {
+        Some(Unfinished::Binding(row)) => {
+          let tx = self.main.transaction()?;
+          let seq = insert_binding(&tx, job, &row)?;
+          tx.commit()?;
+          self.confirm_terminal_choice(Some(seq))?;
+        }
+        Some(Unfinished::Job(closing)) => self.close_unfinished_job(&closing, now)?,
+        None => continue,
       }
+      closed.push(Hex32::from_bytes(&job).as_str().to_owned());
     }
     Ok(closed)
   }
 
   /// Returns nothing if the rows contradict each other.
-  fn check_unfinished_job(&self, id: Id) -> Result<Option<Closing>> {
+  fn check_unfinished_job(&self, id: Id) -> Result<Option<Unfinished>> {
     let bound = binding(&self.local, "job_binding_intents", id)?;
     let intent = terminal(&self.local, id)?;
     let Some((account, signer, client)) = bound
@@ -214,45 +250,44 @@ impl Database {
       Err(JobError::NotFound) => None,
       Err(error) => return Err(error.into()),
     };
-    let chosen: bool = self.main.query_row(
-      "SELECT EXISTS (SELECT 1 FROM job_terminal_choices WHERE job_id = ?1)",
-      [id],
-      |row| row.get(0),
-    )?;
-    let bind = match (&bound, binding(&self.main, "job_request_bindings", id)?) {
-      (Some(local), None) => {
-        let taken: bool = self.main.query_row(
-          "SELECT EXISTS (SELECT 1 FROM job_request_bindings WHERE account_id = ?1
-             AND signer_key = ?2 AND client_key = ?3 AND request_key = ?4)",
-          params![local.account, local.signer, local.client, local.key],
-          |row| row.get(0),
-        )?;
-        if taken || applied(&self.main, local.operation)? {
-          return Ok(None);
-        }
-        true
-      }
-      (Some(local), Some(main)) if *local == main && applied(&self.main, main.operation)? => false,
-      (None, None) => false,
-      _ => return Ok(None),
+    let choice: Option<Id> = self
+      .main
+      .query_row(
+        "SELECT operation FROM job_terminal_choices WHERE job_id = ?1",
+        [id],
+        |row| row.get(0),
+      )
+      .optional()?;
+    let Some(bind) = self.binding_missing(id, bound.as_ref())? else {
+      return Ok(None);
     };
-    if chosen
-      || job.as_ref().is_some_and(|job| {
-        !job.shared
-          || job.signer != signer
-          || job.client != client
-          || job.response.is_some()
-          || job.response_fence.is_some()
-          || !matches!(
-            job.state.as_str(),
-            "queued" | "leased" | "awaiting_approval" | "cancelled" | "expired"
-          )
-      })
-      || intent
-        .as_ref()
-        .is_some_and(|row| (row.account, row.signer, row.client) != (account, signer, client))
+    if job.as_ref().is_some_and(|job| {
+      !job.shared
+        || job.signer != signer
+        || job.client != client
+        || job.response.is_some()
+        || job.response_fence.is_some()
+        || !matches!(
+          job.state.as_str(),
+          "queued" | "leased" | "awaiting_approval" | "cancelled" | "expired"
+        )
+    }) || intent
+      .as_ref()
+      .is_some_and(|row| (row.account, row.signer, row.client) != (account, signer, client))
     {
       return Ok(None);
+    }
+    if let Some(choice) = choice {
+      let ended = match &intent {
+        Some(row) => {
+          row.operation == choice
+            && !row.answered
+            && job.as_ref().is_none_or(|job| job.state == row.state)
+            && applied(&self.main, choice)?
+        }
+        None => false,
+      };
+      return Ok(bound.filter(|_| bind && ended).map(Unfinished::Binding));
     }
     let operation = match &intent {
       Some(row) if applied(&self.main, row.operation)? => return Ok(None),
@@ -269,7 +304,7 @@ impl Database {
       Some(row) if row.state == "expired" => "expired",
       _ => "cancelled",
     };
-    Ok(Some(Closing {
+    Ok(Some(Unfinished::Job(Box::new(Closing {
       id,
       account,
       signer,
@@ -281,7 +316,29 @@ impl Database {
       state: ended.unwrap_or(intended),
       intended: intent.is_some(),
       operation,
-    }))
+    }))))
+  }
+
+  /// Whether the main database lacks this binding. Returns nothing if the rows contradict each other.
+  fn binding_missing(&self, job: Id, local: Option<&BindingRow>) -> Result<Option<bool>> {
+    Ok(
+      match (local, binding(&self.main, "job_request_bindings", job)?) {
+        (Some(local), None) => {
+          let taken: bool = self.main.query_row(
+            "SELECT EXISTS (SELECT 1 FROM job_request_bindings WHERE account_id = ?1
+             AND signer_key = ?2 AND client_key = ?3 AND request_key = ?4)",
+            params![local.account, local.signer, local.client, local.key],
+            |row| row.get(0),
+          )?;
+          (!taken && !applied(&self.main, local.operation)?).then_some(true)
+        }
+        (Some(local), Some(main)) if *local == main => {
+          applied(&self.main, main.operation)?.then_some(false)
+        }
+        (None, None) => Some(false),
+        _ => None,
+      },
+    )
   }
 
   fn close_unfinished_job(&mut self, closing: &Closing, now: u64) -> Result<()> {
@@ -319,19 +376,7 @@ impl Database {
     if closing.bind
       && let Some(row) = &closing.binding
     {
-      tx.execute(
-        "INSERT INTO job_request_bindings VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-          row.account,
-          row.signer,
-          row.client,
-          row.key,
-          row.digest,
-          id,
-          row.operation
-        ],
-      )?;
-      record_commit(&tx, &row.operation)?;
+      insert_binding(&tx, id, row)?;
     }
     let open = closing.job.as_ref().filter(|_| closing.open);
     let lease = open.and_then(|job| job.lease);

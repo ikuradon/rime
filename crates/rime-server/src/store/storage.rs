@@ -230,7 +230,7 @@ impl Database {
       tracing::warn!(
         count = jobs.len(),
         job_ids = ?jobs,
-        "closed shared jobs without a response; a write was interrupted"
+        "settled shared jobs that have no response; a write was interrupted"
       );
     }
     Ok(())

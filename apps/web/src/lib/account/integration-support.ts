@@ -264,6 +264,17 @@ function fixture(
     },
     ...outboundDatabase(directory),
     unfinishedWrites: () => unfinishedWrites(directory),
+    /** Moves the deadline and the lease of a job into the past. */
+    expireJob(job: string): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          `UPDATE jobs SET deadline = unixepoch() - 1,
+             lease_expires_at = min(lease_expires_at, unixepoch() - 1) WHERE id = ?`,
+        )
+        .run(Buffer.from(job, "hex"));
+      if (result.changes !== 1) throw new Error("No such job");
+    },
     /**
      * 受付の行（`job_client_sessions`）の最後の変更を、サーバの今の時刻から `secondsAgo` 秒前にする（30 日の整理の境界の
      * 試験。サーバは 1 秒ごとの保守で、`logged_out` かつ `changed_at <= 今 − 30 日` の行を消す）。
