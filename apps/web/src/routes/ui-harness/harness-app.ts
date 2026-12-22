@@ -27,7 +27,11 @@ import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import { harnessClientEnv, SIGNER, USER, type HarnessClientsConfig } from "./harness-clients.ts";
 import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
 import { harnessDeviceEnv, type HarnessDevicesConfig } from "./harness-devices.ts";
-import { harnessApprovalRequest, installApprovalHooks } from "./harness-approvals.ts";
+import {
+  harnessApprovalLog,
+  harnessApprovalRequest,
+  installApprovalHooks,
+} from "./harness-approvals.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -99,7 +103,8 @@ function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): 
     key: { publicKey: self },
     api: useHttp ? new ApiClient(location.origin, protocol, signer) : api,
   };
-  const staged = db === undefined ? {} : { rt: { db } };
+  const staged =
+    db === undefined ? {} : { rt: { db }, ...(approvals ? { log: harnessApprovalLog() } : {}) };
   if (clients === undefined) return { ...account, ...staged } as unknown as Account;
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {

@@ -161,35 +161,78 @@ export function approvalOutcome(
   );
 }
 
-/** Match the encrypted history to the server's selected response before showing its failure. */
-export async function signatureExpired(
+/** How a completed request ended, as the encrypted history of the server's selected response says. */
+export type EndResult = "approved" | "denied" | "failed" | "signature_expired";
+
+/**
+ * Match the encrypted history to the server's selected response. The outcome alone does not tell an approval from a
+ * refusal. Undefined means this device cannot confirm it (yet).
+ */
+export async function endResult(
   account: Account,
   outcome: JobOutcome,
   diagnostics?: WorkerDiagnostics,
-): Promise<boolean> {
-  if (outcome.state !== "completed" || outcome.response_event_id === undefined) return false;
+): Promise<EndResult | undefined> {
+  if (outcome.state !== "completed" || outcome.response_event_id === undefined) return undefined;
   const { shared } = await (diagnostics === undefined
     ? current(account.log)
     : measureConfirmationRead(diagnostics, outcome.job_id, "ledger", () => current(account.log)));
   const saved = shared?.history.get(outcome.job_id);
   if (saved !== undefined) {
     const confirmed = historyFromOutcome(saved, outcome);
-    return confirmed !== undefined && expired(confirmed);
+    return confirmed === undefined ? undefined : resultOf(confirmed);
   }
   for (const candidate of shared?.historyCandidates.values() ?? []) {
     const confirmed = historyFromOutcome(candidate, outcome);
-    if (confirmed !== undefined) return expired(confirmed);
+    if (confirmed !== undefined) return resultOf(confirmed);
   }
-  return false;
+  return undefined;
 }
 
-function expired({ record }: NonNullable<ReturnType<typeof historyFromOutcome>>): boolean {
-  return (
-    record.kind === "job_history" &&
-    record.result !== "ok" &&
+function resultOf({
+  record,
+}: NonNullable<ReturnType<typeof historyFromOutcome>>): EndResult | undefined {
+  if (record.kind !== "job_history") return undefined;
+  if (record.result === "ok") return "approved";
+  if (
     (record.display.eventKind === 27235 || record.display.eventKind === 24242) &&
     record.display.summary === requestExpiredNotice
+  )
+    return "signature_expired";
+  return record.result === "denied" ? "denied" : "failed";
+}
+
+/**
+ * When Rime first received the request: the signed time of the first wait any device recorded for this job. A later
+ * round of the same job writes a new record, so the earliest one counts.
+ */
+export async function requestArrivedAt(account: Account, job: string): Promise<number | undefined> {
+  const { shared } = await current(account.log);
+  const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) =>
+    record.kind === "approval_pending" && record.jobId === job ? [createdAt] : [],
   );
+  return times.length === 0 ? undefined : Math.min(...times);
+}
+
+/** The first other request that still waits for this device's decision, by the mailbox and the server. */
+export async function nextApproval(account: Account, ended: string): Promise<string | undefined> {
+  const rows = await settleOnStall("mailbox-list", (signal) =>
+    new SharedMailbox(account.rt.db).list(account.accountId, account.key.publicKey, signal),
+  );
+  const waiting = rows
+    .filter((row) => row.job !== ended && row.phase === "ready" && row.deadline > account.api.now())
+    .toSorted((a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job));
+  // A stale or unreachable row must not hide the ones after it.
+  const open = await Promise.all(
+    waiting.map((row) =>
+      approvalOutcome(account, row.job).then(
+        (outcome) => currentForm(row, outcome, account.api.now()),
+        () => false,
+      ),
+    ),
+  );
+  const row = waiting.find((_, index) => open[index] === true);
+  return row === undefined ? undefined : confirmUrl(account.accountId, row.job, row.deadline);
 }
 
 export function matchesApproval(row: SharedApprovalRow, outcome: JobOutcome): boolean {

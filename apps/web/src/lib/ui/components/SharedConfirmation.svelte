@@ -1,14 +1,24 @@
+<script module lang="ts">
+  const NEXT_SETTLE_MS = 1000;
+  /** After this many seconds the app may have stopped waiting (nostr-tools waits 30 s by default). */
+  const APP_MAY_HAVE_LEFT_SEC = 30;
+</script>
+
 <script lang="ts">
+  // oxlint-disable eslint/max-lines -- 一つの依頼の画面。待ち・フォーム・結果が同じ状態を使う
   // oxlint-disable import/max-dependencies -- 確認の部品。判断の入口と、表示の部品・文言の import がある
   import { resolve } from "$app/paths";
   import type { JobOutcome } from "@rime/api-types";
+  import { untrack } from "svelte";
   import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
   import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
     approvalOutcome,
+    endResult,
+    type EndResult,
     listenForSharedChanges,
     matchesApproval,
-    signatureExpired,
+    requestArrivedAt,
   } from "../shared-navigation.ts";
   import {
     isOutcomeUnavailable,
@@ -37,15 +47,19 @@
   import type { Account } from "../account-flow.ts";
   import Countdown from "./Countdown.svelte";
   import Icon from "./Icon.svelte";
+  import NextApproval, { takeOpened } from "./NextApproval.svelte";
   import Steps, { type Step } from "./Steps.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
 
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
-  let phase = $state<
-    "waiting" | "completed" | "signature_expired" | "expired_with_response" | "closed"
-  >("waiting");
+  let phase = $state<"waiting" | "completed" | "expired_with_response" | "closed">("waiting");
+  // completed のときの中身。undefined は「まだ確認できていない」。
+  let result = $state<EndResult>();
+  let ended: JobOutcome | undefined;
+  let arrivedAt = $state<number>();
+  let settling = $state(false);
   let peerWarningAccepted = $state(false);
   // 接続のテンプレート。既定は最小（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
   let template = $state<PermissionTemplate>("minimal");
@@ -58,11 +72,17 @@
   let readStalled = $state(false);
   // B1 (t442 option 5): no decision before a readwrite of the main database is known to run (decision-guard).
   let guard = $state<DecisionGuard>();
-  const decisionsBlocked = $derived(guard?.blocked ?? true);
+  const decisionsBlocked = $derived(settling || (guard?.blocked ?? true));
   const storageStalled = $derived(guard?.stalled ?? false);
   let now = $state(0);
   const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
-  const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
+  const displayedStage = $derived(
+    phase === "waiting"
+      ? (row?.phase ?? "checking")
+      : result === "signature_expired"
+        ? result
+        : phase,
+  );
   $effect(() => {
     diagnostics.local("confirmation-stage", { job, result: displayedStage });
   });
@@ -75,6 +95,57 @@
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") now = account.api.now();
     }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (!takeOpened(job)) return;
+    settling = true;
+    const timer = setTimeout(() => {
+      settling = false;
+    }, NEXT_SETTLE_MS);
+    return () => clearTimeout(timer);
+  });
+
+  // 経過時間の起点。ログの読みは判断の入口を待たせない。読めなければ次の読みでもう一度試す。
+  let asking = false;
+  async function learnArrival(): Promise<void> {
+    if (arrivedAt !== undefined || asking) return;
+    asking = true;
+    try {
+      const unknown: number | undefined = arrivedAt;
+      arrivedAt = await within(requestArrivedAt(account, job), EXPIRY_CLASSIFY_MS, unknown);
+    } catch {
+      // 経過時間を出さないだけ。
+    } finally {
+      asking = false;
+    }
+  }
+  const age = $derived(
+    arrivedAt === undefined ? undefined : Math.max(0, Math.floor(now - arrivedAt)),
+  );
+  const mayHaveLeft = $derived(
+    row?.phase === "ready" && age !== undefined && age > APP_MAY_HAVE_LEFT_SEC,
+  );
+
+  function classify(outcome: JobOutcome, log: WorkerDiagnostics): Promise<EndResult | undefined> {
+    const none: EndResult | undefined = void 0;
+    const read = endResult(account, outcome, log).catch(() => none);
+    return within(read, EXPIRY_CLASSIFY_MS, none);
+  }
+
+  async function reread(outcome: JobOutcome): Promise<void> {
+    const found = await classify(outcome, diagnostics);
+    result ??= found;
+  }
+
+  // 結果をまだ確認できていなければ、読み直す。
+  $effect(() => {
+    if (phase !== "completed" || result !== undefined) return;
+    const timer = setInterval(() => {
+      if (ended === undefined || document.visibilityState !== "visible") return;
+      void reread(ended);
+    }, EXPIRY_CLASSIFY_MS);
     return () => clearInterval(timer);
   });
 
@@ -131,6 +202,7 @@
         }
         now = account.api.now();
         row = current;
+        if (current !== undefined) untrack(() => void learnArrival());
         // A late commit of a stalled save shows as submitted: the notice is answered.
         if (current !== undefined && current.phase !== "ready") saveStalled = false;
         decisions.confirmed(token);
@@ -172,8 +244,8 @@
   });
 
   /**
-   * B1: the server-verified end does not need the mailbox, so a storage stall cannot hide it. The expiry
-   * classification reads the local ledger: bounded, and the server's state stands if it cannot finish.
+   * B1: the server-verified end does not need the mailbox, so a storage stall cannot hide it. Telling approval
+   * from refusal reads the local ledger: bounded, and the server's state stands if it cannot finish.
    */
   async function showEnd(
     outcome: JobOutcome,
@@ -182,11 +254,11 @@
   ): Promise<void> {
     row = undefined;
     readStalled = false;
-    const expired =
-      state === "completed" &&
-      (await within(signatureExpired(account, outcome, diagnostics), EXPIRY_CLASSIFY_MS, false));
+    const found = state === "completed" ? await classify(outcome, diagnostics) : undefined;
     signal.throwIfAborted();
-    phase = expired ? "signature_expired" : state;
+    ended = outcome;
+    result = found;
+    phase = state;
   }
 
   async function submit(selection: SharedSelection): Promise<void> {
@@ -264,7 +336,9 @@
 </script>
 
 <h1>{view?.title ?? "要求の確認"}</h1>
-{#if phase === "completed"}
+{#if phase === "completed" && result === "signature_expired"}
+  <p class="warning" role="status">{requestExpiredNotice}</p>
+{:else if phase === "completed"}
   <section class="card">
     <Steps
       label="判断の進み具合"
@@ -275,11 +349,17 @@
       ]}
     />
   </section>
-  <p class="success" role="status">処理済み</p>
-{:else if phase === "signature_expired"}
-  <p class="warning" role="status">{requestExpiredNotice}</p>
+  {#if result === "approved"}
+    <p class="success" role="status">承認しました</p>
+  {:else if result === "denied"}
+    <p class="notice" role="status">拒否しました</p>
+  {:else if result === "failed"}
+    <p class="warning" role="status">完了できず、アプリにはエラーを返しました</p>
+  {:else}
+    <p class="notice" role="status">承認か拒否かは、まだ確認できていません</p>
+  {/if}
 {:else if phase === "expired_with_response"}
-  <p class="warning" role="status">承認期限切れ</p>
+  <p class="warning" role="status">期限切れ</p>
   <p>依頼元のアプリから送り直してください。</p>
 {:else if phase === "closed"}
   <p class="notice" role="status">終了しました</p>
@@ -288,6 +368,16 @@
 {:else}
   {#if remaining > 0}
     <Countdown {remaining} />
+  {/if}
+  {#if row.phase === "ready"}
+    <!-- 読めるまで空けておき、後からボタンを動かさない。 -->
+    <p class="muted small" data-testid="request-age">
+      {#if age === undefined}
+        &nbsp;
+      {:else}
+        依頼が Rime に届いてから {age < 60 ? `${age} 秒` : `${Math.floor(age / 60)} 分`}
+      {/if}
+    </p>
   {/if}
   {#if row.phase === "ready" && remaining > 0}
     <p class="muted small" data-testid="buttons-below">操作のボタンは、内容の下にあります。</p>
@@ -385,9 +475,15 @@
       処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。
     </p>
   {/if}
-  <p class="muted small">
-    依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。
-  </p>
+  <!-- 二つの文は同じ場所に重ねて置き、切り替えてもボタンが動かないようにする。 -->
+  <div class="stacked">
+    <p class="muted small" class:hidden={mayHaveLeft}>
+      依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。
+    </p>
+    <p class="warning" role={mayHaveLeft ? "status" : undefined} class:hidden={!mayHaveLeft}>
+      アプリは、もう応答を待つのをやめているかもしれません。承認はまだできます。承認してもアプリで何も起きないときは、アプリで同じ操作をもう一度してください。
+    </p>
+  </div>
   {#if failure}
     <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
   {/if}
@@ -482,4 +578,19 @@
 {#if (saveStalled && row === undefined) || ((readStalled || storageStalled) && !saveStalled)}
   <p class="error" role="alert">{saveStalled ? SAVE_STALLED_NOTICE : READ_STALLED_NOTICE}</p>
 {/if}
+{#if phase !== "waiting"}
+  <NextApproval {account} {job} />
+{/if}
 <p><a href={resolve("/")}>ホームへ</a></p>
+
+<style>
+  .stacked {
+    display: grid;
+  }
+  .stacked > * {
+    grid-area: 1 / 1;
+  }
+  .hidden {
+    visibility: hidden;
+  }
+</style>
