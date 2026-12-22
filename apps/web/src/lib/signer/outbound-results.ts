@@ -20,7 +20,7 @@ import { outcomeRetention } from "../sync/shared-state.ts";
 import type { ConversationContext } from "./conversation.ts";
 import { consistentEnvelope, isApiError, Jobs } from "./jobs.ts";
 import { current as currentPermissions } from "./ledger.ts";
-import { sharedOutboundEnabled, parseUri } from "./outbound.ts";
+import { parseUri, RelaysUnavailable } from "./outbound.ts";
 import { outboundSession, writeSharedOutbound } from "./outbound-shared.ts";
 import { NoReply } from "./request.ts";
 import { isTemplate, type PermissionTemplate } from "./templates.ts";
@@ -28,7 +28,9 @@ import { isTemplate, type PermissionTemplate } from "./templates.ts";
 const reservationLifetime = 120;
 
 export type OutboundStatus =
-  | { kind: "missing" | "busy" | "released" }
+  | { kind: "missing" | "busy" }
+  /** `relays`: this attempt ended because no Relay of the URI could be used. */
+  | { kind: "released"; reason?: "relays" }
   | { kind: "completed"; eventId: string; deadline: number }
   | { kind: "checking" | "needs_input" | "unknown"; deadline: number };
 
@@ -261,6 +263,7 @@ export class SharedOutbound {
   ): Promise<OutboundStatus> {
     const { started: _started, ...reservation } = row;
     let persisted: OutboundResultRow = { ...row, started: true };
+    let noRelay = false;
     await this.save(row, persisted);
     try {
       const context = this.guardedContext();
@@ -291,12 +294,14 @@ export class SharedOutbound {
         return this.reportRulesMismatch(error);
       }
       if (!(error instanceof ApiFailure || error instanceof NoReply)) throw error;
+      noRelay = error instanceof RelaysUnavailable;
     }
     const status = await this.observe(persisted);
     if (status.kind === "completed" || status.kind === "released")
       await this.log.reconcileOutbound?.().catch(async (error: unknown) => {
         if (error instanceof SyncRulesMismatch) await this.reportRulesMismatch(error);
       });
+    if (noRelay && status.kind === "released") return { ...status, reason: "relays" };
     return status;
   }
 
@@ -381,7 +386,6 @@ export class SharedOutbound {
     const { api } = this.context.jobs;
     const { ref } = this;
     if (
-      !sharedOutboundEnabled ||
       api.protocol !== 2 ||
       ref?.account === undefined ||
       api.signer?.publicKey !== ref.key ||

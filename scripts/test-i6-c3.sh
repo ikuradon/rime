@@ -41,8 +41,10 @@ build_products default "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
 RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"
 export RIME_C3_TLS
 trap 'rm -rf -- "$RIME_C3_TLS"' EXIT
+# rime-server's relay client refuses a CA certificate as a server certificate.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Rime-C3 \
-  -addext subjectAltName=IP:127.0.0.1 -keyout "$RIME_C3_TLS/key.pem" \
+  -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
+  -keyout "$RIME_C3_TLS/key.pem" \
   -out "$RIME_C3_TLS/cert.pem" >/dev/null 2>&1
 openssl x509 -in "$RIME_C3_TLS/cert.pem" -outform DER -out "$RIME_C3_TLS/cert.der"
 RIME_C3_SPKI="$(openssl x509 -in "$RIME_C3_TLS/cert.pem" -pubkey -noout |

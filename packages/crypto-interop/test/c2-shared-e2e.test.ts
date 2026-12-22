@@ -73,12 +73,6 @@ import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts"
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture, rustSession } from "./signer-fixture.ts";
 
-vi.hoisted(() => {
-  // The shared outbound writer stays off in product builds (architecture.md 5.6, I3b-2s); like
-  // outbound-shared-e2e, this isolated suite enables it to carry #77's nostrconnect switch cases.
-  vi.stubEnv("VITE_RIME_SHARED_OUTBOUND", "1");
-});
-
 const WAIT = 120_000;
 const draft = (content = "signed via Rime shared") => ({
   kind: 1,
