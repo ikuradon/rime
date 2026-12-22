@@ -293,7 +293,13 @@
         {/each}
       </ul>
       <div class="actions">
-        <button type="button" disabled={busy || stale} onclick={() => nothingLost()}>
+        <!-- どちらの答えへも誘わないよう、端末ごとのボタンと同じ見た目にする。 -->
+        <button
+          type="button"
+          class="secondary"
+          disabled={busy || stale}
+          onclick={() => nothingLost()}
+        >
           {revoked.length > 0 ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
         </button>
       </div>
