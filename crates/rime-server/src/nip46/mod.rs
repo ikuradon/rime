@@ -132,6 +132,12 @@ impl Service {
     sender: Arc<dyn PushSender>,
     built_in_url: String,
   ) -> anyhow::Result<Self> {
+    // Prepared relays are stored normalized. Use the same spelling for our own relay, so that
+    // a configured `/relay/` is still recognized when a session lists it.
+    let built_in_url = relay::normalize_relay_candidates(std::slice::from_ref(&built_in_url))
+      .ok()
+      .and_then(|mut relays| relays.allowed.pop())
+      .unwrap_or(built_in_url);
     store.set_job_built_in_relay(built_in_url.clone()).await?;
     Ok(Self {
       store,
