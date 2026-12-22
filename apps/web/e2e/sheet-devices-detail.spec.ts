@@ -32,7 +32,7 @@ const KIT_TEXT = `「${KIT}」（復旧キット・追加 ${ADDED}・鍵 2222222
 const SELF_TEXT = `この端末自身（「${SELF}」・ブラウザ・追加 ${ADDED}・鍵 11111111…）を失効します。このブラウザでは署名できなくなります。よろしいですか？`;
 const SENDING = "送っています…";
 const KIT_REVOKED =
-  "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。";
+  /^キットを失効する手続きを始めました。\d{4}\/\d+\/\d+ [\d:]+ に効きます。それまでは取り消せます。$/u;
 
 function row(page: Page, name: string): Locator {
   return page.getByRole("main").getByRole("button", { name: new RegExp(`^${name}`, "u") });
@@ -254,7 +254,12 @@ for (const [label, device] of [
       // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
       await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
       await devicesHook(page, "finishRevoke");
-      await expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeVisible();
+      await expect(sheet.getByText(SENDING)).toHaveCount(0);
+      // 猶予の間は「失効する」を出さない。取り消してから、もう一度確かめを開く。
+      await sheet.getByRole("button", { name: "失効を取り消す" }).click();
+      await expect.poll(async () => (await devicesLog(page)).cancelCalls).toBeGreaterThan(0);
+      await devicesHook(page, "finishRevoke");
+      await expect(sheet.getByText("キットの失効を取り消しました。")).toBeVisible();
       await expect(sheet.getByText(SENDING)).toHaveCount(0);
       const revoke = sheet.getByRole("button", { name: "失効する" });
       await revoke.click();

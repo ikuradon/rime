@@ -125,14 +125,16 @@
   {/if}
   {#if device.state === "active" || device.state === "revocation_pending"}
     <div class="actions">
+      <!-- 猶予の間にもう一度頼んでも、サーバは最初の期限を変えない。「失効する」は出さない。 -->
       {#if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
         <button type="button" class="secondary" disabled={busy || blocked} onclick={onCancelGrace}>
           失効を取り消す
         </button>
+      {:else}
+        <button type="button" class="danger" disabled={busy || blocked} onclick={onRevoke}>
+          失効する
+        </button>
       {/if}
-      <button type="button" class="danger" disabled={busy || blocked} onclick={onRevoke}>
-        失効する
-      </button>
     </div>
   {/if}
 </Sheet>

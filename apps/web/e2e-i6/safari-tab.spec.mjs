@@ -83,15 +83,14 @@ async function revokeLost({ steps, owner, server, client, lost }) {
   await expect
     .poll(() => server.membership().find(({ key }) => key === lost)?.state)
     .toBe("revoked");
-  const denied = server.revokedChecks();
+  const denied = server.refusals(lost, job);
   await approve.click();
-  await expect.poll(() => server.revokedChecks() > denied).toBe(true);
+  await expect.poll(() => server.refusals(lost, job)).toBeGreaterThan(denied);
   await owner.page.unroute("**/v1/devices**");
 
-  const before = server.revokedChecks();
   const automatic = await requestSignature(server, client, "Automatic after the revocation");
   await owner.deliver(automatic.job);
-  await expect.poll(() => server.revokedChecks() > before).toBe(true);
+  await expect.poll(() => server.refusals(lost, automatic.job.job)).toBeGreaterThan(0);
   await delay(1_000);
   expect(server.latest(client.key)).toMatchObject({ state: "queued", fence: 0, signed: 0 });
   expect(client.count(waiting.request.id)).toBe(0);

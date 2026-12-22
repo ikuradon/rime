@@ -8,7 +8,7 @@ import { app } from "./app.svelte.ts";
 import { definiteFailure, deviceEnv, revokeQuestion, revokeStage } from "./device-sheets.ts";
 import { createSendGate, type SendGate } from "./send-gate.svelte.ts";
 import type { SheetController } from "./sheet/controller.svelte.ts";
-import { ignore } from "./time.ts";
+import { SUBMIT_WATCHDOG_MS, within } from "./storage-stall.ts";
 
 export interface DeviceRevocationOptions {
   sheets: () => SheetController;
@@ -88,7 +88,7 @@ export class DeviceRevocation {
       (api) => deviceEnv().revokeDevice(api, device.device_key),
       (result) =>
         result.state === "revocation_pending"
-          ? "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。"
+          ? `キットを失効する手続きを始めました。${new Date(result.effective_at * 1000).toLocaleString("ja-JP")} に効きます。それまでは取り消せます。`
           : "失効しました。",
     );
   }
@@ -131,7 +131,8 @@ export class DeviceRevocation {
           }
           message.notice = notice(outcome.value);
           // 一覧の反映と公開の確認は外側の鍵を放してから行う。
-          await app.refreshDevices().catch(ignore);
+          // 保存が応答しないと終わらないので、待つのは決まった時間まで（次の端末の失効を止めない。読み直しは続く）。
+          await within<unknown>(app.refreshDevices(), SUBMIT_WATCHDOG_MS, null);
         } catch (cause) {
           if (life.signal.aborted) return;
           if (!(cause instanceof DOMException) || cause.name !== "TimeoutError") throw cause;

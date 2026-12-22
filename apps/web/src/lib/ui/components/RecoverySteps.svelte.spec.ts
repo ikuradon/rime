@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion -- the steps read only part of the account and the answer */
+/* oxlint-disable eslint/max-lines, typescript/no-unsafe-type-assertion -- the steps read only part of the account and the answer */
 // 復旧の続き（docs/architecture.md 4.7）の問いと文。失効の送信から新しいキットまでは e2e-i6/safari-tab.spec.mjs で見る。
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
@@ -13,8 +13,9 @@ const self = "22".repeat(32);
 const mocks = vi.hoisted(() => ({
   answered: false,
   answer: vi.fn<() => Promise<boolean>>(),
+  read: vi.fn<() => Promise<void>>(),
   reason: null as "install" | null,
-  revoke: vi.fn<(api: unknown, key: string) => Promise<{ state: string }>>(),
+  revoke: vi.fn<(api: unknown, key: string) => Promise<{ state: string; effective_at: number }>>(),
 }));
 
 const api = {
@@ -63,11 +64,14 @@ vi.mock("../../platform/requirements.ts", async (original) => ({
 }));
 vi.mock("../../storage/index.ts", async (original) => ({
   ...(await original<typeof storage>()),
-  recoveryFollowup: () =>
-    Promise.resolve({ answered: mocks.answered } as unknown as RecoveryFollowup),
+  recoveryFollowup: async () => {
+    await mocks.read();
+    return { answered: mocks.answered } as unknown as RecoveryFollowup;
+  },
   answerRecovery: mocks.answer,
 }));
 
+const { SUBMIT_WATCHDOG_MS } = await import("../storage-stall.ts");
 const { default: RecoverySteps } = await import("./RecoverySteps.svelte");
 
 function device(byte: string, name: string, over: Partial<DeviceInfo> = {}): DeviceInfo {
@@ -81,6 +85,8 @@ function device(byte: string, name: string, over: Partial<DeviceInfo> = {}): Dev
     ...over,
   };
 }
+/** The server keeps the first time of a revocation that had already begun. */
+const EFFECTIVE = now + 5 * 3600;
 const at = (seconds: number): string => new Date(seconds * 1000).toLocaleString("ja-JP");
 const me = device("22", "復旧したブラウザ", { created_at: 1_900_000 });
 const phone = device("33", "Phone");
@@ -91,21 +97,31 @@ function listOf(...devices: DeviceInfo[]): DeviceList {
   return { account_id: "aa".repeat(32), devices } as unknown as DeviceList;
 }
 
-/** Presses through the card, its sheet and the confirmation. The refresh sets the list, then waits for the network. */
-async function revoke(target: DeviceInfo, after: DeviceList): Promise<string> {
+/** Presses through the card, its sheet and the confirmation. The refresh sets the list, then goes on until `read`. */
+async function revoke(
+  target: DeviceInfo,
+  after: DeviceList,
+  read = new Promise<void>((resolve) => {
+    setTimeout(resolve, 50);
+  }),
+): Promise<string> {
   mocks.revoke.mockResolvedValue({
     state: target.kind === "browser" ? "revoked" : "revocation_pending",
+    effective_at: EFFECTIVE,
   });
-  app.refreshDevices.mockImplementation(async () => {
+  app.refreshDevices.mockImplementation(() => {
     app.list = after;
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
+    return read;
   });
   const card = (await screen.findByText(target.name, { selector: "b" })).closest("li");
   await fireEvent.click(within(card as HTMLElement).getByRole("button"));
   const sheet = await screen.findByRole("dialog", { name: target.name });
-  await fireEvent.click(within(sheet).getByRole("button", { name: "失効する" }));
+  const press = within(sheet).getByRole("button", { name: "失効する" });
+  // An earlier send to the same device is first checked against the list.
+  await waitFor(() => {
+    expect(press.hasAttribute("disabled")).toBe(false);
+  });
+  await fireEvent.click(press);
   const confirm = await screen.findByRole("alertdialog", { name: "失効しますか？" });
   const text = confirm.querySelector("p")?.textContent ?? "";
   await fireEvent.click(within(confirm).getByRole("button", { name: "失効する" }));
@@ -115,7 +131,8 @@ async function revoke(target: DeviceInfo, after: DeviceList): Promise<string> {
   return text;
 }
 
-const nothingLost = () => screen.findByRole("button", { name: /失くした端末はない/u });
+const NOTHING_LOST = /失くした端末はない|ほかにはない/u;
+const nothingLost = () => screen.findByRole("button", { name: NOTHING_LOST });
 let restore: () => void;
 
 beforeEach(() => {
@@ -126,11 +143,13 @@ beforeEach(() => {
   mocks.answered = false;
   mocks.reason = null;
   mocks.answer.mockReset().mockResolvedValue(true);
+  mocks.read.mockReset().mockResolvedValue();
   app.phase = "ready";
   app.push = "default";
   app.refresh.mockReset().mockImplementation(() => Promise.resolve(app.list));
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   restore();
   document.body.removeAttribute("style");
@@ -158,12 +177,13 @@ test("a kit in the list is never said to stop at once", async () => {
 
 test("「nothing lost」 is saved only for the devices that were shown", async () => {
   app.list = listOf(me, phone);
+  render(RecoverySteps);
+  const button = await nothingLost();
   app.refresh.mockImplementation(() => {
     app.list = listOf(me, phone, laptop);
     return Promise.resolve(app.list);
   });
-  render(RecoverySteps);
-  await fireEvent.click(await nothingLost());
+  await fireEvent.click(button);
   expect(await screen.findByText(/端末の一覧が変わりました。/u)).toBeTruthy();
   expect(mocks.answer).not.toHaveBeenCalled();
   await fireEvent.click(await nothingLost());
@@ -173,12 +193,73 @@ test("「nothing lost」 is saved only for the devices that were shown", async (
 
 test("a list that cannot be read again saves no answer and says so", async () => {
   app.list = listOf(me, phone);
-  app.refresh.mockImplementation(() => Promise.resolve(void 0));
   render(RecoverySteps);
-  await fireEvent.click(await nothingLost());
+  const button = await nothingLost();
+  app.refresh.mockImplementation(() => Promise.resolve(void 0));
+  await fireEvent.click(button);
   expect((await screen.findByRole("alert")).textContent).toContain("確かめられていません。");
-  expect((await nothingLost()).hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: NOTHING_LOST })).toBeNull();
   expect(mocks.answer).not.toHaveBeenCalled();
+});
+
+test.each([
+  { name: "nobody else", devices: [me] },
+  { name: "a lost phone", devices: [me, phone] },
+])(
+  "a list from an earlier page is not an answer when it cannot be read again: $name",
+  async ({ devices }) => {
+    const read = Promise.withResolvers<DeviceList | undefined>();
+    app.refresh.mockImplementation(() => read.promise);
+    app.list = listOf(...devices);
+    render(RecoverySteps);
+    expect(await screen.findByText("端末の一覧を読み直しています…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: NOTHING_LOST })).toBeNull();
+    read.resolve(void 0);
+    expect((await screen.findByRole("alert")).textContent).toContain("確かめられていません。");
+    expect(screen.queryByRole("button", { name: NOTHING_LOST })).toBeNull();
+    expect(mocks.answer).not.toHaveBeenCalled();
+    app.refresh.mockImplementation(() => {
+      app.list = listOf(me, phone);
+      return Promise.resolve(app.list);
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "もう一度読む" }));
+    expect(await nothingLost()).toBeTruthy();
+  },
+);
+
+test("a saved answer that is never read hides neither the list nor the revocation", async () => {
+  mocks.read.mockReturnValue(new Promise<void>(() => {}));
+  app.list = listOf(me, phone, laptop);
+  render(RecoverySteps);
+  await revoke(phone, listOf(me, { ...phone, state: "revoked", revocation_at: 1_950_000 }, laptop));
+  expect(await screen.findByText("失効しました。")).toBeTruthy();
+  expect(screen.getByText("Laptop", { selector: "b" })).toBeTruthy();
+});
+
+test.each(["read", "answer"] as const)(
+  "a saved answer whose %s never settles frees the buttons and lets the user go on",
+  async (stalled) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mocks[stalled].mockReturnValue(new Promise<never>(() => {}));
+    app.list = listOf(me, phone);
+    render(RecoverySteps);
+    await fireEvent.click(await nothingLost());
+    await vi.advanceTimersByTimeAsync(SUBMIT_WATCHDOG_MS);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "答えを保存できたかは確認できていません。",
+    );
+    expect(screen.getByRole("link", { name: "キットのページを開く" })).toBeTruthy();
+  },
+);
+
+test("a list that is never read again after a revocation leaves the next device revocable", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  app.list = listOf(me, phone, laptop);
+  render(RecoverySteps);
+  await revoke(phone, app.list, new Promise<void>(() => {}));
+  await vi.advanceTimersByTimeAsync(SUBMIT_WATCHDOG_MS);
+  const next = screen.getByText("Laptop", { selector: "b" }).closest("li") as HTMLElement;
+  expect(within(next).getByRole("button", { hidden: true }).hasAttribute("disabled")).toBe(false);
 });
 
 test("revoking the only other device opens the new kit step by itself, and keeps the result", async () => {
@@ -225,6 +306,14 @@ test("a kit the user has just revoked: no 「nothing lost」, and no advice to c
   expect(screen.queryByRole("button", { name: /すべて手元にある/u })).toBeNull();
   expect(screen.getAllByText(/キットの失効が 3 日後 に効きます。/u)).toHaveLength(2);
   expect(screen.queryByText(/心当たりがなければ/u)).toBeNull();
+  const sheet = within(screen.getByRole("dialog"));
+  expect(
+    sheet.getByText(
+      `キットを失効する手続きを始めました。${at(EFFECTIVE)} に効きます。それまでは取り消せます。`,
+    ),
+  ).toBeTruthy();
+  expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeTruthy();
+  expect(sheet.queryByRole("button", { name: "失効する" })).toBeNull();
 });
 
 test("a kit whose revocation began before this browser joined keeps the advice to cancel it", async () => {

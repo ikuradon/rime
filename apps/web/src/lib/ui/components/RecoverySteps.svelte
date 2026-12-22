@@ -8,7 +8,12 @@
   import { resolve } from "$app/paths";
   import { kitOrigin } from "../../account/recovery-runtime.ts";
   import { unsupportedReason } from "../../platform/requirements.ts";
-  import { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "../../storage/index.ts";
+  import {
+    answerRecovery,
+    isStorageStalled,
+    recoveryFollowup,
+    type RecoveryFollowup,
+  } from "../../storage/index.ts";
   import { app } from "../app.svelte.ts";
   import { DEVICE_PARAM, DEVICE_SENDING_GUARD, devicePrefix } from "../device-sheets.ts";
   import { DeviceRevocation } from "../device-revocation.svelte.ts";
@@ -23,6 +28,7 @@
     revokedAfter,
     sameDevices,
   } from "../recovery-steps.ts";
+  import { SUBMIT_WATCHDOG_MS, storageWatchdog, within } from "../storage-stall.ts";
   import { afterStartup } from "../sheet/availability.ts";
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
@@ -33,14 +39,22 @@
   const LIST_UNREAD =
     "端末の一覧を読めませんでした。失くした端末が今も有効かどうかは、確かめられていません。";
 
-  /** 問いの保存の状態。`undefined` は、まだ読んでいない。 */
-  let followup = $state.raw<RecoveryFollowup>();
-  let loaded = $state(false);
+  /** 保存が応答しない。書き込みは後から済むこともあるので、保存していないとは言わない。 */
+  const ANSWER_STALLED =
+    "この端末の保存が応答しません。答えを保存できたかは確認できていません。この画面では、このまま次へ進めます。保存できていなければ、次に開いたときにもう一度たずねます。";
+
+  /** 保存した答えの読み取り。失効と問いはこれを待たない（読めるまでは、まだ答えていないとみなす）。 */
+  let reading: Promise<RecoveryFollowup | undefined> | undefined;
+  /** 答えた（保存してあるか、保存が応答しないまま、この画面だけで次へ進んだ）。 */
+  let answered = $state(false);
   let failure = $state("");
   let changed = $state(false);
   let busy = $state(false);
   let unread = $state(false);
-  let readAt = $state(Date.now());
+  /** 開いたときにあった一覧。前のページが読んだもので、いつのものか分からないので、読めたとはみなさない。 */
+  const inherited = app.list;
+  /** このページを開いてから、一覧を最後に読めた時刻。 */
+  let readAt = $state<number>();
   let clock = $state(Date.now());
   const message = $state({ error: "", notice: "" });
   const life = new AbortController();
@@ -57,8 +71,7 @@
   const some = $derived(
     revoked.length > 0 || others.some((device) => device.state === "revocation_pending"),
   );
-  const stale = $derived(unread || clock - readAt > LIST_STALE_MS);
-  const answered = $derived(followup?.answered === true);
+  const stale = $derived(unread || readAt === undefined || clock - readAt > LIST_STALE_MS);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
 
@@ -86,6 +99,7 @@
 
   onMount(() => {
     void app.init();
+    if (inherited !== undefined) void reload();
     const timer = setInterval(() => {
       clock = Date.now();
     }, 5000);
@@ -97,30 +111,35 @@
 
   // 一覧が新しくなるのは、読めたときだけ（`app.refresh`）。
   $effect(() => {
-    if (list === undefined) return;
-    untrack(() => {
-      readAt = Date.now();
-      clock = readAt;
-      unread = false;
-    });
+    if (list !== undefined && list !== inherited) untrack(markRead);
   });
 
+  function markRead(): void {
+    readAt = Date.now();
+    clock = readAt;
+    unread = false;
+  }
+
+  /** 保存が応答しないと、この読み取りも終わらない。待つのをやめても、後から読めれば上の `$effect` が受け取る。 */
   async function reload(): Promise<boolean> {
-    const fresh = await app.refresh();
-    if (fresh === undefined) unread = true;
-    return fresh !== undefined;
+    const reply = app.refresh().then((fresh) => fresh !== undefined);
+    const read = await within(reply, SUBMIT_WATCHDOG_MS, false);
+    if (read) markRead();
+    else unread = true;
+    return read;
   }
 
   $effect(() => {
     const rt = app.phase === "ready" ? app.account?.rt : undefined;
     if (rt === undefined || life.signal.aborted) return;
+    const saved = recoveryFollowup(rt.db, rt.origin);
+    reading = saved;
     void untrack(async () => {
       try {
-        followup = await recoveryFollowup(rt.db, rt.origin);
+        if ((await saved)?.answered === true) answered = true;
       } catch (cause) {
         failure = describeError(cause);
       }
-      loaded = true;
     });
   });
 
@@ -128,7 +147,7 @@
   // 保存に失敗しても繰り返さないよう、一つの一覧につき一度だけ試す（その後は「ほかにはない」か、次の一覧で）。
   let tried: DeviceList | undefined;
   $effect(() => {
-    if (busy || !loaded || answered || stale || list === undefined || others.length > 0) return;
+    if (busy || answered || stale || list === undefined || others.length > 0) return;
     if (list === tried) return;
     tried = list;
     // 失効の結果の文（`message`）は消さない。
@@ -138,15 +157,19 @@
   async function save(): Promise<void> {
     failure = "";
     try {
-      const db = app.account?.rt.db;
-      if (db !== undefined && followup !== undefined && (await answerRecovery(db, followup))) {
-        followup = { ...followup, answered: true };
-        return;
-      }
-      failure = "答えを保存できませんでした。このページを読み込み直してください。";
+      answered = await storageWatchdog(store());
+      if (!answered) failure = "答えを保存できませんでした。このページを読み込み直してください。";
     } catch (cause) {
-      failure = describeError(cause);
+      answered = isStorageStalled(cause);
+      failure = answered ? ANSWER_STALLED : describeError(cause);
     }
+  }
+
+  async function store(): Promise<boolean> {
+    const db = app.account?.rt.db;
+    const followup = await reading;
+    if (db === undefined || followup === undefined) return false;
+    return followup.answered || answerRecovery(db, followup);
   }
 
   async function exclusive(action: () => Promise<void>): Promise<void> {
@@ -244,7 +267,9 @@
     <!-- 送信の後に対象が一覧から外れてシートが閉じても、失敗の文を残す。 -->
     <p class="error" role="alert">{message.error}</p>
   {/if}
-  {#if stale}
+  {#if readAt === undefined && !unread}
+    <p role="status">端末の一覧を読み直しています…</p>
+  {:else if stale}
     <p class="warning" role="alert">
       {unread
         ? LIST_UNREAD
@@ -274,8 +299,9 @@
     </section>
   {/if}
 
-  {#if !loaded || (current === 1 && others.length === 0 && busy)}
-    <p role="status">確認しています…</p>
+  {#if current === 1 && others.length === 0 && (busy || stale)}
+    <!-- たずねることがあるかは、一覧を読めてから決まる。読めていないことは、上の文が言う。 -->
+    {#if !stale}<p role="status">確認しています…</p>{/if}
   {:else if current === 1}
     <section aria-labelledby="lost-title">
       <h2 class="section" id="lost-title">
@@ -312,17 +338,14 @@
           </li>
         {/each}
       </ul>
-      <div class="actions">
-        <!-- どちらの答えへも誘わないよう、端末ごとのボタンと同じ見た目にする。 -->
-        <button
-          type="button"
-          class="secondary"
-          disabled={busy || stale}
-          onclick={() => nothingLost()}
-        >
-          {some ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
-        </button>
-      </div>
+      {#if !stale}
+        <div class="actions">
+          <!-- どちらの答えへも誘わないよう、端末ごとのボタンと同じ見た目にする。 -->
+          <button type="button" class="secondary" disabled={busy} onclick={() => nothingLost()}>
+            {some ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
+          </button>
+        </div>
+      {/if}
     </section>
   {:else if current === 2}
     <section aria-labelledby="kit-title">
