@@ -110,9 +110,11 @@ interface Delivery {
 function commonNotice(
   account: string,
   job: string,
-  { known, deadline }: Delivery,
+  delivery: Delivery,
   silent: boolean,
 ): NoticeSpec {
+  const { asked, deadline } = delivery;
+  const known = delivery.known ?? (asked === undefined ? undefined : "approval");
   const spec = updateNotice();
   spec.options.body = known === undefined ? NOTICE_SHARED_JOB : JOB_NOTICES[known];
   spec.options.renotify = false;
@@ -282,7 +284,6 @@ export class SharedWorker {
       )
         return;
     }
-    delivery.known = "approval";
     await this.showCommon(account, job, delivery);
   }
 

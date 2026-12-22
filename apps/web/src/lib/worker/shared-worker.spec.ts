@@ -374,6 +374,20 @@ test.each([
   },
 );
 
+test("the approval text also shows when the page never answers and the reply to the wait is lost", async () => {
+  const r = await rig();
+  const unanswered = Promise.withResolvers<boolean>().promise;
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  r.run.mockImplementationOnce((_outcome, asking) => {
+    asking?.(asked);
+    return Promise.reject(new Error("reply lost"));
+  });
+  await r.make(undefined, undefined, undefined, () => unanswered).push(push);
+  expect(r.show.mock.calls.map(([spec]) => spec.options)).toMatchObject([
+    { tag: UPDATE_TAG, body: NOTICE_ASK, data: { url: requestUrl } },
+  ]);
+});
+
 test("a wait the server refused leaves the neutral notice", async () => {
   const r = await rig();
   r.outcome({ job_id: job, state: "open", session_applied: false });
