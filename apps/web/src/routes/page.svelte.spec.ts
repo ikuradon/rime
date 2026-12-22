@@ -19,6 +19,8 @@ const fixtures = vi.hoisted(() => ({
   },
 }));
 vi.mock("../lib/ui/app.svelte.ts", () => ({ app: fixtures.app }));
+// The connect sheet is closed here, so its saved results are never read.
+vi.mock("../lib/ui/signer.ts", () => ({ pageSigner: () => ({ sharedOutbound: {} }) }));
 vi.mock("$app/paths", () => ({
   resolve: (path: string) => path,
   asset: (path: string) => `/${path}`,

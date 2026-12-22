@@ -13,7 +13,7 @@ import {
 } from "./conversation.ts";
 import { counter, hex32 } from "./jobs.ts";
 import { current, type DecisionRecord } from "./ledger.ts";
-import { parseUri } from "./outbound.ts";
+import { parseUri, RelaysUnavailable } from "./outbound.ts";
 import { digest, NoReply } from "./request.ts";
 import { sharedEffect } from "./shared-ledger.ts";
 import { canonicalPermissionClaims, expandTemplate, type PermissionTemplate } from "./templates.ts";
@@ -117,7 +117,7 @@ export async function writeSharedOutbound({
     { step: "prepare_relays", lease: job.lease, relays },
     "prepare_relays",
   );
-  if (ready.length === 0) throw new NoReply();
+  if (ready.length === 0) throw new RelaysUnavailable();
   const answer = {
     result: secret,
     session: { begin: { client_generation: job.client_generation }, relays: ready },

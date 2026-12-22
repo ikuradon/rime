@@ -88,6 +88,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => {
     },
   };
 });
+// The connect sheet is closed here, so its saved results are never read.
+vi.mock("../../lib/ui/signer.ts", () => ({ pageSigner: () => ({ sharedOutbound: {} }) }));
 vi.mock("../../lib/ui/clients.ts", async () => {
   const actual = await vi.importActual<typeof ClientReapproval>(
     "../../lib/ui/client-reapproval.ts",
@@ -384,6 +386,41 @@ test("shows all definitive failures by row even after a transient failure and a 
     expect(sheet().queryByRole("alert")).toBeNull();
   });
   expect(listAlert(other).textContent).toContain("要求を受け付けませんでした");
+});
+
+test("unreadable saved data is said on the page, and revoking everything is still sent", async () => {
+  mocks.savedNarrowings.mockImplementation(() => {
+    throw new Error("storage unreadable");
+  });
+  render(Page);
+  const user = userEvent.setup();
+  expect(
+    await screen.findByText(
+      "この端末の保存を読めないため、中断していた承認を確かめられません。取り消しの途中の操作だけを続けます。",
+    ),
+  ).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "revoke", 3);
+  });
+});
+
+test("a failed list refresh keeps the rows, so the user can still block an app", async () => {
+  render(Page);
+  const user = userEvent.setup();
+  await screen.findByRole("button", { name: "権限" });
+  await waitForListIdle();
+  mocks.listClients.mockRejectedValue(new ApiFailure("unavailable"));
+  await user.click(refreshButton());
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  await waitForListIdle();
+  await user.click(screen.getByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
+  });
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {

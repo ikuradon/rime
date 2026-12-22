@@ -1023,6 +1023,7 @@ PC（1280×800）、幅の境目（40rem の前後）と高さの境目（30rem 
   R1c）、`devices-sas-bfcache-build.spec.ts`、`devices-sas-leave-build.spec.ts`。S5a の基準の二つ
   （`sas-baseline.integration.spec.ts`・`devices-sas-regression.spec.ts`）は、「S5 で変わる」行の操作の経路と文のほかは
   変えずに通し、変えた行の S5a の値を残して数が以下であることを比べる。
+  画面の側の基準（`devices-sas-regression.spec.ts`）は、S5 の終了後に削除した（t503）。
 
 **UI-S6 のゲート（HIGH_RISK）。** 実装の計画（計画レビューの対象）は [ui-s6-plan.md](ui-s6-plan.md)。
 

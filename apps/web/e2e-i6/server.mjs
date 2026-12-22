@@ -141,6 +141,8 @@ export async function startServer(protocol) {
       RIME_RELAY_URL: relayUrl,
       ...(protocol === "default" ? {} : { RIME_JOB_PROTOCOL: protocol }),
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: join(tls, "cert.der"),
+      // Lets the server dial a loopback relay named by a nostrconnect:// URI.
+      RIME_RELAY_DEV_LOOPBACK_CA_FILE: join(tls, "cert.der"),
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "open",
       RUST_LOG: "rime_server=info",

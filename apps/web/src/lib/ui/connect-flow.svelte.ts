@@ -15,7 +15,6 @@ import { SvelteSet } from "svelte/reactivity";
 import { current } from "../signer/ledger.ts";
 import { connectSecretTag } from "../signer/connect-tag.ts";
 import type { Permissions } from "../policy/index.ts";
-import { sharedOutboundEnabled } from "../signer/outbound.ts";
 import type {
   OutboundStatus,
   ReviewedConnection,
@@ -47,8 +46,6 @@ export interface ConnectSigner {
 export interface ConnectEnv {
   /** 共有（API 版 2）のアカウント。 */
   shared(account: Account): boolean;
-  /** 版 2 の QR・貼り付けでの接続が、このビルドで使える。 */
-  outboundEnabled(): boolean;
   signer(account: Account): ConnectSigner;
   /** シートの中で出した承認（4.5）が終わったあと、確かめた権限ログから何が起きたかを読む。 */
   inlineResult?(
@@ -61,7 +58,6 @@ export interface ConnectEnv {
 
 const pageEnv: ConnectEnv = {
   shared: (account) => account.api.protocol === 2,
-  outboundEnabled: () => sharedOutboundEnabled,
   signer: (account) => pageSigner(account),
   inlineResult: async (account, outcome, bound, secret) =>
     connectResult(await current(account.log), outcome, bound, secret),
@@ -170,9 +166,8 @@ export class ConnectFlow {
   template = $state<PermissionTemplate>("minimal");
 
   readonly shared = $derived(app.account !== undefined && connectEnv().shared(app.account));
-  readonly outboundEnabled = $derived(connectEnv().outboundEnabled());
   readonly outbound = $derived(
-    this.shared && this.outboundEnabled && app.account !== undefined
+    this.shared && app.account !== undefined
       ? connectEnv().signer(app.account).sharedOutbound
       : undefined,
   );

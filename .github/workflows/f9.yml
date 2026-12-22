@@ -1,0 +1,77 @@
+# The F9 log repair journey in product Chromium. It takes about 15 minutes, so a PR or a push to
+# main runs it only when it touches log repair (scripts/f9-affected.sh); it also runs nightly and by
+# hand. It is not a required check, so a skipped run never leaves a PR waiting.
+name: F9
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit cancels the older run of the same PR only. A push to main must not cancel the run of
+# an earlier push that touched log repair.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: F9 changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      f9: ${{ steps.paths.outputs.f9 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Decide whether log repair is touched
+        id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ -z "$BASE" ]]; then
+            echo "f9=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "f9=$(bash scripts/f9-affected.sh "$BASE" "$HEAD")" >>"$GITHUB_OUTPUT"
+          fi
+
+  f9-rb:
+    name: F9 recovery integration (product Chromium and WASM)
+    needs: changes
+    if: needs.changes.outputs.f9 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: true
+      - name: Add wasm32 target
+        run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: f9-rb
+          cache-bin: true
+      - run: just install
+      - run: pnpm --filter @rime/web exec playwright install --with-deps chromium
+      # The repair specs under apps/web/src run once, in the CI workflow's web test step.
+      - name: Run the F9 browser journey
+        run: just test-f9-rb
+      - name: Retain F9 stage log and step trace
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: f9-recovery-failure
+          path: |
+            target/f9-rb/diagnostics/stages.jsonl
+            target/f9-rb/diagnostics/step-trace.jsonl
+            target/f9-rb/diagnostics/registration.jsonl

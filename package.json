@@ -4,7 +4,8 @@
   "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "scripts": {
-    "check": "vp check && eslint && prettier --check \"apps/**/*.svelte\" && vp run --filter './apps/*' --filter './packages/*' check && vp run --filter './apps/*' --filter './packages/*' test",
+    "check:static": "vp check && eslint && prettier --check \"apps/**/*.svelte\" && vp run --filter './apps/*' --filter './packages/*' check",
+    "check": "pnpm run check:static && vp run --filter './apps/*' --filter './packages/*' test",
     "fix": "vp check --fix && eslint --fix && prettier --write \"apps/**/*.svelte\"",
     "build": "vp run --filter './apps/*' build"
   },

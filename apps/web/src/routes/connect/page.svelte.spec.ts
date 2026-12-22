@@ -17,14 +17,7 @@ const mocks = vi.hoisted(() => ({
       >(),
   },
 }));
-const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2, outbound: false }));
-
-vi.mock("../../lib/signer/outbound.ts", async (original) => ({
-  ...(await original()),
-  get sharedOutboundEnabled() {
-    return protocol.outbound;
-  },
-}));
+const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
 
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
@@ -67,7 +60,6 @@ const legacyMethods = (call: number) => mocks.connectOutbound.mock.calls[call]?.
 
 beforeEach(() => {
   protocol.value = 1;
-  protocol.outbound = false;
   mocks.sharedOutbound.list.mockResolvedValue([]);
   camera = fakeCamera();
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
@@ -78,7 +70,6 @@ test.each([
   ["scan", scan],
 ])("an enabled v2 %s starts once after an explicit approval", async (_input, open) => {
   protocol.value = 2;
-  protocol.outbound = true;
   mocks.sharedOutbound.check.mockResolvedValue({ kind: "missing" });
   mocks.sharedOutbound.connect.mockResolvedValue({ kind: "checking", deadline: 220 });
   render(Page);
@@ -99,7 +90,6 @@ test.each([
 
 test("an enabled v2 connection with confirmed different rules asks the user to update", async () => {
   protocol.value = 2;
-  protocol.outbound = true;
   mocks.sharedOutbound.check.mockResolvedValue({ kind: "missing" });
   mocks.sharedOutbound.connect.mockRejectedValueOnce(new SyncRulesMismatch());
   render(Page);
@@ -118,7 +108,6 @@ test("an enabled v2 connection with confirmed different rules asks the user to u
 
 test("an expired attempt needs an authenticated current state and another approval", async () => {
   protocol.value = 2;
-  protocol.outbound = true;
   mocks.sharedOutbound.check.mockResolvedValue({ kind: "unknown", deadline: 199 });
   mocks.sharedOutbound.review.mockRejectedValueOnce(new Error("unavailable"));
   const review: ReviewedConnection = {
@@ -152,11 +141,15 @@ test.each([
     /接続の応答を確認しました/u,
   ],
   ["released", { kind: "released" }, /この接続の試行は終了しました/u],
+  [
+    "released because no Relay can be used",
+    { kind: "released", reason: "relays" },
+    /Relay のどれも、このサーバーから使えません/u,
+  ],
 ] satisfies [string, OutboundStatus, RegExp][])(
   "explicit outcome check updates the expired attempt to %s",
   async (_kind, settled, text) => {
     protocol.value = 2;
-    protocol.outbound = true;
     const client = "e".repeat(64);
     mocks.sharedOutbound.check.mockResolvedValue({ kind: "unknown", deadline: 199 });
     render(Page);
@@ -470,21 +463,5 @@ test("やめる discards the confirmation without connecting", async () => {
   await openByPaste(withPerms("a"));
   await user.click(await screen.findByRole("button", { name: "やめる" }));
   expect(screen.queryByRole("button", { name: /^つなぐ/u })).toBeNull();
-  expect(mocks.connectOutbound).not.toHaveBeenCalled();
-});
-
-// ───── 共有（API 版 2）: QR・貼り付けでの接続はまだ使えない（L68、I3b-2s） ─────
-
-test("shared (API 2): no outbound connect is offered; the bunker URI is suggested instead", () => {
-  protocol.value = 2;
-  render(Page);
-  const note = screen.getByTestId("outbound-unavailable");
-  expect(note.textContent).toContain("この版では、QR・貼り付けでの接続はまだ使えません");
-  expect(note.textContent).toContain("bunker URI");
-  expect(screen.queryByLabelText("nostrconnect://")).toBeNull();
-  expect(screen.queryByRole("button", { name: "QR を読み取る" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "内容を確かめる" })).toBeNull();
-  expect(screen.queryByRole("button", { name: /^つなぐ/u })).toBeNull();
-  expect(screen.getByRole("button", { name: "bunker URI を作る" })).toBeTruthy();
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
 });

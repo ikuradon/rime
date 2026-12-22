@@ -46,10 +46,7 @@ import { readNostrConnect } from "../../../apps/web/src/lib/ui/permissions.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
-const legacyReader = vi.hoisted(() => {
-  vi.stubEnv("VITE_RIME_SHARED_OUTBOUND", "1");
-  return { enabled: false };
-});
+const legacyReader = vi.hoisted(() => ({ enabled: false }));
 
 vi.mock("../../../apps/web/src/lib/sync/decision-wire.ts", async (load) => {
   const wire = await load<typeof DecisionWire>();
@@ -759,9 +756,10 @@ test.skipIf(!e2eEnabled)(
         const unreachable = new URL(writer.uri);
         unreachable.searchParams.set("relay", "wss://127.0.0.1:1/relay");
         writer.fault("success");
-        expect((await journal.connect(unreachable.toString(), "minimal", review)).kind).toBe(
-          "released",
-        );
+        expect(await journal.connect(unreachable.toString(), "minimal", review)).toEqual({
+          kind: "released",
+          reason: "relays",
+        });
         const second = writer.job();
         expect(second.job_id === first.job_id).toBe(false);
         expect(writer.trace.filter((step) => step === "prepare_relays")).toHaveLength(2);
