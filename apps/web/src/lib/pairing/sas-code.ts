@@ -8,6 +8,7 @@ const SID_BYTES = 16;
 const DOMAIN = new TextEncoder().encode("rime/sas/code/v1");
 const ZERO_SID = "00".repeat(SID_BYTES);
 const NON_DIGIT = /[^0-9]/u;
+const EIGHT_DIGITS = /^[0-9]{8}$/u;
 const SEPARATORS = /[ \u3000\t\n\r\u002D\u2010\u2212\uFF0D\u30FC]/gu;
 const FULLWIDTH = /[０-９ａ-ｆＡ-Ｆ]/gu;
 
@@ -41,7 +42,9 @@ export function normalizeSasCode(
       ? { kind: "invalid", reason: "zero_sid" }
       : { kind: "legacy", sid: value };
   }
-  if (legacyEntry && value.length < SID_BYTES * 2) return { kind: "legacy-partial", sid: value };
+  // A field that takes both forms: exactly eight digits are the whole short code, anything else goes on to 32.
+  if (legacyEntry && value.length < SID_BYTES * 2 && !EIGHT_DIGITS.test(value))
+    return { kind: "legacy-partial", sid: value };
   if (NON_DIGIT.test(value)) return { kind: "invalid", reason: "digits_only" };
   if (value.length > CODE_LENGTH) return { kind: "invalid", reason: "too_many_digits" };
   return { kind: value.length === CODE_LENGTH ? "code" : "partial", digits: value };

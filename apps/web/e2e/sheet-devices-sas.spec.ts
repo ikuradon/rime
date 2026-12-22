@@ -69,7 +69,7 @@ async function openAdd(page: Page): Promise<void> {
 
 async function startSas(page: Page): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill(SID.toUpperCase());
+  await sheet.getByLabel("照合コード（32 桁の英数字）").fill(SID.toUpperCase());
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toBeVisible();
   return sheet;
@@ -181,7 +181,7 @@ for (const [label, device] of [
         sheet.getByText("10 分が過ぎました。最初からやり直してください。"),
       ).toBeVisible();
       await sheet.getByRole("button", { name: "照合画面を閉じる" }).click();
-      await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toBeVisible();
+      await expect(sheet.getByLabel("照合コード（32 桁の英数字）")).toBeVisible();
 
       sheet = await startSas(page);
       await devicesHook(page, "sasCompare");
@@ -193,7 +193,7 @@ for (const [label, device] of [
       await expect(sheet).toHaveCount(0);
       // 閉じたら最初の段階に戻す（照合の画面も照合コードも残さない）。
       await openAdd(page);
-      await expect(addSheet(page).getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
+      await expect(addSheet(page).getByLabel("照合コード（32 桁の英数字）")).toHaveValue("");
     });
   });
 }

@@ -199,7 +199,7 @@ test("R3: 失敗の終端の後、後片付けの保留中は「照合画面を�
   ).toHaveCount(0);
   const again = await openAdd(page);
   await expect(again.getByText(TEXT.waitStopping)).toBeVisible();
-  await again.getByLabel("照合コード（8 桁の数字）").fill("34".repeat(16));
+  await again.getByLabel("照合コード（32 桁の英数字）").fill("34".repeat(16));
   await expect(again.getByRole("button", { name: "絵文字で照合する" })).toBeDisabled();
   await expect(again.getByRole("button", { name: "追加する", exact: true })).toBeDisabled();
   // 開始の関数の入口でも抑止する（ボタンの無効だけに頼らない）。
