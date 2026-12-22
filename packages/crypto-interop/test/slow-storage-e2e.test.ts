@@ -30,8 +30,12 @@ import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts"
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
-/** What every sync of the server's databases takes, in milliseconds. From 300 on a lease (10 s) runs out. */
+/** What every sync of the server's databases takes, in milliseconds. A lease (10 s) is enough for it. */
 const SYNC = 200;
+/** With this delay the first lease of a pressed approval runs out before the approval is carried out. */
+const LEASE_LOST_SYNC = 300;
+/** An automatic answer takes about 40 syncs. If it takes less time than this many, nothing was slowed. */
+const SLOWED_SYNCS = 20;
 /** How long an app waits for one answer. */
 const APP_WAIT = 30_000;
 /** An approval has 300 seconds. A pressed one must not need nearly that long. */
@@ -181,7 +185,9 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server with slow
     async () => {
       fixture.slowSync(SYNC);
       asked.length = 0;
-      expect(await sign(1)).toBeLessThan(APP_WAIT);
+      const waited = await sign(1);
+      expect(waited).toBeGreaterThan(SLOWED_SYNCS * SYNC);
+      expect(waited).toBeLessThan(APP_WAIT);
       expect(asked).toEqual([]);
     },
     PRESSED + 10_000,
@@ -192,9 +198,9 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server with slow
     async () => {
       fixture.slowSync(0);
       asked.length = 0;
-      fromPress = SYNC;
+      fromPress = LEASE_LOST_SYNC;
       await sign(0);
-      // The device that saved the press is woken again, but never asks twice.
+      // The first lease runs out. Only the repeated push wakes the device again, and it never asks twice.
       expect(asked).toEqual(["sign_event"]);
     },
     PRESSED + 10_000,
