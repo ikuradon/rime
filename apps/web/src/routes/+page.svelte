@@ -11,6 +11,8 @@
   import ConnectPanel from "../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../lib/ui/components/ConnectResults.svelte";
   import { createConnectFlow } from "../lib/ui/connect-flow.svelte.ts";
+  import DeviceRevoked from "../lib/ui/components/DeviceRevoked.svelte";
+  import RecoveryReminder from "../lib/ui/components/RecoveryReminder.svelte";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
   import { countKits, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
@@ -101,13 +103,9 @@
       <a class="button" href={resolve("/register")}>登録を続ける</a>
     </div>
   {:else if app.phase === "revoked"}
-    <p class="error" role="alert">
-      この端末は失効されています。署名はできません。引き続き使うには、別の端末から追加し直してもらってください。
-    </p>
-    <div class="actions">
-      <a class="button secondary" href={resolve("/join")}>追加し直してもらう</a>
-    </div>
+    <DeviceRevoked />
   {:else if app.phase === "ready"}
+    <RecoveryReminder />
     {#if app.persistent === false}
       <p class="warning" role="alert">
         <span class="note-title">保存データの保護が許可されていません</span>

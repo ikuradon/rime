@@ -46,7 +46,7 @@ test("a 409 on N's signer save retains the user pair and publishes in the same r
     let roundBeforeRetry;
     const replies = await watchSaves(kit, (previous) => {
       if (previous === 1) {
-        const recipient = db.devices().find(({ name }) => name === "Recovered browser");
+        const recipient = db.devices().find(({ name }) => name === "復旧したブラウザ");
         user = { key: recipient.key, pairs: fixture.activePairs(recipient.key) };
         fixture.expireKit(spare, Math.floor(Date.now() / 1000) - 1);
       }
@@ -88,7 +88,7 @@ test("the third activation conflict cancels the round and the same browser can r
     await status(kit, CANCELLED);
     await status(old, "このブラウザでの登録の手続きは片付けました。");
     expect(replies).toEqual([200, 409, 409, 409]);
-    const previous = db.devices().find(({ name }) => name === "Recovered browser");
+    const previous = db.devices().find(({ name }) => name === "復旧したブラウザ");
     expect(previous.state).toBe("revoked");
     expect(fixture.activePairs(previous.key)).toEqual([]);
     expect(fixture.publications()).toEqual([]);
@@ -111,7 +111,7 @@ test("the third activation conflict cancels the round and the same browser can r
     expect(replies).toEqual([200, 409, 409, 409, 200, 200]);
     const active = db
       .devices()
-      .find(({ name, state }) => name === "Recovered browser" && state === "active");
+      .find(({ name, state }) => name === "復旧したブラウザ" && state === "active");
     expect(active.key).not.toBe(previous.key);
     expect(fixture.publications()).toEqual([{ id: nextRound.id, seq: head + 1 }]);
   } finally {

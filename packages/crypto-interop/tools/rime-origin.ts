@@ -15,6 +15,7 @@ import { stat } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
+  type IncomingHttpHeaders,
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
@@ -183,7 +184,12 @@ export function serveRimeOrigin(
   config: { listen: string; upstream: string; root: string },
   observe?: {
     hold(method: string | undefined, path: string): boolean;
-    response(method: string | undefined, path: string, status: number): void;
+    response(
+      method: string | undefined,
+      path: string,
+      status: number,
+      headers: IncomingHttpHeaders,
+    ): void;
   },
 ) {
   const listen = loopback(hostPort(config.listen, "--listen"), "--listen");
@@ -198,7 +204,7 @@ export function serveRimeOrigin(
     if (proxied(path)) {
       if (observe?.hold(request.method, path) === true) return;
       relayHttp(request, response, upstream, (status) => {
-        observe?.response(request.method, path, status);
+        observe?.response(request.method, path, status, request.headers);
       });
       return;
     }

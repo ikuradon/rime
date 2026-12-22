@@ -98,7 +98,7 @@ test("the initiating kit reopened during its held round shows the L129 hold and 
       expect(
         db
           .devices()
-          .filter(({ name }) => name === "Recovered browser")
+          .filter(({ name }) => name === "復旧したブラウザ")
           .map(({ state }) => state),
       ).toEqual(["revoked"]);
     });
@@ -167,7 +167,7 @@ test("the initiating kit's open tab confirms its held round before cancelling an
         expect(
           db
             .devices()
-            .filter(({ name }) => name === "Recovered browser")
+            .filter(({ name }) => name === "復旧したブラウザ")
             .map(({ state }) => state),
         ).toEqual(["revoked"]);
       },

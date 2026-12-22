@@ -27,12 +27,12 @@ const KIT = "キット 1";
 const KIT_PREFIX = "2".repeat(16);
 const SELF = "試しの端末";
 const SELF_PREFIX = "1".repeat(16);
-const KIT_TEXT = "このキットを失効します。72 時間の猶予のあとに効きます。よろしいですか？";
-const SELF_TEXT =
-  "この端末自身を失効します。このブラウザでは署名できなくなります。よろしいですか？";
+const ADDED = new Date(1_790_000_000_000).toLocaleString("ja-JP");
+const KIT_TEXT = `「${KIT}」（復旧キット・追加 ${ADDED}・鍵 22222222…）を失効します。72 時間の猶予のあとに効きます。よろしいですか？`;
+const SELF_TEXT = `この端末自身（「${SELF}」・ブラウザ・追加 ${ADDED}・鍵 11111111…）を失効します。このブラウザでは署名できなくなります。よろしいですか？`;
 const SENDING = "送っています…";
 const KIT_REVOKED =
-  "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。";
+  /^キットを失効する手続きを始めました。\d{4}\/\d+\/\d+ [\d:]+ に効きます。それまでは取り消せます。$/u;
 
 function row(page: Page, name: string): Locator {
   return page.getByRole("main").getByRole("button", { name: new RegExp(`^${name}`, "u") });
@@ -112,7 +112,7 @@ for (const [label, device] of [
       await expect(page.getByRole("heading", { level: 1, name: "設定" })).toBeVisible();
     });
 
-    test("失効の確かめは今の文。送信中は五つの手段のどれでも閉じず「送っています…」。結果はシート、閉じたら一覧の上", async ({
+    test("失効の確かめは端末を名指しする。送信中は五つの手段のどれでも閉じず「送っています…」。結果はシート、閉じたら一覧の上", async ({
       page,
     }) => {
       await start(page);
@@ -254,7 +254,12 @@ for (const [label, device] of [
       // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
       await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
       await devicesHook(page, "finishRevoke");
-      await expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeVisible();
+      await expect(sheet.getByText(SENDING)).toHaveCount(0);
+      // 猶予の間は「失効する」を出さない。取り消してから、もう一度確かめを開く。
+      await sheet.getByRole("button", { name: "失効を取り消す" }).click();
+      await expect.poll(async () => (await devicesLog(page)).cancelCalls).toBeGreaterThan(0);
+      await devicesHook(page, "finishRevoke");
+      await expect(sheet.getByText("キットの失効を取り消しました。")).toBeVisible();
       await expect(sheet.getByText(SENDING)).toHaveCount(0);
       const revoke = sheet.getByRole("button", { name: "失効する" });
       await revoke.click();
@@ -264,7 +269,7 @@ for (const [label, device] of [
       await expect(revoke).toBeFocused();
     });
 
-    test("この端末の失効の確かめは今の文。窓を出している間に対象の状態が変わったら、選び直してもらう", async ({
+    test("この端末の失効の確かめは端末を名指しする。窓を出している間に対象の状態が変わったら、選び直してもらう", async ({
       page,
     }) => {
       await start(page);
@@ -347,7 +352,7 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     await harnessCall(page, "revoke");
     await expect(page.locator("dialog.sheet")).toHaveCount(0);
     await expect(page).toHaveURL(/\/devices$/u);
-    await expect(page.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
+    await expect(page.getByText(/^この端末は失効されています。/u)).toBeVisible();
     await expectNoBodyLock(page);
     expect(await page.evaluate(() => history.length)).toBe(before + 1);
     await page.goBack();
@@ -364,8 +369,8 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     // 終わってガードが外れ、シートが閉じる。送信が始まった（作り物の返答を待っている）のを見てから起こす。
     await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
     await harnessCall(page, "revoke");
-    // 失効が画面に届いた（一覧の上は「登録済みの端末でだけ使えます。」）後も、ガード中のシートは閉じない。
-    await expect(page.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
+    // 失効が画面に届いた（一覧の上は「この端末は失効されています。…」）後も、ガード中のシートは閉じない。
+    await expect(page.getByText(/^この端末は失効されています。/u)).toBeVisible();
     await expect(sheet).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
     await devicesHook(page, "finishRevoke");
