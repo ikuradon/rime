@@ -148,6 +148,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "94103ad03b2af816c91a2d600f20684a4a89b4f6daed1b42fd2952c98837fff7",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t507: 範囲と期限のある bunker URI の secret。平文の版 2 から、issue_secret に任意の permissionsV2 と expiresAt（両方そろうときだけ）を足し、記録 cancel_secret を足した。畳み込みは、範囲のある secret を最後の一つだけ持ち、消費を選んだ範囲の中の connect だけに許し、期限（発行の時刻から 600 秒まで）を過ぎた記録を見たら消す。平文の版 3 からのチェックポイントは、任意の欄 bunker に未使用の一つを持ち越す。これまで有効だった記録（範囲の無い issue_secret を含む）とチェックポイントの受理・拒否・畳み込みの結果は変えない。新しい形の記録は、この項目より前の規則の読み手では update_required か不正として止まる（まだ何も公開していないので移行は無い）。ヘッダ・署名・暗号・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、core・WASM・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験、sync/bunker.spec.ts。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

@@ -1,0 +1,121 @@
+<script lang="ts">
+  // bunker URI（版 2。docs/ui-sheets.md 4.5）: 許す範囲を選ぶ → 作る → 貼り付けたアプリが確認なしでつながる。
+  import { resolve } from "$app/paths";
+  import { bunkerMinutes, remainingText } from "../bunker-status.ts";
+  import { clientUrl } from "../client-link.ts";
+  import { NO_META } from "../client-meta.ts";
+  import { templateCards } from "../confirm-view.ts";
+  import type { ConnectFlow } from "../connect-flow.svelte.ts";
+  import { scopeText } from "../scope-text.ts";
+  import CopyBox from "./CopyBox.svelte";
+  import TemplateChoice from "./TemplateChoice.svelte";
+  import UnverifiedClient from "./UnverifiedClient.svelte";
+
+  let {
+    flow,
+    onClient,
+  }: {
+    flow: ConnectFlow;
+    /** つながったアプリの詳細を、ページを移らずに出す（接続アプリの一覧の上のシート）。 */
+    onClient?: (client: string) => void;
+  } = $props();
+
+  const issued = $derived(flow.bunkerIssued);
+  const status = $derived(issued?.status);
+  const cards = templateCards(null);
+  const chosen = $derived(cards.find((card) => card.id === flow.bunkerTemplate));
+  const granted = $derived(cards.find((card) => card.id === issued?.template));
+
+  $effect(() => flow.watchBunker());
+</script>
+
+{#if flow.bunker !== ""}
+  <CopyBox label="bunker URI" value={flow.bunker} />
+  <p>Nostr クライアントの「リモート署名器でログイン」に貼り付けてください。</p>
+  <p data-testid="bunker-scope">
+    <b>この URI で許す範囲: {granted?.label}</b><br />{granted?.grants}
+  </p>
+  <p class="warning">
+    期限までにこの URI を見た人は、確認なしで、この範囲でつなげます。人に見せたり、公開の場に
+    貼ったりしないでください。
+  </p>
+  <p role="status" data-testid="bunker-status">
+    アプリの接続を待っています{#if status?.kind === "waiting"}（{remainingText(
+        status.remaining,
+      )}）{/if}。
+  </p>
+  <p class="muted">
+    シートを閉じても、URI は期限まで使えますが、もう表示しません。使わないときは取り消してください。
+  </p>
+  <div class="actions">
+    <button
+      type="button"
+      class="secondary"
+      disabled={flow.busy}
+      onclick={() => {
+        void flow.cancelBunker();
+      }}
+    >
+      この URI を取り消す
+    </button>
+  </div>
+{:else}
+  {#if status !== undefined}
+    <div role="status" data-testid="bunker-status">
+      {#if status.kind === "connecting"}
+        <p class="notice">アプリがこの URI を使いました。接続を確かめています…</p>
+      {:else if status.kind === "connected"}
+        {@const { client, display, permissions } = status.pairing}
+        <div class="success">
+          <p>アプリがつながりました。アプリの名前とサイトは自己申告です。</p>
+          <UnverifiedClient meta={display?.clientMetadata ?? NO_META} {client} />
+          <p>{scopeText(permissions)}</p>
+          <p>
+            <a
+              href={resolve(clientUrl(client))}
+              onclick={(event) => {
+                if (onClient === undefined) return;
+                event.preventDefault();
+                onClient(client);
+              }}
+            >
+              許可を見る・切断する
+            </a>
+          </p>
+        </div>
+      {:else if status.kind === "expired"}
+        <p class="notice">この URI は期限が切れました。使うときは、作り直してください。</p>
+      {:else if flow.bunkerCancelled}
+        <p class="notice">この URI を取り消しました。</p>
+      {:else}
+        <p class="notice">
+          この URI はもう使えません。つないだアプリは「接続アプリ」で確かめられます。
+        </p>
+      {/if}
+    </div>
+  {/if}
+  <p class="muted">
+    先に、アプリに許す範囲を選びます。作った URI は {bunkerMinutes} 分だけ、一つのアプリに一回だけ使えます。
+    貼り付けたアプリは、確認なしでこの範囲でつながります。新しく作ると、前の URI は使えなくなります。
+  </p>
+  <TemplateChoice
+    requested={null}
+    showClaims={false}
+    name="bunker-template"
+    legend="bunker URI で許す範囲を選ぶ"
+    bind:template={flow.bunkerTemplate}
+  />
+  <div class="actions stack">
+    <button
+      type="button"
+      class="two"
+      disabled={flow.busy || flow.bunkerPending}
+      onclick={() => {
+        void flow.makeBunker();
+      }}
+    >
+      <span>bunker URI を作る（{chosen?.label}）</span>
+      <small>{chosen?.grants}</small>
+    </button>
+  </div>
+{/if}

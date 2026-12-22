@@ -13,6 +13,7 @@ import type { CurrentDeviceRef } from "../storage/current-device.ts";
 import type { DbSource } from "../storage/db.ts";
 import type { JobWriter } from "../storage/job-writer.ts";
 import { firstReadLog, readLatest, sameHead, type Reader } from "./read.ts";
+import { bunkerDeadline } from "./bunker.ts";
 import { confirmSharedGrant, reconcileAtHead } from "./reconcile.ts";
 import { rotate } from "./rotate.ts";
 import {
@@ -31,9 +32,11 @@ import type {
   IssueSecretResult,
   LogDecision,
   LogRecord,
+  Pairing,
   PermissionLog,
   PermissionLogDiagnostic,
   PermissionSnapshot,
+  PermissionsV2,
   RotateResult,
   VerifiedSuccessor,
 } from "./types.ts";
@@ -51,6 +54,58 @@ function successorIn(row: LocalLog, after: SyncHead): VerifiedSuccessor | undefi
   return entry.kind === "record"
     ? { kind: "record", seq: after.seq + 1, record: structuredClone(entry.record) }
     : { kind: "checkpoint", seq: after.seq + 1 };
+}
+
+/**
+ * bunker URI を使った接続。secret から引けるのは、使った記録を手元に持つ間だけ（チェックポイントは使用済みの secret を
+ * 持ち越さない）。
+ */
+function pairingIn(row: LocalLog, by: { secret: string } | { jobId: string }): Pairing | undefined {
+  const { state } = row;
+  let jobId = "jobId" in by ? by.jobId : undefined;
+  if ("secret" in by)
+    for (const entry of row.entries.values())
+      if (
+        entry.kind === "record" &&
+        entry.record.kind === "decision" &&
+        entry.record.consumeSecret === by.secret
+      )
+        jobId = entry.record.jobId;
+  if (state === undefined || jobId === undefined) return undefined;
+  const request = [...state.requests.values()].find(
+    ({ consumedSecret, original }) => consumedSecret === true && original.jobId === jobId,
+  );
+  const effect = request?.original.effect;
+  if (request === undefined || effect?.kind !== "connect" || !("permissionsV2" in effect))
+    return undefined;
+  const { client } = request.original;
+  const history =
+    row.history?.get(jobId) ??
+    [...(state.shared?.historyCandidates.values() ?? [])].find(
+      ({ record }) => record.jobId === jobId,
+    );
+  const entry = state.clients.get(client);
+  return {
+    client,
+    jobId,
+    permissions: effect.permissionsV2,
+    ...(history === undefined ? {} : { display: history.record.display }),
+    state: state.pending.has(jobId)
+      ? "pending"
+      : entry?.connected === true && entry.connectionSeq === request.originSeq
+        ? "connected"
+        : "ended",
+  };
+}
+
+function bunkerView(
+  row: LocalLog,
+  { bunker }: NonNullable<LocalLog["state"]>,
+): Pick<PermissionSnapshot, "bunker" | "pairing"> {
+  return {
+    ...(bunker === undefined ? {} : { bunker: structuredClone(bunker) }),
+    pairing: (by) => structuredClone(pairingIn(row, by)),
+  };
 }
 
 /** 共有の状態の写しに、検証済みの確定の履歴を足す（版 2）。 */
@@ -128,6 +183,7 @@ class DevicePermissionLog implements PermissionLog {
         clients: clientView(state, this.options.api.protocol === 2),
         pending: structuredClone(state.pending),
         secrets: new Set(state.secrets),
+        ...bunkerView(row, state),
         ...(this.checkWritable(row) ? {} : { writeBlocked: "update_required" as const }),
         permissionsV2(client) {
           const policy = state.clients.get(client);
@@ -247,11 +303,29 @@ class DevicePermissionLog implements PermissionLog {
     }
   }
 
-  async issueBunkerSecret(after: PermissionSnapshot): Promise<IssueSecretResult> {
+  async issueBunkerSecret(
+    after: PermissionSnapshot,
+    scope?: PermissionsV2,
+  ): Promise<IssueSecretResult> {
     try {
-      const secret = this.options.wasm.newCandidate();
-      const reply = await this.append(after, { kind: "issue_secret", secret });
+      const { api, wasm } = this.options;
+      requireRequest((scope !== undefined) === (api.protocol === 2), "decision");
+      const secret = wasm.newCandidate();
+      const reply = await this.append(after, {
+        kind: "issue_secret",
+        secret,
+        ...(scope === undefined ? {} : { permissionsV2: scope, expiresAt: bunkerDeadline(api) }),
+      });
       return reply.result === "appended" ? { ...reply, secret } : reply;
+    } catch (error) {
+      return this.writeFailure(error);
+    }
+  }
+
+  async cancelBunkerSecret(after: PermissionSnapshot, secret: string): Promise<AppendResult> {
+    try {
+      requireRequest(this.options.api.protocol === 2, "decision");
+      return await this.append(after, { kind: "cancel_secret", secret });
     } catch (error) {
       return this.writeFailure(error);
     }

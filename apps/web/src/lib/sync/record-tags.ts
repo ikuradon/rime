@@ -6,12 +6,8 @@ import type { EpochKeys } from "./wasm.ts";
 
 export function recordTags(keys: EpochKeys, record: LogRecord): string[] {
   switch (record.kind) {
-    case "decision": {
-      const tags = [keys.requestTag(record.client, record.requestId)];
-      if (record.consumeSecret !== undefined)
-        tags.push(keys.secretTag(encodeSecret(record.consumeSecret)));
-      return tags;
-    }
+    case "decision":
+      return decisionTags(keys, record);
     case "retry":
       return [keys.retryTag(record.previousJobId)];
     case "confirm":
@@ -28,6 +24,8 @@ export function recordTags(keys: EpochKeys, record: LogRecord): string[] {
         : [keys.uniqueTag("restrict", [encodeSecret(record.operationId)])];
     case "issue_secret":
       return [keys.uniqueTag("issue", [encodeSecret(record.secret)])];
+    case "cancel_secret":
+      return [keys.secretTag(encodeSecret(record.secret))];
     case "approval_pending":
     case "approval_choice":
     case "approval_once":
@@ -53,6 +51,15 @@ export function recordTags(keys: EpochKeys, record: LogRecord): string[] {
     default:
       throw new Error("unknown log record");
   }
+}
+
+function decisionTags(
+  keys: EpochKeys,
+  { client, requestId, consumeSecret }: Extract<LogRecord, { kind: "decision" }>,
+): string[] {
+  const tags = [keys.requestTag(client, requestId)];
+  if (consumeSecret !== undefined) tags.push(keys.secretTag(encodeSecret(consumeSecret)));
+  return tags;
 }
 
 export function carriedApprovalIndex(keys: EpochKeys, state: State): Map<string, LogRecord> {

@@ -182,7 +182,6 @@ test("only the page's interactive call sites use the wrapper, never a Writer-own
     "lib/storage/diagnostics.ts",
     // The page's decision guard probe (t443): a tiny diagnostics write, no Writer.
     "lib/storage/main-db-probe.ts",
-    "lib/ui/components/ConnectApproval.svelte",
     "lib/ui/components/SharedConfirmation.svelte",
     "lib/ui/shared-choice.ts",
     "lib/ui/shared-navigation.ts",

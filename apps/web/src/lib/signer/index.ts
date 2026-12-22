@@ -4,7 +4,9 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
 import type { CurrentDeviceRef, DbSource, JobWriter } from "../storage/index.ts";
 import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
+import type { PermissionsV2 } from "../sync/types.ts";
 import { ask } from "./approval.ts";
+import { cancelBunkerUri, createBunkerUri } from "./bunker-uri.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
 import { Jobs, consistentClaim, counter, hex32, isApiError } from "./jobs.ts";
 import {
@@ -63,15 +65,10 @@ export type PushResult =
       display?: ApprovalDisplay;
       automatic?: boolean;
       client?: string;
+      /** What a new connection by bunker URI was granted. */
+      paired?: PermissionsV2;
     }
-  | { kind: "released" | "ignored" | "handled" | "deferred" }
-  | {
-      kind: "deferred";
-      /** The approval fence this job deferred with, when `connectTag` is set. */
-      fence: number;
-      /** Device-local tag of the deferred `connect` request's secret (`connectSecretTag`). */
-      connectTag: string;
-    };
+  | { kind: "released" | "ignored" | "handled" | "deferred" };
 
 type JobResult = PushResult & { kind: "completed" | "republished" | "released" | "ignored" };
 
@@ -267,22 +264,14 @@ export class Signer {
     throw new NoReply();
   }
 
-  async createBunkerUri(): Promise<string> {
-    const { api, log, signerKey } = this.options;
-    const { relay_url: relay } = await api.server();
-    const uri = new URL(`bunker://${signerKey}`);
-    uri.searchParams.append("relay", relay);
-    /* oxlint-disable eslint/no-await-in-loop */
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const reply = await log.issueBunkerSecret(await current(log));
-      if (reply.result === "appended") {
-        uri.searchParams.set("secret", reply.secret);
-        return uri.href;
-      }
-      if (reply.result !== "behind") break;
-    }
-    /* oxlint-enable eslint/no-await-in-loop */
-    throw new ApiFailure("unavailable");
+  /** `bunker-uri.ts`. */
+  createBunkerUri(scope?: PermissionsV2): Promise<string> {
+    return createBunkerUri(this.options, scope);
+  }
+
+  /** `bunker-uri.ts`. */
+  cancelBunkerUri(secret: string): Promise<void> {
+    return cancelBunkerUri(this.options.log, secret);
   }
 
   /** Starts an already user-approved, device-initiated connection. */

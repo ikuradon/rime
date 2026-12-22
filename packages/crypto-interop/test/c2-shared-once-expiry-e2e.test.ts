@@ -200,11 +200,6 @@ test.skipIf(!e2eEnabled)(
         const handled = worker.push(push);
         arrivals.set(push.job_id, { push, handled });
         await handled;
-        // Connect with the minimal template; every signature then waits for a decision.
-        const row = await mailbox.read(ids(push.job_id));
-        if (row?.display.method !== "connect") return;
-        await mailbox.submit(row, { action: "once", template: "minimal" }, api.now());
-        await worker.resume(account, push.job_id);
       });
       await delay(1100);
 
@@ -242,7 +237,8 @@ test.skipIf(!e2eEnabled)(
             db: d1.db,
             wasm: fixture.wasm,
             log: d1.log,
-          }).createBunkerUri(),
+            // The minimal scope: every signature waits for a decision.
+          }).createBunkerUri({ signKinds: [], crypto: [] }),
         ),
         "bunker pointer",
       );

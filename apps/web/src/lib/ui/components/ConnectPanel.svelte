@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- 接続のシートの部品。各段階の部品と、シートの中の承認（4.5）の import がある
+  // oxlint-disable import/max-dependencies -- 接続のシートの部品。各段階の部品の import がある
   // アプリをつなぐ（docs/ui-sheets.md 1 章、模型 a02・a03）: bunker URI を作る・nostrconnect:// を貼る・QR を読む →
   // テンプレート → つなぐ。`controller` を渡すとシート（`/?sheet=connect`・`/clients?sheet=connect`）で出す。
   // 「つなぐ」は今の画面と同じく、アプリの表示とテンプレートのカードの後に置く（読んでから選ぶ。下の帯に固定しない）。
@@ -8,7 +8,7 @@
   import { BUNKER_PENDING_NOTICE, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { SheetController } from "../sheet/controller.svelte.ts";
-  import ConnectApproval from "./ConnectApproval.svelte";
+  import BunkerUri from "./BunkerUri.svelte";
   import ConnectPreview from "./ConnectPreview.svelte";
   import ConnectResults from "./ConnectResults.svelte";
   import CopyBox from "./CopyBox.svelte";
@@ -20,11 +20,14 @@
     flow,
     controller,
     onList,
+    onClient,
   }: {
     flow: ConnectFlow;
     controller?: SheetController;
     /** 接続アプリの一覧の上のシート: 結果の文の「接続一覧」で、シートを閉じる（一覧へ移らない。差し戻し 1 の F3）。 */
     onList?: () => void;
+    /** 接続アプリの一覧の上のシート: つながったアプリの詳細のシートに替える。 */
+    onClient?: (client: string) => void;
   } = $props();
 
   const sessionText = {
@@ -67,25 +70,29 @@
 
     <section class="card">
       <h3>bunker URI を作る</h3>
-      <p class="muted">
-        Nostr クライアントの「リモート署名器でログイン」に貼り付けます。URI に含まれる secret
-        は一回しか使えません。 使い終わったら、必要なときに作り直してください。
-      </p>
-      <div class="actions">
-        <button
-          type="button"
-          onclick={() => {
-            void flow.makeBunker();
-          }}
-          disabled={flow.busy || flow.bunkerPending}
-        >
-          bunker URI を作る
-        </button>
-      </div>
+      {#if flow.shared}
+        <BunkerUri {flow} {...onClient === undefined ? {} : { onClient }} />
+      {:else}
+        <p class="muted">
+          Nostr クライアントの「リモート署名器でログイン」に貼り付けます。URI に含まれる secret
+          は一回しか使えません。 使い終わったら、必要なときに作り直してください。
+        </p>
+        <div class="actions">
+          <button
+            type="button"
+            onclick={() => {
+              void flow.makeBunker();
+            }}
+            disabled={flow.busy || flow.bunkerPending}
+          >
+            bunker URI を作る
+          </button>
+        </div>
+      {/if}
       {#if flow.bunkerPending && !flow.busy}
         <p class="notice" role="status" data-testid="bunker-pending">{BUNKER_PENDING_NOTICE}</p>
       {/if}
-      {#if flow.bunker !== ""}
+      {#if !flow.shared && flow.bunker !== ""}
         <CopyBox label="bunker URI" value={flow.bunker} />
         <p class="warning">この URI を人に見せたり、公開の場に貼ったりしないでください。</p>
         {#if controller !== undefined}
@@ -93,18 +100,6 @@
             閉じると、この URI はもう表示しません。使う前に閉じたときは、作り直してください。
           </p>
         {/if}
-      {/if}
-      <!-- 版 2 のシートだけ: この URI からの接続の要求を、ここで承認する（docs/ui-sheets.md 4.5）。 -->
-      {#if controller !== undefined && flow.bunkerBinding !== undefined}
-        {@const binding = flow.bunkerBinding}
-        {#key binding.tag}
-          <ConnectApproval
-            {flow}
-            account={binding.account}
-            secret={binding.secret}
-            tag={binding.tag}
-          />
-        {/key}
       {/if}
     </section>
 

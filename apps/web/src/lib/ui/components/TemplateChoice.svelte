@@ -14,6 +14,8 @@
     template = $bindable(),
     showClaims = true,
     legacy = false,
+    name = "template",
+    legend = "つなぐ範囲を選ぶ",
   }: {
     /** アプリの申告（`perms`）。無ければ null。 */
     requested: string | null | undefined;
@@ -22,6 +24,10 @@
     showClaims?: boolean;
     /** 従来の方式（版 1）。選んだ種類のほかは確認ではなく拒否になるので、説明を変える。 */
     legacy?: boolean;
+    /** ラジオの組の名前。同じ画面に二つ出すときに分ける。 */
+    name?: string;
+    /** ラジオの組の見出し（読み上げでの名前）。 */
+    legend?: string;
   } = $props();
 
   const claims = $derived(parsePermissionClaims(requested ?? null));
@@ -71,10 +77,10 @@
   {/if}
 {/if}
 <fieldset class="choices">
-  <legend>つなぐ範囲を選ぶ</legend>
+  <legend>{legend}</legend>
   {#each cards as card (card.id)}
     <label class="choice">
-      <input type="radio" name="template" value={card.id} bind:group={template} />
+      <input type="radio" {name} value={card.id} bind:group={template} />
       <span class="tx">
         <b>
           {card.label}

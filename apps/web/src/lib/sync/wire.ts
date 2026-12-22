@@ -1,7 +1,7 @@
 import { isRecord } from "../api/error.ts";
 import type { LogRecord } from "./types.ts";
 import { isDecision } from "./decision-wire.ts";
-import { hex, isApprovalRecord, only, u64 } from "./shared-wire.ts";
+import { hex, isApprovalRecord, isPermissionsV2, only, u64 } from "./shared-wire.ts";
 import { isPolicyRecord } from "./policy-record.ts";
 
 export { isDecision, isPermissions } from "./decision-wire.ts";
@@ -95,6 +95,7 @@ const recordKinds = {
   cancel: true,
   restrict: true,
   issue_secret: true,
+  cancel_secret: true,
   approve_session: true,
   confirm_session: true,
   cancel_session: true,
@@ -114,6 +115,22 @@ export function isLogRecord(x: unknown, version: LogVersion = 1): x is LogRecord
     (isRecord(x) &&
       (isApprovalRecord(x, version) ||
         (version === 3 && isPolicyRecord(x)) ||
-        (x["kind"] === "issue_secret" && only(x, "kind secret") && hex(x["secret"]))))
+        isIssueSecret(x, version) ||
+        (version >= 2 &&
+          x["kind"] === "cancel_secret" &&
+          only(x, "kind secret") &&
+          hex(x["secret"]))))
+  );
+}
+
+/** The scope and the deadline come together, and only from version 2. */
+function isIssueSecret(x: Record<string, unknown>, version: LogVersion): boolean {
+  if (x["kind"] !== "issue_secret" || !hex(x["secret"])) return false;
+  return (
+    only(x, "kind secret") ||
+    (version >= 2 &&
+      only(x, "kind secret permissionsV2 expiresAt") &&
+      isPermissionsV2(x["permissionsV2"]) &&
+      u64(x["expiresAt"]))
   );
 }

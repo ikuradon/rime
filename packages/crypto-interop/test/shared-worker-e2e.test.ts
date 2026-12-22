@@ -14,8 +14,9 @@ import type { ClientSessionList } from "../../api-types/src/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
-import { connectSecretTag } from "../../../apps/web/src/lib/signer/connect-tag.ts";
-import { connectResult } from "../../../apps/web/src/lib/ui/connect-approval.ts";
+import { shortKey } from "../../../apps/web/src/lib/ui/client-meta.ts";
+import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
+import type { PermissionsV2 } from "../../../apps/web/src/lib/sync/types.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
@@ -80,7 +81,6 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   let serverTimeUnavailable = false;
   let beforeComplete: (() => Promise<void>) | undefined;
   let completeStatus: number | undefined;
-  let approveConnects = false;
   // 署名器の段階の通知（観測用）。値を持たない段階名とジョブ ID だけ。
   const stages: [string, string][] = [];
   const stagesOf = (job: string) => stages.filter(([, id]) => id === job).map(([stage]) => stage);
@@ -273,14 +273,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     await fixture.push.subscribe(server.signed(d1.key), (value) => {
       const push = parsePushMessage(value);
       if (push?.type !== "job" || arrivals.has(push.job_id)) return Promise.resolve();
-      const operation = worker.push(push).then(async () => {
-        if (!approveConnects) return;
-        const row = await d1Box.read(approvalIds(push.job_id));
-        if (row?.display.method !== "connect") return;
-        if (!(await d1Box.submit(row, { action: "once", template: "minimal" }, pageApi.now())))
-          throw new Error("Missing connection approval");
-        return worker.resume(d1.account, push.job_id);
-      });
+      const operation = worker.push(push);
       arrivals.set(push.job_id, { push, operation });
       return operation;
     });
@@ -314,13 +307,36 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       await arrivals.get(job)?.operation;
       return job;
     };
-    const issueSecret = async () => {
-      const issued = await d1.log.issueBunkerSecret(await current(d1.log));
+    const issueSecret = async (chosen?: PermissionsV2) => {
+      const scope = chosen ?? { signKinds: [], crypto: [] };
+      const issued = await d1.log.issueBunkerSecret(await current(d1.log), scope);
       if (issued.result !== "appended") throw new Error("Missing bunker secret");
       return issued.secret;
     };
     const initialSecret = await issueSecret();
-    const job = await inbound("shared-connect", "connect", [signerKey, initialSecret]);
+    // The scope was chosen before the URI, so the connection waits for nothing.
+    const connectJob = await inbound("shared-connect", "connect", [signerKey, initialSecret]);
+    expect(await jobs.outcome(connectJob)).toMatchObject({
+      state: "completed",
+      session_applied: true,
+    });
+    const paired = await current(d1.log);
+    expect(paired.currentRequest(who, "shared-connect")?.original).toMatchObject({
+      jobId: connectJob,
+      effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
+    });
+    // The connect sheet reads this real snapshot, whose decision never carries the secret (docs/ui-sheets.md 4.5).
+    expect(paired.currentRequest(who, "shared-connect")?.original).not.toHaveProperty(
+      "consumeSecret",
+    );
+    expect(paired.pairing?.({ secret: initialSecret })).toMatchObject({
+      client: who,
+      jobId: connectJob,
+      state: "connected",
+    });
+    const ask = (content: string, kind = 1) =>
+      JSON.stringify({ kind, created_at: pageApi.now(), content, tags: [] });
+    const job = await inbound("shared-sign", "sign_event", [ask("waits for a decision")]);
     const pending = await jobs.outcome(job);
     expect(pending).toMatchObject({
       state: "awaiting_approval",
@@ -336,18 +352,14 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(mine).toMatchObject({
       job,
       client: who,
-      display: { method: "connect" },
+      display: { method: "sign_event" },
       phase: "ready",
     });
     expect(theirs.fence).toBe(mine.fence);
-    // t418: only the device that deferred this connect binds its row to the bunker secret (docs/ui-sheets.md 4.5).
-    expect(mine.connectTag).toBe(connectSecretTag(initialSecret));
-    expect(theirs).not.toHaveProperty("connectTag");
     expect(Object.keys(mine).toSorted()).toEqual([
       "account",
       "approvalNotified",
       "client",
-      "connectTag",
       "deadline",
       "device",
       "digest",
@@ -361,18 +373,13 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       "revision",
     ]);
     const beforeChoice = observed.length;
-    await expect(
-      d1Box.submit(mine, { action: "once", template: "minimal" }, pageApi.now()),
-    ).resolves.toBe(true);
-    await expect(
-      d2Box.submit(theirs, { action: "once", template: "minimal" }, pageApi.now()),
-    ).resolves.toBe(true);
+    await expect(d1Box.submit(mine, { action: "once" }, pageApi.now())).resolves.toBe(true);
+    await expect(d2Box.submit(theirs, { action: "once" }, pageApi.now())).resolves.toBe(true);
     await expect(d1Box.submit(mine, { action: "deny" }, pageApi.now())).resolves.toBe(false);
     expect(observed).toHaveLength(beforeChoice);
     await Promise.all([worker.resume(d1.account, job), backup.resume(d1.account, job)]);
     await backup.tick(d1.account);
-    const connected = await jobs.outcome(job);
-    expect(connected).toMatchObject({ state: "completed", session_applied: true });
+    expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
     // 観測の段階: 承認待ちに入り（deferred）、承認後に再開し、署名・complete まで進んだ。
     expect(
       inOrder(stagesOf(job), [
@@ -386,29 +393,15 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       ]),
     ).toBe(true);
     const snapshot = await current(d1.log);
-    expect([...(snapshot.shared?.once.values() ?? [])]).toEqual([]);
+    expect([...(snapshot.shared?.once.values() ?? [])]).toHaveLength(1);
     expect([...(snapshot.shared?.choices.values() ?? [])].map(({ record }) => record)).toEqual([
       expect.objectContaining({
         jobId: job,
         approvalFence: mine.fence,
         action: "once",
-        template: "minimal",
       }),
     ]);
-    expect(snapshot.currentRequest(who, "shared-connect")?.original).toMatchObject({
-      jobId: job,
-      effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
-    });
-    // t436: the connect sheet's result reads this real snapshot, whose decision never carries the secret
-    // (docs/ui-sheets.md 4.5). The verified allow that spent the sheet's secret is a connection.
-    expect(snapshot.currentRequest(who, "shared-connect")?.original).not.toHaveProperty(
-      "consumeSecret",
-    );
-    expect(snapshot.secrets.has(initialSecret)).toBe(false);
-    expect(connectResult(snapshot, connected, { job, fence: mine.fence }, initialSecret)).toEqual({
-      kind: "connected",
-    });
-    expect(observed.filter(({ target }) => target.endsWith("/complete"))).toHaveLength(1);
+    expect(observed.filter(({ target }) => target === `/v1/jobs/${job}/complete`)).toHaveLength(1);
     expect(
       observed.filter(
         ({ body }) =>
@@ -421,13 +414,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       ),
     ).toEqual([]);
     await expect(d2Box.list(d1.account, local.key.publicKey)).resolves.toEqual([]);
-    const deniedSecret = generateSecretKey();
-    const denied = await inbound(
-      "refuse",
-      "connect",
-      [signerKey, await issueSecret()],
-      deniedSecret,
-    );
+    const denied = await inbound("refuse", "sign_event", [ask("is refused")]);
     await backup.tick(d1.account);
     const deniedForm = await d1Box.read({
       account: d1.account,
@@ -441,14 +428,12 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     });
     if (deniedForm === undefined || staleForm === undefined) throw new Error("Missing denial form");
     await expect(d1Box.submit(deniedForm, { action: "deny" }, pageApi.now())).resolves.toBe(true);
-    await expect(
-      d2Box.submit(staleForm, { action: "once", template: "minimal" }, pageApi.now()),
-    ).resolves.toBe(true);
+    await expect(d2Box.submit(staleForm, { action: "once" }, pageApi.now())).resolves.toBe(true);
     const listening = Promise.withResolvers<void>();
     const received = Promise.withResolvers<NonNullable<Awaited<ReturnType<typeof pool.get>>>>();
     const subscription = pool.subscribeMany(
       [fixture.builtin],
-      { kinds: [24133], authors: [signerKey], "#p": [getPublicKey(deniedSecret)] },
+      { kinds: [24133], authors: [signerKey], "#p": [who] },
       {
         oneose: () => {
           listening.resolve();
@@ -477,7 +462,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     if (reply === null) throw new Error("Missing denial on relay");
     expect(reply.id).toBe(denial.response_event_id);
     const answer: unknown = JSON.parse(
-      nip44.decrypt(reply.content, nip44.utils.getConversationKey(deniedSecret, signerKey)),
+      nip44.decrypt(reply.content, nip44.utils.getConversationKey(secret, signerKey)),
     );
     expect(answer).toMatchObject({ id: "refuse", error: "approval_denied" });
 
@@ -607,7 +592,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     interruptReplay = false;
     expect(replayReplies.get(`/v1/jobs/${replay}/steps`)).toMatchObject({
       step: "republished",
-      event_id: (await jobs.outcome(job)).response_event_id,
+      event_id: (await jobs.outcome(connectJob)).response_event_id,
     });
     if (verifyReplayHistory) {
       // oxlint-disable-next-line vitest/no-conditional-expect -- replay interruption is exercised by the F2 test
@@ -626,7 +611,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
           mode: "replay",
           jobId: replay,
           executionFence: candidate.record.executionFence,
-          responseEventId: (await jobs.outcome(job)).response_event_id,
+          responseEventId: (await jobs.outcome(connectJob)).response_event_id,
         },
         sessionApplied: false,
       };
@@ -653,7 +638,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     const retry = await inbound("new-connect-id", "connect", [signerKey]);
     const resumed = await jobs.outcome(retry);
     expect(resumed).toMatchObject({ state: "completed", session_applied: false });
-    expect(resumed.response_event_id).not.toBe((await jobs.outcome(job)).response_event_id);
+    expect(resumed.response_event_id).not.toBe((await jobs.outcome(connectJob)).response_event_id);
     const confirmation = (await current(d1.log)).currentRequest(who, "new-connect-id")?.original;
     expect(confirmation?.decision).toEqual({ kind: "allow" });
     expect(confirmation?.effect).toBeUndefined();
@@ -665,11 +650,18 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(other?.decision).toEqual({ kind: "allow" });
     expect(other?.effect).toBeUndefined();
     const retryDevice = generateSecretKey();
+    // The app's own request narrows the scope of the URI.
+    await inbound(
+      "narrowed-connect",
+      "connect",
+      [signerKey, await issueSecret(expandTemplate("broad", null)), "sign_event:1"],
+      retryDevice,
+    );
     lostDeferReplies = 2;
     const interrupted = await inbound(
       "lost-claim",
-      "connect",
-      [signerKey, await issueSecret(), "sign_event:1"],
+      "sign_event",
+      [ask("outside the scope", 20)],
       retryDevice,
     );
     const defers = observed.filter(
@@ -689,9 +681,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       job: interrupted,
     });
     if (projected === undefined) throw new Error("Missing interrupted wait");
-    await expect(
-      d1Box.submit(projected, { action: "once", template: "broad" }, pageApi.now()),
-    ).resolves.toBe(true);
+    await expect(d1Box.submit(projected, { action: "once" }, pageApi.now())).resolves.toBe(true);
     dropResumeClaim = true;
     stallNotifications = true;
     await worker.resume(d1.account, interrupted);
@@ -788,7 +778,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       await expect(reload(fresh)).resolves.toBe(userKey);
       expect((await sessions()).sessions.find((row) => row.client_key === who)).toEqual(before);
       expect((await current(d1.log)).clients.get(who)).toEqual(grants);
-      expect((await current(d1.log)).secrets.has(fresh)).toBe(true);
+      expect((await current(d1.log)).bunker?.secret).toBe(fresh);
 
       const waitingClient = BunkerSigner.fromBunker(
         secret,
@@ -866,13 +856,11 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       const rustUri = new URL(`bunker://${signerKey}`);
       rustUri.searchParams.append("relay", fixture.builtin);
       rustUri.searchParams.set("secret", await issueSecret());
-      approveConnects = true;
       const rust = rustClient("reconnect", rustUri.href, userKey, fixture.caFile);
       try {
         await expect(rust.done).resolves.toBe(true);
       } finally {
         rust.child.kill();
-        approveConnects = false;
       }
 
       // Close only the server row after the worker's final session read. The
@@ -893,7 +881,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         state: "logged_out",
         generation: before.generation + 1,
       });
-      await expect(reload(initialSecret)).rejects.toThrow("secret_used");
+      await expect(reload(initialSecret)).rejects.toThrow("secret_invalid");
       await expect(reload(null)).rejects.toThrow("secret_required");
       /* oxlint-enable vitest/no-conditional-expect */
     }
@@ -1131,7 +1119,7 @@ interface ProductionShared {
   nextReply: (id: string) => Promise<() => Promise<unknown>>;
 }
 
-/** 本番の共有のセッション: 接続の承認のあと、次の署名を自動で行う。`after` は、そのあとの同じ接続での確かめ。 */
+/** 本番の共有のセッション: bunker URI の接続のあと、次の署名を自動で行う。`after` は、そのあとの同じ接続での確かめ。 */
 async function productionShared(
   after?: (shared: ProductionShared) => Promise<void>,
 ): Promise<void> {
@@ -1145,7 +1133,10 @@ async function productionShared(
     await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
     const api = server.signed(device.key);
     const { signer_key: signerKey } = await devices(api);
-    const issued = await device.log.issueBunkerSecret(await current(device.log));
+    const issued = await device.log.issueBunkerSecret(
+      await current(device.log),
+      expandTemplate("broad", null),
+    );
     if (issued.result !== "appended") throw new Error("Missing bunker secret");
     const clock = new ServerClock();
     useWorkerConnection(device.db);
@@ -1217,29 +1208,19 @@ async function productionShared(
       signerKey,
       issued.secret,
       "sign_event:1",
+      JSON.stringify({ name: "Example Notes", url: "https://notes.example/app" }),
     ]);
     expect(failures).toEqual([]);
     const jobs = new Jobs(api);
-    expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
-    const mailbox = new SharedMailbox(device.db);
-    const row = await mailbox.read({
-      account: device.account,
-      device: device.key.publicKey,
-      job,
-    });
-    if (row === undefined) throw new Error("Missing projected approval");
-    expect(
-      showNotification.mock.calls.some(([, options]) => {
-        const data: unknown = options?.data;
-        return isRecord(data) && data["approvalFence"] === row.fence;
-      }),
-    ).toBe(true);
-    await expect(
-      mailbox.submit(row, { action: "once", template: "broad" }, api.now()),
-    ).resolves.toBe(true);
-    await worker.resume(device.account, job);
-    expect(failures).toEqual([]);
     expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
+    // The notice after the pairing: the app's own claim, the granted scope and a way to disconnect it.
+    const app = getPublicKey(client);
+    expect(showNotification.mock.lastCall?.[1]).toMatchObject({
+      body: `未検証のアプリ 『Example Notes』 · ${shortKey(app)}（未検証のサイト notes.example） がつながりました · 確認なしの署名: ノート（投稿） · 切断はここから`,
+      data: { url: `/clients?sheet=client&c=${app.slice(0, 16)}` },
+    });
+    const mailbox = new SharedMailbox(device.db);
+    const row = { account: device.account, device: device.key.publicKey, job };
     await expect(mailbox.read(row)).resolves.toBeUndefined();
     const sign = await request("production-sign", "sign_event", [
       JSON.stringify({
@@ -1301,7 +1282,7 @@ async function productionShared(
 
 // 同じファイルで本番の共有のセッションを二度起こすと、ワーカーの接続の状態がモジュールに残るので、一つの試験で続けて確かめる。
 test.skipIf(!e2eEnabled)(
-  "production shared session completes an approval and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1)",
+  "production shared session connects by bunker URI with a notice and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1)",
   () =>
     productionShared(async ({ api, device, client, jobs, request, failures, nextReply }) => {
       const clientKey = getPublicKey(client);

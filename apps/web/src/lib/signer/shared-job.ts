@@ -3,6 +3,7 @@ import type { JobClaim, JobOutcome, Lease, UnsignedNostrEvent } from "@rime/api-
 import type { DeviceShare } from "../account/wasm.ts";
 import { approvalKey, matchesSource, onceSeconds, sameIdentity } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
+import { bunkerNow } from "../sync/bunker.ts";
 import { displayHash, isDisplay, u64 } from "../sync/shared-wire.ts";
 import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
 import type { Nip46Request } from "../policy/index.ts";
@@ -40,10 +41,8 @@ import {
   sharedClientMetadataWriter,
   withClaimedClient,
 } from "./shared-display.ts";
-import { expandTemplate } from "./templates.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { signRule } from "./sign-rules.ts";
-import { connectSecretTag } from "./connect-tag.ts";
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -136,9 +135,13 @@ function inbound(
     const eventId =
       request?.method === "sign_event" ? options.wasm.eventId(request.event) : undefined;
     const plain = displayFor(identity.client, options.userKey, request, eventId);
-    const display = sharedClientMetadataWriter(options.api.protocol)
-      ? withClaimedClient(plain, request)
-      : plain;
+    // The user sees which app used a bunker URI only afterwards, so its claimed name is always recorded. That needs
+    // no confirmed cutover: a reader without these records already stops at the URI's own record.
+    const pairing = request?.method === "connect" && request.secret !== null;
+    const display =
+      pairing || sharedClientMetadataWriter(options.api.protocol)
+        ? withClaimedClient(plain, request)
+        : plain;
     const input: Inbound = {
       options,
       context,
@@ -237,7 +240,8 @@ async function republish(
   return { kind: "republished", eventId };
 }
 
-async function represent(input: Inbound, legacyHash: string): Promise<PushResult> {
+// oxlint-disable-next-line eslint/max-lines-per-function -- keep the order of the checks before a decision visible
+async function represent(input: Inbound, legacyHash: string, attempts = 4): Promise<PushResult> {
   const {
     options: { log },
     context: { jobs },
@@ -259,6 +263,14 @@ async function represent(input: Inbound, legacyHash: string): Promise<PushResult
 
   const proposed = await proposedDecision(input, snapshot);
   if (proposed === "ask") return defer(input, snapshot);
+  if (proposed.consumeSecret !== undefined) {
+    // One append at this exact head uses the secret. A client waits only seconds for its answer, so a lost
+    // race is decided again at once from the newer log instead of at the next delivery.
+    const used = await log.appendDecision(snapshot, proposed);
+    if (used.result === "appended") return execute(input, proposed);
+    if (attempts === 0) throw new NoReply();
+    return represent(input, legacyHash, attempts - 1);
+  }
   const latest = await current(log);
   const moved = latest.head.seq !== snapshot.head.seq;
   if (moved && proposed.approvalSource === undefined) throw new NoReply();
@@ -307,7 +319,12 @@ async function proposedDecision(
   ) {
     return { ...base, decision: { kind: "allow" } };
   }
-  const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
+  const now =
+    parsed.request.method === "connect"
+      ? await bunkerTime(jobs.api)
+      : request?.method === "sign_event"
+        ? await signatureTime(jobs.api)
+        : Number.NaN;
   const evaluated = sharedProposal(snapshot, identity.client, parsed.request, {
     now,
     userKey: options.userKey,
@@ -315,6 +332,16 @@ async function proposedDecision(
   });
   if (evaluated.kind === "deny") return { ...base, decision: evaluated };
   if (evaluated.kind === "wait") throw new NoReply();
+  if (parsed.request.method === "connect" && parsed.request.secret !== null) {
+    if (evaluated.pairing === undefined) throw new NoReply();
+    // The user already chose this scope when the URI was made, so nothing is asked again.
+    return {
+      ...base,
+      decision: { kind: "allow" },
+      effect: { kind: "connect", permissionsV2: evaluated.pairing },
+      consumeSecret: parsed.request.secret,
+    };
+  }
   if (evaluated.detail !== undefined && request?.method === "sign_event") {
     input.display = displayFor(
       identity.client,
@@ -466,27 +493,21 @@ async function adopt(
     request,
     paramsHash,
   } = input;
-  if (request === undefined) throw new NoReply();
+  // A connection is never decided by an approval: its scope is chosen before the URI exists.
+  if (request === undefined || request.method === "connect") throw new NoReply();
   const base = { kind: "decision", ...identity, approvalSource: source } as const;
   if (action === "deny") return { ...base, decision: { kind: "deny", reason: "approval_denied" } };
   const choice = snapshot.shared?.choices.get(approvalKey(source));
   if (choice === undefined) throw new NoReply();
   const selected: SharedSelection =
     choice.record.action === "once"
-      ? {
-          action: "once",
-          ...(choice.record.template === undefined ? {} : { template: choice.record.template }),
-        }
+      ? { action: "once" }
       : {
           action: "always",
           ...(choice.record.peerWarningAccepted === true ? { peerWarningAccepted: true } : {}),
         };
   if (!validSelection(input.display, selected)) return "ask";
-  if (
-    action === "once" &&
-    request.method !== "connect" &&
-    snapshot.shared?.once.has(approvalKey(source)) !== true
-  ) {
+  if (action === "once" && snapshot.shared?.once.has(approvalKey(source)) !== true) {
     await appendApproval(options.log, snapshot, {
       ...source,
       ...optionsKeys(options),
@@ -513,20 +534,7 @@ async function adopt(
   return {
     ...base,
     decision: { kind: "allow" },
-    ...(request.method === "connect"
-      ? {
-          effect: {
-            kind: "connect",
-            permissionsV2: expandTemplate(
-              choice.record.template ?? "minimal",
-              request.requestedPermissions,
-            ),
-          },
-          ...(request.secret === null ? {} : { consumeSecret: request.secret }),
-        }
-      : action === "always"
-        ? grant(request)
-        : {}),
+    ...(action === "always" ? grant(request) : {}),
   };
 }
 
@@ -595,17 +603,7 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     if (observed.approval?.fence !== job.lease.fence) throw error;
   }
   notify(input.options, "deferred", job.job_id);
-  return deferredResult(input.request, job.lease.fence);
-}
-
-/**
- * The result of a defer. A `connect` with a secret also carries the device-local tag of that secret and the fence it
- * deferred with, so only this device's mailbox row of this fence learns it (docs/ui-sheets.md 4.5). The secret
- * itself is never returned.
- */
-export function deferredResult(request: Nip46Request | undefined, fence: number): PushResult {
-  if (request?.method !== "connect" || request.secret === null) return { kind: "deferred" };
-  return { kind: "deferred", fence, connectTag: connectSecretTag(request.secret) };
+  return { kind: "deferred" };
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- the stage notifications mark each phase in order
@@ -662,6 +660,9 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     client: identity.client,
     display,
     automatic: record.approvalSource === undefined && !reconnect,
+    ...("result" in answer && record.effect?.kind === "connect" && "permissionsV2" in record.effect
+      ? { paired: record.effect.permissionsV2 }
+      : {}),
   };
 }
 
@@ -702,6 +703,10 @@ async function beforeSign(
   }
   await current(input.options.log);
   return null;
+}
+
+async function bunkerTime(api: SignerOptions["api"]): Promise<number> {
+  return Number.isNaN(await signatureTime(api)) ? Number.NaN : bunkerNow(api);
 }
 
 async function signatureTime(api: SignerOptions["api"]): Promise<number> {

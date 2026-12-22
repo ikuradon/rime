@@ -436,7 +436,11 @@ curl -fsS -o /dev/null -D - -X OPTIONS "$RIME_ORIGIN/v1/server" \
 
 ### 5. 接続（ロックしていない状態）: bunker URI と初回の承認
 
-1. iPhone の Rime で**「接続」**→「bunker URI を作る」→「コピーする」。
+**shared のビルド（既定）では、接続の承認はない**（t507）。URI を作る前に範囲（最小・基本・広め）を選び、PC の `connect` は
+確認なしで終わる。iPhone には「…がつながりました」の通知が出て、タップするとそのアプリの詳細（「切断」がある）が開く。
+手順 4〜5 の確認ページは legacy のビルド（TU）だけ。shared で確認ページを試すときは、「最小」でつないだ後の `sign` を使う。
+
+1. iPhone の Rime で**「接続」**→（shared は範囲を選んで）「bunker URI を作る」→「コピーする」。shared の URI は 10 分で切れる。
 2. その URI を PC に渡す（AirDrop、ユニバーサルクリップボード、自分宛てのメモなど）。**URI の `secret` は 1 回しか使えない
    接続用の秘密**。チャットや公開の場に貼らない。**コマンドの引数にも書かない**（シェルの履歴とプロセス一覧に残る。
    probe は引数で渡すとエラーにする）。次のように、画面に出さずに変数へ受けて、標準入力で渡す。
@@ -449,7 +453,7 @@ curl -fsS -o /dev/null -D - -X OPTIONS "$RIME_ORIGIN/v1/server" \
    unset BUNKER
    ```
 
-   `connect sent; approve on the iPhone confirmation page (waits up to 120 s)` と出る。**120 秒以内に**次へ。
+   `connect sent; waiting up to 120 s (a legacy build asks on the iPhone)` と出る。**120 秒以内に**次へ。
    probe の出力に URI・secret・相手由来の文言はそのまま出ない（固定の文言か既知のコードだけ）。失敗したら、
    その URI は使えたか分からないので**捨てて、iPhone で新しく作り直す**。`unset BUNKER` も忘れずに。
 
@@ -740,14 +744,16 @@ outcome の到着と通知の再列挙に依存し、コードから見積もる
 3. 手順 4（PWA を、ホーム画面のアイコンから登録・通知を有効に）。TU を行った場合、同一オリジンでは**旧 PWA を削除してから**新しい PWA を入れる
    （別オリジンなら新しい PWA をそのまま追加する）。登録のあと、**T0（疎通）**を確かめる。
 4. T1〜T10 は**この順に**行う（T4 が成功した接続を T5 で使うため。T7 は二台目がなければ T8 の後でもよい。T10 は最後）。
-   **shared での接続の承認**: T1〜T4・T6・T10 の接続の確認では「つなぐ（最小）」（カードは最小のまま）を押す（kind の入力はない）。
-   **shared での自動の署名の準備**（T4 の `sign` の前に一度、試験用のクライアントにだけ）: T4 で接続したあと、ロックしないで `sign` を 1 回送り、確認ページで kind 1 の署名に「今後自動」を押す（`SharedConfirmation` のボタン）。これで以後の kind 1 の `sign` が自動になる。準備の `sign` は T4 の計測に含めず、計測は準備の後に Rime を終了してから送る `sign` で行う。準備ができなければ T4 の後半と T5 の自動署名の項目は未実施と記録する。
+   **shared では接続の承認がない**（t507。手順 5 の始め）: 先に「最小」の URI で一度つなぎ、下の表の T1〜T7 で「`connect` を送って
+   承認する」と書いた所は、**そのまま `sign`（kind 1）を送って「今回だけ」を押す**と読み替える（最小では kind 1 に確認が要る）。
+   表の「新しい URI」と「鍵を消す」は不要。T10 は URI を作るときに範囲を選び、接続に確認が出ないことを確かめる。
+   **shared での自動の署名の準備**（T4 の `sign` の前に一度、試験用のクライアントにだけ）: ロックしないで `sign` を 1 回送り、確認ページで kind 1 の署名に「今後自動」を押す（`SharedConfirmation` のボタン）。これで以後の kind 1 の `sign` が自動になる。準備の `sign` は T4 の計測に含めず、計測は準備の後に Rime を終了してから送る `sign` で行う。準備ができなければ T4 の後半と T5 の自動署名の項目は未実施と記録する。
    **各 `connect` の直前の約束**: (a) PC の `packages/crypto-interop/.probe/nip46-client.json` が残っていれば消す（`connect` は既存の
    鍵ファイルがあると何もせず止まる。消すのは**接続をやり直す回だけ**で、T5 の `sign` の前には消さない）。(b) iPhone で新しい
    bunker URI を作る（手順 5 の 1〜2）。(c) PC は手順 5 の 3 のコマンド（`cd packages/crypto-interop`、`read -rs BUNKER`、
    `printf '%s' "$BUNKER" | node tools/nip46-probe.ts connect`、`unset BUNKER`）をそのまま使う。使った URI・時間切れの URI は捨てる。
 
-shared では承認待ちの期限が既定 300 秒（`RIME_JOB_APPROVAL_TIMEOUT_SECONDS`。確認ページの「あと N 秒」が正）。ただし PC の
+shared では（署名の）承認待ちの期限が既定 300 秒（`RIME_JOB_APPROVAL_TIMEOUT_SECONDS`。確認ページの「あと N 秒」が正）。ただし PC の
 `connect` の待ちは最大 120 秒なので、120 秒を過ぎたら新しい URI でやり直す。ほかの前提・読み方は手順 5〜9 のとおり。
 
 **同じジョブの通知（T1・T3・T5）**。試行ごとに診断で `push-received` と最初の `notice-*` を対応づけ、通知センターを表示直後と

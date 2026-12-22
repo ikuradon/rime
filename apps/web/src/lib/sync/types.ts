@@ -1,6 +1,8 @@
 import type { SyncHead } from "@rime/api-types";
 import type { ClientRecord, Decision, Permissions } from "../policy/index.ts";
+import type { BunkerGrant } from "./bunker.ts";
 import type {
+  ApprovalDisplay,
   ApprovalRecord,
   ApprovalSource,
   AppDataBinding,
@@ -83,7 +85,8 @@ export type LogRecord =
   | LogDecision
   | ApprovalRecord
   | PolicyRecord
-  | { kind: "issue_secret"; secret: string };
+  | { kind: "issue_secret"; secret: string; permissionsV2?: PermissionsV2; expiresAt?: number }
+  | { kind: "cancel_secret"; secret: string };
 
 export interface CurrentRequest {
   /** The original decision (which an inherited job must honor). */
@@ -104,7 +107,12 @@ export interface PermissionSnapshot {
     string,
     { readonly originSeq: number; readonly record: LogDecision }
   >;
+  /** Unspent secrets of the legacy format (API 1), which carry no scope. API 2 refuses them. */
   readonly secrets: ReadonlySet<string>;
+  /** The one bunker URI that can still be used, with the scope chosen before it was issued. */
+  readonly bunker?: BunkerGrant;
+  /** The connection that used this bunker secret, or that this job made, while the log still holds the evidence. */
+  pairing?(by: { secret: string } | { jobId: string }): Pairing | undefined;
   readonly shared?: SharedState;
   readonly memberVersion?: number;
   readonly members?: readonly string[];
@@ -134,6 +142,17 @@ export interface PermissionSnapshot {
     client: string,
     requestId: string,
   ): (CurrentRequest & { readonly narrowed: boolean }) | undefined;
+}
+
+/** One use of a bunker URI, from the verified log. */
+export interface Pairing {
+  readonly client: string;
+  readonly jobId: string;
+  /** What the client was granted: the scope of the URI, narrowed by its own request. */
+  readonly permissions: PermissionsV2;
+  /** What the client says about itself. */
+  readonly display?: ApprovalDisplay;
+  readonly state: "pending" | "connected" | "ended";
 }
 
 export type VerifiedSuccessor =
@@ -210,6 +229,9 @@ export interface PermissionLog {
   reconcileOutbound?(): Promise<void>;
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult>;
   appendApproval?(after: PermissionSnapshot, record: ApprovalRecord): Promise<AppendResult>;
-  issueBunkerSecret(after: PermissionSnapshot): Promise<IssueSecretResult>;
+  /** API 2 needs the scope, which makes every earlier secret invalid. The legacy API 1 record has none. */
+  issueBunkerSecret(after: PermissionSnapshot, scope?: PermissionsV2): Promise<IssueSecretResult>;
+  /** Shares its unique tag with the use of the secret, so only one of the two can be recorded. */
+  cancelBunkerSecret?(after: PermissionSnapshot, secret: string): Promise<AppendResult>;
   rotateEpoch(memberVersion: number, recoveryGrant?: Uint8Array): Promise<RotateResult>;
 }

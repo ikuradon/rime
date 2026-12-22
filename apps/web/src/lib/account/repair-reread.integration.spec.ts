@@ -768,7 +768,10 @@ test.skipIf(!available)(
     expect(resumed.snapshot.shared?.history.has(required().jobId)).toBe(true);
     expect((await savedRow(second)).head.seq).toBeGreaterThanOrEqual(published.seq);
     // 署名と設定の変更を再開する（新しい世代の記録を書ける）。
-    const secret = await log.issueBunkerSecret(resumed.snapshot);
+    const secret = await log.issueBunkerSecret(resumed.snapshot, {
+      signKinds: [1],
+      crypto: [],
+    });
     expect(secret.result).toBe("appended");
     const clientKey = wasm.DeviceKey.generate();
     const client = clientKey.publicKey;

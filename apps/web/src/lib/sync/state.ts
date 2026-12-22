@@ -35,6 +35,7 @@ import { matchingSession } from "./shared-wire.ts";
 import { applyScopeDecision, finishScopeDecision, isProvisional, policyScopeOf } from "./scope.ts";
 import { canReserveSignature, inSigningWindow } from "./sign-window.ts";
 import { sameScope } from "./policy-display.ts";
+import { bunkerSeconds, withinScope, type BunkerGrant } from "./bunker.ts";
 import { invariant, type LogVersion } from "./wire.ts";
 import { settleOutbound } from "./outbound-outcome.ts";
 
@@ -59,6 +60,7 @@ export interface State {
   clients: Map<string, ClientState>;
   pending: Map<string, PendingDecision>;
   secrets: Set<string>;
+  bunker?: BunkerGrant;
   requests: Map<string, RequestState>;
   shared?: SharedState;
 }
@@ -223,10 +225,14 @@ export function applyRecord(
   author?: string,
   version: LogVersion = 1,
 ): void {
+  // ログが期限を過ぎたら、後の端末の時計によらず使えない。
+  if (state.bunker !== undefined && createdAt >= state.bunker.expiresAt) delete state.bunker;
   switch (record.kind) {
     case "issue_secret":
-      invariant(!state.secrets.has(record.secret));
-      state.secrets.add(record.secret);
+      issueSecret(state, record, createdAt, author);
+      break;
+    case "cancel_secret":
+      if (state.bunker?.secret === record.secret) delete state.bunker;
       break;
     case "decision":
       applyDecision(state, record, seq, createdAt, version, author);
@@ -293,6 +299,37 @@ export function applyRecord(
       applyPolicyRecord(policyState(state), record, { originSeq: seq, author, createdAt });
       break;
   }
+}
+
+function issueSecret(
+  state: State,
+  { secret, permissionsV2, expiresAt }: Extract<LogRecord, { kind: "issue_secret" }>,
+  createdAt: number,
+  author: string | undefined,
+): void {
+  invariant(!state.secrets.has(secret) && state.bunker?.secret !== secret);
+  if (permissionsV2 === undefined || expiresAt === undefined) {
+    state.secrets.add(secret);
+    return;
+  }
+  invariant(author !== undefined && expiresAt <= createdAt + bunkerSeconds);
+  state.secrets.clear();
+  state.bunker = { secret, permissions: permissionsV2, expiresAt, author };
+}
+
+/** 一回だけ使える。範囲のある secret は、選んだ範囲の中の接続だけに使える（どの端末もここで確かめる）。 */
+function consumeSecret(state: State, secret: string, effect: DecisionRecord["effect"]): void {
+  const { bunker } = state;
+  if (bunker?.secret !== secret) {
+    invariant(state.secrets.delete(secret));
+    return;
+  }
+  invariant(
+    effect?.kind === "connect" &&
+      "permissionsV2" in effect &&
+      withinScope(effect.permissionsV2, bunker.permissions),
+  );
+  delete state.bunker;
 }
 
 function activationOf(record: { sessionGeneration?: number; activationId?: string }) {
@@ -396,7 +433,7 @@ function applyDecision(
     originSeq: seq,
     ...(version === 1 ? {} : { version }),
   });
-  if (record.consumeSecret !== undefined) invariant(state.secrets.delete(record.consumeSecret));
+  if (record.consumeSecret !== undefined) consumeSecret(state, record.consumeSecret, record.effect);
   const effect = record.effect;
   if (record.autoSign !== undefined) {
     const policy = policyState(state);

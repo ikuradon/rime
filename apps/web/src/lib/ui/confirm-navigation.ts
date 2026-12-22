@@ -1,5 +1,6 @@
 import { landingRoute } from "./confirmation-diagnostics.ts";
 import type { WorkerDiagnostics } from "../worker/diagnostics.ts";
+import { clientTarget } from "./client-link.ts";
 import { confirmationFromFragment } from "./confirm-fragment.ts";
 import {
   CONFIRM_NAVIGATION,
@@ -160,6 +161,7 @@ export function listenForConfirmationNavigation(
     if (data.type !== CONFIRM_NAVIGATION || !("url" in data)) return;
     const target =
       confirmationTarget(data.url, location.origin) ??
+      clientTarget(data.url, location.origin) ??
       (RIME_NOTIFICATION_PROBE ? probeTarget(data.url, location.origin) : null);
     if (target === null) return;
     const worker = await expectedWorker(serviceWorker, scope);

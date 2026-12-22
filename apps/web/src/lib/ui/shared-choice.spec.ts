@@ -6,7 +6,6 @@
 import type { JobOutcome } from "@rime/api-types";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { ApiFailure } from "../api/error.ts";
-import { connectSecretTag } from "../signer/connect-tag.ts";
 import { freshFactory, hex, stallTransactions, tab } from "../storage/test-support.ts";
 import { approvalFixture, seedCurrentAccount } from "../storage/test-job-support.ts";
 import { isStorageStalled } from "../storage/index.ts";
@@ -25,7 +24,6 @@ import {
 const accountId = hex(1);
 const device = hex(2);
 const job = hex(3);
-const tag = connectSecretTag("secret");
 const display = { appName: "app", method: "connect" };
 const wait: JobOutcome = {
   job_id: job,
@@ -55,7 +53,7 @@ async function setup(request: () => Promise<JobOutcome>) {
   const db = tab(freshFactory());
   await seedCurrentAccount(db, device, accountId);
   const mailbox = approvalFixture(db);
-  await mailbox.projectTagged(accountId, device, wait, pending, tag);
+  await mailbox.project(accountId, device, wait, pending, undefined, new AbortController().signal);
   const form = await mailbox.read({ account: accountId, device, job });
   if (form === undefined) throw new Error("the row was not projected");
   const account = {
