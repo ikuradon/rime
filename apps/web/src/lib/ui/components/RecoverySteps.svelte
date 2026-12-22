@@ -22,13 +22,14 @@
   import {
     addedAfter,
     hasKit,
+    LIST_READ_MS,
     LIST_STALE_MS,
     liveOthers,
     pendingBefore,
     revokedAfter,
     sameDevices,
   } from "../recovery-steps.ts";
-  import { SUBMIT_WATCHDOG_MS, storageWatchdog, within } from "../storage-stall.ts";
+  import { storageWatchdog, within } from "../storage-stall.ts";
   import { afterStartup } from "../sheet/availability.ts";
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
@@ -38,6 +39,8 @@
   const tab = unsupportedReason(globalThis) === "install";
   const LIST_UNREAD =
     "端末の一覧を読めませんでした。失くした端末が今も有効かどうかは、確かめられていません。";
+
+  const LIST_READING = "端末の一覧を読み直しています…";
 
   /** 保存が応答しない。書き込みは後から済むこともあるので、保存していないとは言わない。 */
   const ANSWER_STALLED =
@@ -51,6 +54,10 @@
   let changed = $state(false);
   let busy = $state(false);
   let unread = $state(false);
+  /** 一覧を読み直している。待つ間も失効はできる（`busy` にしない）。 */
+  let refreshing = $state(false);
+  /** 「失くした端末はない」を押して、一覧を待っている。失くした端末を選んだら取り下げる。 */
+  let answering = $state(false);
   /** 開いたときにあった一覧。前のページが読んだもので、いつのものか分からないので、読めたとはみなさない。 */
   const inherited = app.list;
   /** このページを開いてから、一覧を最後に読めた時刻。 */
@@ -122,8 +129,10 @@
 
   /** 保存が応答しないと、この読み取りも終わらない。待つのをやめても、後から読めれば上の `$effect` が受け取る。 */
   async function reload(): Promise<boolean> {
+    refreshing = true;
     const reply = app.refresh().then((fresh) => fresh !== undefined);
-    const read = await within(reply, SUBMIT_WATCHDOG_MS, false);
+    const read = await within(reply, LIST_READ_MS, false);
+    refreshing = false;
     if (read) markRead();
     else unread = true;
     return read;
@@ -195,14 +204,17 @@
   }
 
   /** 答えは、見ている一覧の端末についてのもの。読み直した一覧が違えば、もう一度見てもらう。 */
-  function nothingLost(): Promise<void> {
+  async function nothingLost(): Promise<void> {
     const shown = others;
     changed = false;
-    return run(async () => {
-      if (!(await reload())) return;
-      if (sameDevices(shown, others)) await save();
-      else changed = true;
-    });
+    failure = "";
+    answering = true;
+    const read = await reload();
+    const kept = answering && sheets.sheet === null;
+    answering = false;
+    if (!read || !kept) return;
+    if (sameDevices(shown, others)) await run(save);
+    else changed = true;
   }
 
   const sheets = createSheetController({
@@ -238,6 +250,7 @@
     message.error = "";
     message.notice = "";
     changed = false;
+    answering = false;
     void sheets.open("device", { d: devicePrefix(device) });
   }
 
@@ -267,9 +280,10 @@
     <!-- 送信の後に対象が一覧から外れてシートが閉じても、失敗の文を残す。 -->
     <p class="error" role="alert">{message.error}</p>
   {/if}
-  {#if readAt === undefined && !unread}
-    <p role="status">端末の一覧を読み直しています…</p>
-  {:else if stale}
+  {#if refreshing && (stale || !answering)}
+    <p role="status">{LIST_READING}</p>
+  {/if}
+  {#if stale && (unread || readAt !== undefined)}
     <p class="warning" role="alert">
       {unread
         ? LIST_UNREAD
@@ -279,8 +293,8 @@
       <button
         type="button"
         class="secondary"
-        disabled={busy}
-        onclick={() => run(async () => void (await reload()))}
+        disabled={busy || refreshing}
+        onclick={() => void reload()}
       >
         もう一度読む
       </button>
@@ -323,8 +337,9 @@
             </p>
             {#if device.kind === "recovery_kit"}
               <p>
-                復旧キットはすぐには失効しません。失効させても 72
-                時間は使え、その間は、キットを持っている人が失効を取り消せます。
+                復旧キットはすぐには失効しません。{device.state === "revocation_pending"
+                  ? "失効の期限までは"
+                  : "失効させても 72 時間は"}使え、その間は、キットを持っている人が失効を取り消せます。
               </p>
             {/if}
             {#if grace !== undefined}<p class="warning">{grace}</p>{/if}
@@ -341,10 +356,16 @@
       {#if !stale}
         <div class="actions">
           <!-- どちらの答えへも誘わないよう、端末ごとのボタンと同じ見た目にする。 -->
-          <button type="button" class="secondary" disabled={busy} onclick={() => nothingLost()}>
+          <button
+            type="button"
+            class="secondary"
+            disabled={busy || refreshing}
+            onclick={() => nothingLost()}
+          >
             {some ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
           </button>
         </div>
+        {#if refreshing && answering}<p role="status">{LIST_READING}</p>{/if}
       {/if}
     </section>
   {:else if current === 2}

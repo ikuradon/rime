@@ -72,6 +72,7 @@ vi.mock("../../storage/index.ts", async (original) => ({
 }));
 
 const { SUBMIT_WATCHDOG_MS } = await import("../storage-stall.ts");
+const { LIST_READ_MS } = await import("../recovery-steps.ts");
 const { default: RecoverySteps } = await import("./RecoverySteps.svelte");
 
 function device(byte: string, name: string, over: Partial<DeviceInfo> = {}): DeviceInfo {
@@ -202,6 +203,53 @@ test("a list that cannot be read again saves no answer and says so", async () =>
   expect(mocks.answer).not.toHaveBeenCalled();
 });
 
+/** Presses 「nothing lost」 while the server takes `ms` to answer with the list. */
+async function pressOnSlowList(ms: number): Promise<void> {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  app.list = listOf(me, phone);
+  render(RecoverySteps);
+  const button = await nothingLost();
+  app.refresh.mockImplementation(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+    app.list = listOf(me, phone);
+    return app.list;
+  });
+  await fireEvent.click(button);
+}
+
+test("「nothing lost」 waits for a list that takes 8 s, says so, and is saved", async () => {
+  await pressOnSlowList(8_000);
+  await vi.advanceTimersByTimeAsync(7_000);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("端末の一覧を読み直しています…")).toBeTruthy();
+  expect(mocks.answer).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await screen.findByRole("link", { name: "キットのページを開く" })).toBeTruthy();
+  expect(mocks.answer).toHaveBeenCalledOnce();
+});
+
+test("a device chosen as lost while the list is read takes 「nothing lost」 back", async () => {
+  await pressOnSlowList(8_000);
+  const card = screen.getByText("Phone", { selector: "b" }).closest("li") as HTMLElement;
+  const lost = within(card).getByRole("button", { name: "この端末を失くした" });
+  expect(lost.hasAttribute("disabled")).toBe(false);
+  await fireEvent.click(lost);
+  expect(await screen.findByRole("dialog", { name: "Phone" })).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(8_000);
+  expect(mocks.answer).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: "Phone" })).toBeTruthy();
+});
+
+test("a list that never arrives after 「nothing lost」 ends the wait and saves nothing", async () => {
+  await pressOnSlowList(3_600_000);
+  await vi.advanceTimersByTimeAsync(LIST_READ_MS);
+  expect((await screen.findByRole("alert")).textContent).toContain("確かめられていません。");
+  expect(screen.getByRole("button", { name: "もう一度読む" }).hasAttribute("disabled")).toBe(false);
+  expect(mocks.answer).not.toHaveBeenCalled();
+});
+
 test.each([
   { name: "nobody else", devices: [me] },
   { name: "a lost phone", devices: [me, phone] },
@@ -321,6 +369,7 @@ test("a kit whose revocation began before this browser joined keeps the advice t
   app.list = listOf(me, { ...kit, ...pending });
   render(RecoverySteps);
   expect(await screen.findByText(/心当たりがなければ取り消してください/u)).toBeTruthy();
+  expect(screen.queryByText(/72\s+時間/u)).toBeNull();
 });
 
 test("the address of this browser's own sheet opens nothing", async () => {

@@ -9,6 +9,12 @@ import { kitGraceEnded } from "./devices.ts";
 /** 一覧を読めてからこの時間が過ぎたら、古いと言う（ふだんは 30 秒おきに読み直す）。 */
 export const LIST_STALE_MS = 75_000;
 
+/**
+ * 一覧の読み直しを待つ上限。`app.refresh` の通信の上限（12 秒。`app.svelte.ts` の `DEVICE_REFRESH_TIMEOUT_MS`）より少し長く
+ * する。遅いサーバの一覧は待ち、端末の保存が応答しないときだけ、ここで待つのをやめる。
+ */
+export const LIST_READ_MS = 15_000;
+
 /** この端末のほかに、今も使える端末とキット。 */
 export function liveOthers(list: DeviceList, self: string, now: number): DeviceInfo[] {
   return list.devices.filter(
