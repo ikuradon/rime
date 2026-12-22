@@ -341,7 +341,14 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const step = stepOf(body);
       if (step !== undefined) entry.step = step;
       posts.push(entry);
-      const reply = await intercept(index, { id: match[1], action: match[2], body, send });
+      // The client wipes its buffer once it stops waiting. Bytes that are already on their way stay as they are.
+      const sent = { ...init, body: bytes.slice() };
+      const reply = await intercept(index, {
+        id: match[1],
+        action: match[2],
+        body,
+        send: () => fetch(input, sent),
+      });
       entry.status = reply.status;
       return reply;
     };
@@ -1979,12 +1986,71 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     60_000,
   );
 
+  test.each(["sign_user_event", "ecdh_partial", "complete"])(
+    "t520: a %s that arrives late, after a revoke was judged, is refused by the server; the app gets only the refusal",
+    async (point) => {
+      const key = clientKey();
+      const client = await bunker(key);
+      let original: (() => Promise<Response>) | undefined;
+      let sends = 0;
+      const late: { status: number; lost: boolean }[] = [];
+      intercept = async (_device, post) => {
+        const step = stepOf(post.body) ?? post.action;
+        if (step === point) sends += 1;
+        if (step === point && sends === 1) {
+          // The device sees a network failure and sends again, but the first bytes are still on their way.
+          original = () => post.send();
+          throw new TypeError("fetch failed");
+        }
+        if (step === point && sends === 2) await restrictApp(key);
+        const reply = await post.send();
+        if (step === "authorize" && sends > 1 && original !== undefined) {
+          // They arrive at the worst moment: right after the server authorized the refusal.
+          const arrives = original;
+          original = undefined;
+          const answer = await arrives();
+          late.push({
+            status: answer.status,
+            lost: (await answer.text()).includes("lease_lost"),
+          });
+        }
+        return reply;
+      };
+      try {
+        const seen = seenJobs();
+        const { answer, ms } = await timed(
+          answerOf(
+            point === "ecdh_partial"
+              ? client.nip44Encrypt(getPublicKey(generateSecretKey()), "withdrawn")
+              : client.signEvent(draft("withdrawn")),
+          ),
+        );
+        expect(late).toEqual([{ status: 409, lost: true }]);
+        expect(answer).toBe("permission_changed");
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        const result = await jobOutcome(required(newJobs(seen)[0]));
+        expect(result.user_signature === undefined).toBe(point !== "complete");
+        // The connection's answer, and the refusal that the server selected for this request.
+        await expect.poll(() => repliesTo(key).length).toBe(2);
+        expect(repliesTo(key)[1]).toMatchObject({
+          event: result.response_event_id,
+          error: "permission_changed",
+        });
+      } finally {
+        intercept = forwardJob;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
   test.each([
     ["sign_user_event", "another app", "answered without an error"],
     ["sign_user_event", "this app", "permission_changed"],
     ["complete", "another app", "answered without an error"],
     ["complete", "this app", "permission_changed"],
     ["ecdh_partial", "another app", "answered without an error"],
+    ["ecdh_partial", "this app", "permission_changed"],
   ])(
     "t520: just before %s, a revoke of %s: %s, within seconds and with one share for each nonce",
     async (point, target, expected) => {
