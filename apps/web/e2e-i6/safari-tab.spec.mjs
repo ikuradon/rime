@@ -33,7 +33,16 @@ const heading = (page, name) => page.getByRole("heading", { name, exact: true })
 // Same steps as the shared `recover`, but the completion page stays open: it goes on with the steps.
 async function recoverIntoSteps({ context, page }, kitFile) {
   await page.goto(kitOrigin);
-  await page.getByLabel("復旧キットのファイル").setInputFiles(kitFile);
+  const input = page.getByLabel("復旧キットのファイル");
+  await input.setInputFiles(kitFile);
+  // The page says which file it took, right under the field and away from the browser's own bars.
+  const accepted = page.getByRole("status").filter({ hasText: "キットを確認しました。" });
+  await expect(accepted).toBeVisible();
+  await expect(page.getByText("選んだファイル: original.rime", { exact: true })).toBeVisible();
+  expect(await input.evaluate((field) => field.files.length), "The field keeps the file").toBe(1);
+  const [field, result] = await Promise.all([input.boundingBox(), accepted.boundingBox()]);
+  expect(result.y - (field.y + field.height), "The result is next to the field").toBeLessThan(120);
+  expect(result.y + result.height, "The result is above the bottom bar").toBeLessThan(844 - 120);
   const [popup] = await Promise.all([
     context.waitForEvent("page"),
     button(page, "復旧を開始").click(),
