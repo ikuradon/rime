@@ -295,7 +295,8 @@
 {:else}
   <div class="shell">
     <header>
-      <a class="brand" href={resolve("/")}>
+      <!-- Safari のタブではホームを開けないので、復旧の続きへ戻る。 -->
+      <a class="brand" href={resolve(safariTab ? "/recover" : "/")}>
         <img src={asset("favicon.svg")} alt="" width="30" height="30" />
         {APP_NAME}
       </a>

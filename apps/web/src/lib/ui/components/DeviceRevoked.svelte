@@ -1,0 +1,21 @@
+<script lang="ts">
+  // この端末が失効した画面。Safari のタブで開けるのは「端末」と復旧だけなので、そこで開けない画面へは案内しない。
+  import { resolve } from "$app/paths";
+  import { unsupportedReason } from "../../platform/requirements.ts";
+
+  const tab = unsupportedReason(globalThis) === "install";
+</script>
+
+{#if tab}
+  <p class="notice" role="alert">
+    このタブの端末は失効しました。このタブで Rime
+    を使うことはできません。このタブを閉じて、ホーム画面の Rime を開いてください。
+  </p>
+{:else}
+  <p class="error" role="alert">
+    この端末は失効されています。署名はできません。引き続き使うには、別の端末から追加し直してもらってください。
+  </p>
+  <div class="actions">
+    <a class="button secondary" href={resolve("/join")}>追加し直してもらう</a>
+  </div>
+{/if}

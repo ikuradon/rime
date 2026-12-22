@@ -1,0 +1,66 @@
+import type { DeviceInfo, DeviceList } from "@rime/api-types";
+import { kitGraceEnded } from "./devices.ts";
+
+/**
+ * 復旧の続き（docs/architecture.md 4.7 の「復旧の続き」）が、認証済みの端末一覧から決めること。答えのほかは何も
+ * 保存せず、開くたびに一覧から決め直す。
+ */
+
+/** 一覧を読めてからこの時間が過ぎたら、古いと言う（ふだんは 30 秒おきに読み直す）。 */
+export const LIST_STALE_MS = 75_000;
+
+/** この端末のほかに、今も使える端末とキット。 */
+export function liveOthers(list: DeviceList, self: string, now: number): DeviceInfo[] {
+  return list.devices.filter(
+    (device) =>
+      device.device_key !== self &&
+      (device.state === "active" ||
+        (device.state === "revocation_pending" && !kitGraceEnded(device, now))),
+  );
+}
+
+/** この端末が加わった後に失効したブラウザ（復旧の前の失効と、復旧に使ったキットは含まない）。 */
+export function revokedAfter(list: DeviceList, self: string): (DeviceInfo & { at: number })[] {
+  const since = list.devices.find((device) => device.device_key === self)?.created_at;
+  if (since === undefined) return [];
+  return list.devices.flatMap((device) =>
+    device.kind === "browser" &&
+    device.state === "revoked" &&
+    device.revocation_at !== undefined &&
+    device.revocation_at >= since
+      ? [{ ...device, at: device.revocation_at }]
+      : [],
+  );
+}
+
+/** 失効の手続きに入っていないキットがある。 */
+export function hasKit(list: DeviceList): boolean {
+  return list.devices.some((device) => device.kind === "recovery_kit" && device.state === "active");
+}
+
+/** この端末より後に加わった、有効なブラウザがある（Safari のタブから追加した、ホーム画面の Rime）。 */
+export function addedAfter(list: DeviceList, self: string): boolean {
+  const since = list.devices.find((device) => device.device_key === self)?.created_at;
+  return (
+    since !== undefined &&
+    list.devices.some(
+      (device) =>
+        device.device_key !== self &&
+        device.kind === "browser" &&
+        device.state === "active" &&
+        device.created_at >= since,
+    )
+  );
+}
+
+function states(list: readonly DeviceInfo[]): string {
+  return list
+    .map((device) => `${device.device_key}:${device.state}`)
+    .toSorted()
+    .join();
+}
+
+/** 「すべて手元にある」と答えるとき、見ていた一覧と読み直した一覧が同じ端末・同じ状態か。 */
+export function sameDevices(a: readonly DeviceInfo[], b: readonly DeviceInfo[]): boolean {
+  return states(a) === states(b);
+}

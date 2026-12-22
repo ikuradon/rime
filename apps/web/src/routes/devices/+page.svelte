@@ -3,6 +3,7 @@
   // oxlint-disable import/max-dependencies -- Route lifecycle, device operations, sheets and scanner wiring.
   import { onDestroy, onMount, untrack } from "svelte";
   import { afterNavigate } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
   import type { ApiClient } from "../../lib/api/index.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
@@ -16,6 +17,8 @@
   import D1SasPanel from "../../lib/ui/components/D1SasPanel.svelte";
   import SasCodeEntry from "../../lib/ui/components/SasCodeEntry.svelte";
   import RecoveryKitSheet from "../../lib/ui/components/RecoveryKitSheet.svelte";
+  import DeviceRevoked from "../../lib/ui/components/DeviceRevoked.svelte";
+  import RecoveryReminder from "../../lib/ui/components/RecoveryReminder.svelte";
   import DeviceDetailSheet from "../../lib/ui/components/DeviceDetailSheet.svelte";
   import Sheet from "../../lib/ui/components/Sheet.svelte";
   import Icon from "../../lib/ui/components/Icon.svelte";
@@ -851,13 +854,19 @@
   {#if app.phase === "loading"}
     <!-- 起動を待つ間は、登録済みでないとは言わない（3.3。レビュー t279 の F5）。 -->
     <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase === "revoked"}
+    <DeviceRevoked />
   {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     {#if safariTab}
       <!-- t460: キットで復旧した Safari のタブ（N）。署名と通知は使えないことと、次の手順だけを書く（L73）。 -->
-      <p class="notice" role="note">{SAFARI_TAB_NOTICE}</p>
+      <div class="notice" role="note">
+        <p>{SAFARI_TAB_NOTICE}</p>
+        <p><a href={resolve("/recover")}>復旧の続きを開く</a></p>
+      </div>
     {/if}
+    <RecoveryReminder />
     <p class="lead">
       複数の画面でこの操作を一回ずつ進めるには、この版以降の画面だけを開いてください。以前の画面が開いている場合は閉じて、開き直してください。
     </p>

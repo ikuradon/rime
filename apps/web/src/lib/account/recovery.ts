@@ -14,6 +14,7 @@ import {
   acquireRegistration,
   failure,
   getRecoveryState,
+  RECOVERY_KIT_NAME,
   removeRecoveryState,
   saveRecoveryState,
   completeRegistration,
@@ -277,7 +278,7 @@ export class RecoveryBrowser {
       api,
       source,
       invite,
-      "Recovery kit",
+      RECOVERY_KIT_NAME,
       "recovery_kit",
       ops,
     );

@@ -39,6 +39,7 @@ export {
   isCurrentDeviceRevoked,
   type CurrentDeviceRef,
 } from "./current-device.ts";
+export { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "./recovery-followup.ts";
 export { withJobWriter, fenceJob, type JobWriter } from "./job-writer.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {
@@ -76,6 +77,8 @@ export {
   failure,
   getRecoveryState,
   type RecoveryBrowserStateKey,
+  RECOVERED_BROWSER_NAME,
+  RECOVERY_KIT_NAME,
   saveRecoveryState,
   removeRecoveryState,
 } from "./recovery-state.ts";

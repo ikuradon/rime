@@ -1,0 +1,380 @@
+<script lang="ts">
+  // oxlint-disable import/max-dependencies -- The steps join the device list, its revocation sheet and the saved answer.
+  // 復旧の続き（docs/architecture.md 4.7）: 失くした端末の失効 → 新しいキット → 残りの準備を、一つずつ進める。
+  // 失効を先にするのは、失効させるまで、失くした端末が署名・承認も、このブラウザの失効もできるため。後の段は、
+  // 先の段の答えが出るまで開かない。どの段かは一覧と保存した答えから決めるので、開き直しても続きから始まる。
+  import type { DeviceInfo } from "@rime/api-types";
+  import { onMount, untrack } from "svelte";
+  import { resolve } from "$app/paths";
+  import { kitOrigin } from "../../account/recovery-runtime.ts";
+  import { unsupportedReason } from "../../platform/requirements.ts";
+  import { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "../../storage/index.ts";
+  import { app } from "../app.svelte.ts";
+  import { DEVICE_PARAM, DEVICE_SENDING_GUARD, devicePrefix } from "../device-sheets.ts";
+  import { DeviceRevocation } from "../device-revocation.svelte.ts";
+  import { KIND_LABELS, kitGraceMessage } from "../devices.ts";
+  import { describeError } from "../messages.ts";
+  import {
+    addedAfter,
+    hasKit,
+    LIST_STALE_MS,
+    liveOthers,
+    revokedAfter,
+    sameDevices,
+  } from "../recovery-steps.ts";
+  import { afterStartup } from "../sheet/availability.ts";
+  import { createSheetController } from "../sheet/controller.svelte.ts";
+  import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
+  import DeviceRevoked from "./DeviceRevoked.svelte";
+  import Steps, { type Step, type StepState } from "./Steps.svelte";
+
+  const tab = unsupportedReason(globalThis) === "install";
+  const LIST_UNREAD =
+    "端末の一覧を読めませんでした。失くした端末が今も有効かどうかは、確かめられていません。";
+
+  /** 問いの保存の状態。`undefined` は、まだ読んでいない。 */
+  let followup = $state.raw<RecoveryFollowup>();
+  let loaded = $state(false);
+  let failure = $state("");
+  let changed = $state(false);
+  let busy = $state(false);
+  let unread = $state(false);
+  let readAt = $state(Date.now());
+  let clock = $state(Date.now());
+  const message = $state({ error: "", notice: "" });
+  const life = new AbortController();
+
+  const list = $derived(app.list);
+  const self = $derived(app.account?.key.publicKey ?? "");
+  const now = $derived.by(() => {
+    void clock;
+    return app.account?.api.now() ?? 0;
+  });
+  const others = $derived(list === undefined ? [] : liveOthers(list, self, now));
+  const revoked = $derived(list === undefined ? [] : revokedAfter(list, self));
+  const stale = $derived(unread || clock - readAt > LIST_STALE_MS);
+  const answered = $derived(followup?.answered === true);
+  const kit = $derived(list !== undefined && hasKit(list));
+  const current = $derived(answered ? (kit ? 3 : 2) : 1);
+
+  function progress(step: number): StepState {
+    return step < current ? "done" : step === current ? "now" : "todo";
+  }
+
+  const steps = $derived<Step[]>([
+    {
+      title: "失くした端末を失効させる",
+      detail: "失効させるまで、失くした端末は署名も承認もできます",
+      state: progress(1),
+    },
+    {
+      title: "新しい復旧キットを作る",
+      detail: "使ったキットは失効したので、もう使えません",
+      state: progress(2),
+    },
+    {
+      title: tab ? "ホーム画面の Rime を使えるようにする" : "このブラウザで使えるようにする",
+      detail: tab ? "このタブでは署名と通知を使えません" : "通知と、つないだアプリを確かめます",
+      state: progress(3),
+    },
+  ]);
+
+  onMount(() => {
+    void app.init();
+    const timer = setInterval(() => {
+      clock = Date.now();
+    }, 5000);
+    return () => {
+      clearInterval(timer);
+      life.abort();
+    };
+  });
+
+  // 一覧が新しくなるのは、読めたときだけ（`app.refresh`）。
+  $effect(() => {
+    if (list === undefined) return;
+    untrack(() => {
+      readAt = Date.now();
+      clock = readAt;
+      unread = false;
+    });
+  });
+
+  async function reload(): Promise<boolean> {
+    const fresh = await app.refresh();
+    if (fresh === undefined) unread = true;
+    return fresh !== undefined;
+  }
+
+  $effect(() => {
+    const rt = app.phase === "ready" ? app.account?.rt : undefined;
+    if (rt === undefined || life.signal.aborted) return;
+    void untrack(async () => {
+      try {
+        followup = await recoveryFollowup(rt.db, rt.origin);
+      } catch (cause) {
+        failure = describeError(cause);
+      }
+      loaded = true;
+    });
+  });
+
+  // ほかに有効な端末もキットも無ければ、たずねることが無い。
+  $effect(() => {
+    if (!loaded || answered || stale || list === undefined || others.length > 0) return;
+    untrack(() => {
+      if (!busy) void run(save);
+    });
+  });
+
+  async function save(): Promise<void> {
+    const db = app.account?.rt.db;
+    if (db === undefined || followup === undefined || !(await answerRecovery(db, followup))) {
+      failure = "答えを保存できませんでした。このページを読み込み直してください。";
+      return;
+    }
+    followup = { ...followup, answered: true };
+  }
+
+  async function run(action: () => Promise<void>): Promise<void> {
+    if (busy) return;
+    busy = true;
+    message.error = "";
+    message.notice = "";
+    failure = "";
+    try {
+      await action();
+    } catch (cause) {
+      const text = describeError(cause);
+      if (sheets.sheet === null) failure = text;
+      else message.error = text;
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** 答えは、見ている一覧の端末についてのもの。読み直した一覧が違えば、もう一度見てもらう。 */
+  function nothingLost(): Promise<void> {
+    const shown = others;
+    changed = false;
+    return run(async () => {
+      if (!(await reload())) return;
+      if (sameDevices(shown, others)) await save();
+      else changed = true;
+    });
+  }
+
+  const sheets = createSheetController({
+    path: "/recover",
+    kinds: { device: { params: { d: DEVICE_PARAM } } },
+    guard: () => (revocation.sending ? DEVICE_SENDING_GUARD : null),
+    available: (target) => {
+      const started = afterStartup(app.phase);
+      if (started !== "ok") return started;
+      const prefix = target.params["d"] ?? "";
+      const matches = app.list?.devices.filter(({ device_key: key }) => key.startsWith(prefix));
+      return matches?.length === 1 ? "ok" : "missing";
+    },
+  });
+  const selected = $derived.by(() => {
+    const prefix = sheets.sheet?.params["d"];
+    return prefix === undefined
+      ? undefined
+      : list?.devices.find((device) => device.device_key.startsWith(prefix));
+  });
+  const revocation = new DeviceRevocation({
+    sheets: () => sheets,
+    selected: () => selected,
+    detail: () => selected,
+    life: () => life,
+    busy: () => busy,
+    run,
+    message,
+  });
+
+  function open(device: DeviceInfo): void {
+    message.error = "";
+    message.notice = "";
+    changed = false;
+    void sheets.open("device", { d: devicePrefix(device) });
+  }
+
+  function when(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleString("ja-JP");
+  }
+</script>
+
+{#if app.phase === "loading"}
+  <p role="status">{app.loadingMessage}</p>
+{:else if app.phase === "revoked"}
+  <DeviceRevoked />
+{:else if app.phase !== "ready" || list === undefined}
+  <p class="error" role="alert">
+    {LIST_UNREAD}{app.phase === "failed" ? app.failure : ""}
+  </p>
+  <div class="actions">
+    <button type="button" onclick={() => location.reload()}>もう一度読む</button>
+  </div>
+{:else}
+  <p>
+    続けて、次の 3 つを順に済ませてください。途中で閉じても、このページを開けば続きから始まります。
+  </p>
+  <Steps {steps} label="復旧の続き" />
+  {#if failure}<p class="error" role="alert">{failure}</p>{/if}
+  {#if selected === undefined && message.error}
+    <!-- 送信の後に対象が一覧から外れてシートが閉じても、失敗の文を残す。 -->
+    <p class="error" role="alert">{message.error}</p>
+  {/if}
+  {#if stale}
+    <p class="warning" role="alert">
+      {unread
+        ? LIST_UNREAD
+        : "端末の一覧をしばらく読み直せていません。下の表示は、今の状態と違うことがあります。"}
+    </p>
+    <div class="actions">
+      <button
+        type="button"
+        class="secondary"
+        disabled={busy}
+        onclick={() => run(async () => void (await reload()))}
+      >
+        もう一度読む
+      </button>
+    </div>
+  {/if}
+  {#if revoked.length > 0}
+    <section class="success" aria-label="失効させた端末">
+      {#each revoked as device (device.device_key)}
+        <p role="status">
+          「{device.name}」は失効しました。{when(device.at)} から、この端末は署名も承認もできません。
+        </p>
+      {/each}
+      <p>
+        それまでに済ませた署名、許可、つないだアプリ、その端末が追加した端末は残ります。その端末に保存済みの内容は、見られることがあります。
+      </p>
+    </section>
+  {/if}
+
+  {#if !loaded}
+    <p role="status">確認しています…</p>
+  {:else if current === 1}
+    <section aria-labelledby="lost-title">
+      <h2 class="section" id="lost-title">
+        {revoked.length > 0 ? "ほかにも失くした端末はありますか？" : "失くした端末はどれですか？"}
+      </h2>
+      <p>
+        失効させるまで、失くした端末は署名も承認もでき、このブラウザを失効させることもできます。先にこれを済ませてください。
+      </p>
+      {#if changed}
+        <p class="warning" role="alert">端末の一覧が変わりました。もう一度確かめてください。</p>
+      {/if}
+      <ul class="plain lost">
+        {#each others as device (device.device_key)}
+          {@const grace = kitGraceMessage(device, now)}
+          <li class="card">
+            <b>{device.name}</b>
+            <p class="muted">
+              {KIND_LABELS[device.kind]}・追加 {when(device.created_at)}・鍵 {device.device_key.slice(
+                0,
+                8,
+              )}…
+            </p>
+            {#if device.kind === "recovery_kit"}
+              <p>
+                復旧キットはすぐには失効しません。失効させても 72
+                時間は使え、その間は、キットを持っている人が失効を取り消せます。
+              </p>
+            {/if}
+            {#if grace !== undefined}<p class="warning">{grace}</p>{/if}
+            <button type="button" class="secondary" disabled={busy} onclick={() => open(device)}>
+              {device.kind === "recovery_kit" ? "このキットを失くした" : "この端末を失くした"}
+            </button>
+          </li>
+        {/each}
+      </ul>
+      <div class="actions">
+        <button type="button" disabled={busy || stale} onclick={() => nothingLost()}>
+          {revoked.length > 0 ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
+        </button>
+      </div>
+    </section>
+  {:else if current === 2}
+    <section aria-labelledby="kit-title">
+      <h2 class="section" id="kit-title">新しい復旧キットを作ってください</h2>
+      <p>
+        復旧に使ったキットは失効しました。キットのページで「復旧済みのブラウザで新しいキットを作成」を選び、ファイルを安全な場所に保管してください。終わったら、この画面に戻ってください。
+      </p>
+      <p>
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
+        <a class="button" href={kitOrigin} target="_blank" rel="noopener noreferrer">
+          キットのページを開く
+        </a>
+      </p>
+    </section>
+  {:else if tab}
+    {#if addedAfter(list, self)}
+      <section aria-labelledby="rest-title">
+        <h2 class="section" id="rest-title">このタブの端末を失効させてください</h2>
+        <p>
+          ホーム画面の Rime
+          を開き、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+        </p>
+        <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
+      </section>
+    {:else}
+      <section aria-labelledby="rest-title">
+        <h2 class="section" id="rest-title">ホーム画面の Rime を追加してください</h2>
+        <p>
+          Safari の共有ボタンから「ホーム画面に追加」を選び、ホーム画面の Rime
+          で「この端末を追加してもらう」を押して招待コードを作ります。そのコードを、このタブの「端末を追加する」に貼り付けてください。
+        </p>
+        <p><a class="button" href={resolve("/devices?sheet=add")}>端末を追加する</a></p>
+      </section>
+    {/if}
+  {:else if app.push === "granted"}
+    <section aria-labelledby="rest-title">
+      <h2 class="section" id="rest-title">つないだアプリを確かめてください</h2>
+      <p>
+        このブラウザで、署名の確認を受け取れます。失くした端末がつないだアプリも残っているので、見覚えのないアプリは切断してください。
+      </p>
+      <p><a class="button" href={resolve("/clients")}>つないだアプリを見る</a></p>
+    </section>
+  {:else}
+    <section aria-labelledby="rest-title">
+      <h2 class="section" id="rest-title">通知を有効にしてください</h2>
+      <p>署名の確認をこのブラウザで受け取るには、通知の許可が要ります。</p>
+      <p><a class="button" href={resolve("/settings/notifications")}>通知の設定を開く</a></p>
+    </section>
+  {/if}
+{/if}
+
+{#if sheets.sheet?.kind === "device" && selected !== undefined}
+  {@const device = selected}
+  <DeviceDetailSheet
+    controller={sheets}
+    {device}
+    {self}
+    {now}
+    current={list?.current_kit_generation}
+    pending={false}
+    {busy}
+    gate={revocation.gate.state}
+    onRecheck={() => {
+      revocation.gate.recheck();
+    }}
+    error={message.error}
+    notice={message.notice}
+    onRevoke={() => {
+      revocation.ask(device);
+    }}
+    onCancelGrace={() => void revocation.cancelGrace(device)}
+  />
+{/if}
+
+<style>
+  .lost {
+    margin: 0 0 1rem;
+    padding: 0;
+    list-style: none;
+  }
+</style>
