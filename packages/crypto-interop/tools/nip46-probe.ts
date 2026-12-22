@@ -221,6 +221,7 @@ const KNOWN_REASONS = new Set([
   "not_connected",
   "blocked",
   "secret_used",
+  "secret_invalid",
   "rejected",
   "reserved_kind",
   "unsupported",
@@ -270,7 +271,7 @@ async function connect(
   const { signer, pool } = session(pointer, secretKey, CONNECT_WAIT_MS);
   try {
     await waitReady(pool);
-    out(`${stamp()} connect sent; approve on the iPhone confirmation page (waits up to 120 s)`);
+    out(`${stamp()} connect sent; waiting up to 120 s (a legacy build asks on the iPhone)`);
     const start = performance.now();
     await signer.connect();
     out(`${stamp()} connected in ${Math.round(performance.now() - start)} ms`);

@@ -1,4 +1,5 @@
 import { confirmationFromFragment } from "../ui/confirm-fragment.ts";
+import { clientTarget } from "../ui/client-link.ts";
 import {
   CONFIRM_NAVIGATION,
   CONFIRM_PATH,
@@ -83,6 +84,7 @@ export async function openNotificationTarget(
   const target = home
     ? new URL("/", origin)
     : (confirmationTarget(data.url, origin) ??
+      clientTarget(data.url, origin) ??
       (RIME_NOTIFICATION_PROBE ? probeTarget(data.url, origin) : null));
   if (target === null) {
     trace("click-invalid");

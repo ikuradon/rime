@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- three client libraries share one live server and device
-// oxlint-disable vitest/no-conditional-in-test, vitest/expect-expect -- the approver picks by method; `use` asserts
+// oxlint-disable vitest/no-conditional-in-test, vitest/expect-expect -- the approver skips a repeated wait; `use` asserts
 /*
  * The libraries real apps use (NDK, welshman, applesauce), each through its own public API on its default
  * settings, against the real server with no build flag. Relay URLs are written the way each library
@@ -27,7 +27,7 @@ import { afterAll, beforeAll, describe, expect, test, vi } from "vite-plus/test"
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
-import type { SharedSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
+import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
 import { fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
 import {
   dispose,
@@ -321,11 +321,7 @@ describe.skipIf(!e2eEnabled)("real client libraries on default settings", () => 
       if (row === undefined || decided.has(`${push.job_id}:${row.fence}`)) return;
       decided.add(`${push.job_id}:${row.fence}`);
       asked.push(row.display.method);
-      const choice: SharedSelection =
-        row.display.method === "connect"
-          ? { action: "once", template: "broad" }
-          : { action: "once" };
-      if (await mailbox.submit(row, choice, server.signed().now()))
+      if (await mailbox.submit(row, { action: "once" }, server.signed().now()))
         await worker.resume(device.account, push.job_id);
     });
     // The real server refreshes its local signer watch on its one-second tick.
@@ -390,8 +386,12 @@ describe.skipIf(!e2eEnabled)("real client libraries on default settings", () => 
   test.each(libraries)(
     "$name: bunker login, then signing and DMs",
     async (library) => {
-      const session = await answered("bunker login", library.bunker(await page.createBunkerUri()));
+      asked.length = 0;
+      const uri = await page.createBunkerUri(expandTemplate("broad", null));
+      const session = await answered("bunker login", library.bunker(uri));
       try {
+        // The user chose the scope before the URI was made, so the login asks nothing.
+        expect(asked).toEqual([]);
         await use(session);
       } finally {
         await session.close();

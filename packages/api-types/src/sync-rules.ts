@@ -23,6 +23,12 @@ export function knownSyncRules(id: string): SyncRules | undefined {
   return rules.find(({ rules_id }) => rules_id === id);
 }
 
+/** `id` names the entry `first` or a later one. Tied to the ID, so an entry merged in front of `first` changes nothing. */
+export function isSyncRulesFrom(id: string | undefined, first: string): boolean {
+  const start = rules.findIndex(({ rules_id }) => rules_id === first);
+  return start >= 0 && rules.slice(start).some(({ rules_id }) => rules_id === id);
+}
+
 /** The entire interval, including both endpoints, must be in one series. */
 export function isSyncRulesInSeries(id: string | undefined, through: SyncRules): boolean {
   return inSyncRulesSeries(rules, id, through);

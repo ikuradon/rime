@@ -9,8 +9,8 @@
  */
 import type { OutboundStatus } from "../../lib/signer/outbound-results.ts";
 import type { ConnectEnv, ConnectSigner, OutboundPort } from "../../lib/ui/connect-flow.svelte.ts";
-import { connectSecretTag } from "../../lib/signer/connect-tag.ts";
-import type { ConnectResult } from "../../lib/ui/connect-approval.ts";
+import type { PermissionsV2 } from "../../lib/sync/types.ts";
+import type { BunkerStatus } from "../../lib/ui/bunker-status.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 export interface HarnessConnectConfig {
@@ -133,22 +133,28 @@ function listGate(hooks: Record<string, unknown>): () => Promise<void> {
   return () => gate?.promise ?? Promise.resolve();
 }
 
-/**
- * シートの中の承認（docs/ui-sheets.md 4.5）の仕掛け。結果は本物なら確かめた権限ログから読むが、ここでは試験が
- * 決める（`inlineResult`）。読んだ回数（`inlineReads`）と、作り物の bunker URI の secret の印（SW が承認待ちの行に
- * 付けるものと同じ計算。`bunkerTag`）も渡す。
- */
-function inlineHooks(hooks: Record<string, unknown>): () => Promise<ConnectResult> {
-  let result: ConnectResult = { kind: "unknown" };
-  let reads = 0;
-  hooks["inlineResult"] = (next: ConnectResult) => {
-    result = next;
+/** 作った bunker URI の様子（docs/ui-sheets.md 4.5）。本物なら確かめた権限ログから読むが、ここでは試験が決める。 */
+function bunkerHooks(hooks: Record<string, unknown>) {
+  const waiting: BunkerStatus = { kind: "waiting", expiresAt: 4_102_444_800, remaining: 600 };
+  let status: BunkerStatus = waiting;
+  let scope: PermissionsV2 | undefined;
+  hooks["bunkerStatus"] = (next: BunkerStatus) => {
+    status = next;
   };
-  hooks["inlineReads"] = () => reads;
-  hooks["bunkerTag"] = () => connectSecretTag(HARNESS_BUNKER_SECRET);
-  return () => {
-    reads += 1;
-    return Promise.resolve(result);
+  hooks["bunkerScope"] = () => scope;
+  return {
+    read: () => Promise.resolve(status),
+    create: (chosen?: PermissionsV2) => {
+      scope = chosen;
+      status = waiting;
+      return Promise.resolve(
+        `bunker://${"c".repeat(64)}?relay=wss%3A%2F%2Frelay.example&secret=${HARNESS_BUNKER_SECRET}`,
+      );
+    },
+    cancel: () => {
+      status = { kind: "gone" };
+      return Promise.resolve();
+    },
   };
 }
 
@@ -170,7 +176,7 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
     });
   };
   hooks["expireOutbound"] = expireAll;
-  const inlineResult = inlineHooks(hooks);
+  const bunker = bunkerHooks(hooks);
   const outbound = fakeOutbound({
     held,
     counted: () => {
@@ -180,10 +186,8 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
     busy: busyChecks(hooks),
   });
   const signer: ConnectSigner = {
-    createBunkerUri: () =>
-      Promise.resolve(
-        `bunker://${"c".repeat(64)}?relay=wss%3A%2F%2Frelay.example&secret=${HARNESS_BUNKER_SECRET}`,
-      ),
+    createBunkerUri: bunker.create,
+    cancelBunkerUri: bunker.cancel,
     connectOutbound: async () => {
       const kind = await held();
       return { kind: kind === "completed" ? "completed" : "failed" };
@@ -193,6 +197,6 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
   return {
     shared: () => config.shared === true,
     signer: () => signer,
-    inlineResult,
+    bunkerStatus: bunker.read,
   };
 }

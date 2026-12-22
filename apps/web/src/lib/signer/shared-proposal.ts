@@ -8,12 +8,14 @@ import type {
   SignDetail,
 } from "../sync/shared-types.ts";
 import type { DecisionRecord } from "../sync/state.ts";
-import type { PermissionSnapshot } from "../sync/types.ts";
+import type { PermissionSnapshot, PermissionsV2 } from "../sync/types.ts";
+import { u64 } from "../sync/shared-wire.ts";
 import { alwaysConfirm, scopedOrConditional, signRule } from "./sign-rules.ts";
 import {
   canonicalPermissionClaims,
   isTemplate,
   knownKinds,
+  narrowScope,
   type PermissionTemplate,
 } from "./templates.ts";
 import { canReserveSignature } from "../sync/sign-window.ts";
@@ -107,6 +109,7 @@ function signSummary(kind: number, eventId: string | undefined, detail?: SignDet
 }
 
 export interface ProposalContext {
+  /** For `connect`, the later of the server's and this device's clock (`bunkerNow`). */
   now: number;
   userKey: string;
   relays: readonly string[];
@@ -120,6 +123,8 @@ export type SharedProposal = (Decision | { kind: "wait" }) & {
   pendingBinding?: string;
   burst?: true;
   autoSign?: { kind: number; reservedAt: number };
+  /** What a `connect` with the live bunker secret is granted. */
+  pairing?: PermissionsV2;
 };
 
 function automaticSignature(
@@ -151,8 +156,19 @@ export function sharedProposal(
   if (request.method === "unsupported") return { kind: "deny", reason: "unsupported" };
   if (request.method === "connect") {
     if (request.secret === null) return { kind: "deny", reason: "secret_required" };
-    if (!snapshot.secrets.has(request.secret)) return { kind: "deny", reason: "secret_used" };
-    return { kind: "ask" };
+    if (!u64(context.now)) return { kind: "wait" };
+    const { bunker } = snapshot;
+    // Used, expired, cancelled, replaced and unknown secrets are told apart nowhere in the log.
+    if (
+      bunker?.secret !== request.secret ||
+      context.now >= bunker.expiresAt ||
+      snapshot.members?.includes(bunker.author) !== true
+    )
+      return { kind: "deny", reason: "secret_invalid" };
+    return {
+      kind: "allow",
+      pairing: narrowScope(bunker.permissions, request.requestedPermissions),
+    };
   }
   if (row?.connected !== true) return { kind: "deny", reason: "not_connected" };
   const permissions = snapshot.permissionsV2?.(client);

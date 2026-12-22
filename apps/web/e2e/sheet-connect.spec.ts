@@ -9,6 +9,7 @@ import {
   dragDown,
   expectNoBodyLock,
   finishConnect,
+  harnessBunker,
   iPhone,
   markDocument,
   pc,
@@ -355,5 +356,45 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(connectSheet(page).getByLabel("bunker URI")).toHaveCount(0);
     await expect(connectSheet(page).getByLabel("nostrconnect://")).toHaveValue("");
     expect(await leaked()).toEqual([]);
+  });
+
+  test("版 2 の bunker URI: 範囲を選んでから作る。取り消し・期限切れ・つながった結果をシートで見る", async ({
+    page,
+  }) => {
+    await start(page, clients, true);
+    await openFromPage(page, clients);
+    const sheet = connectSheet(page);
+    await expect(
+      sheet.getByText(/作った URI は 10 分だけ、一つのアプリに一回だけ使えます/u),
+    ).toBeVisible();
+    const make = async (label: string) => {
+      await sheet.getByRole("radio", { name: new RegExp(`^${label}`, "u") }).check();
+      await sheet
+        .getByRole("button", { name: new RegExp(`^bunker URI を作る（${label}`, "u") })
+        .click();
+      await expect(sheet.getByLabel("bunker URI")).toHaveValue(/secret=harness-bunker-secret/u);
+      await expect(sheet.getByTestId("bunker-scope")).toContainText(
+        `この URI で許す範囲: ${label}`,
+      );
+      // 作るボタンはシートの下の方にある。押した後、URI が見える位置に来る。
+      await expect(sheet.getByLabel("bunker URI")).toBeInViewport();
+    };
+    const status = sheet.getByTestId("bunker-status");
+
+    await make("基本");
+    // 署名器に渡した範囲が、選んだカードと同じ（最小は自動署名なし、基本は kind 1 を含む）。
+    expect(await harnessBunker(page, "bunkerScope")).toMatchObject({
+      signKinds: expect.arrayContaining([1]),
+    });
+    await sheet.getByRole("button", { name: "この URI を取り消す" }).click();
+    await expect(status).toContainText("この URI を取り消しました。");
+    await expect(sheet.getByLabel("bunker URI")).toHaveCount(0);
+
+    await make("最小");
+    expect(await harnessBunker(page, "bunkerScope")).toMatchObject({ signKinds: [] });
+    await harnessBunker(page, "bunkerStatus", { kind: "expired" });
+    await expect(status).toContainText("この URI は期限が切れました。");
+    await expect(status).toBeInViewport();
+    await expect(sheet.getByLabel("bunker URI")).toHaveCount(0);
   });
 });

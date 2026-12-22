@@ -976,42 +976,49 @@ test.skipIf(!e2eEnabled)(
       const { signer, api, log, signerKey } = sourceA;
       // The intake service refreshes its signer watches on a one-second tick.
       await delay(1100);
-      const target = new URL(await signer.createBunkerUri());
+      const target = new URL(await signer.createBunkerUri({ signKinds: [], crypto: [] }));
       const secret = target.searchParams.get("secret");
       assert(secret !== null, "bunker setup returned its one-use code");
       const caller = generateSecretKey();
       const pool = new SimplePool({ enablePing: false });
       try {
         const client = getPublicKey(caller);
-        const content = nip44.encrypt(
-          JSON.stringify({ id: opId(), method: "connect", params: [signerKey, secret] }),
-          nip44.utils.getConversationKey(caller, signerKey),
-        );
-        const event = finalizeEvent(
-          {
-            kind: 24133,
-            tags: [["p", signerKey]],
-            content,
-            created_at: api.now(),
-          },
-          caller,
-        );
-        await Promise.any(pool.publish([fixture.builtin], event));
-        // The inbound job ID is the hash of the account and the Relay event.
-        const job = createHash("sha256")
-          .update(accountId + event.id, "hex")
-          .digest("hex");
         const jobs = new Jobs(api);
-        await expect
-          .poll(
-            () =>
-              jobs.outcome(job).catch((error: unknown) => {
-                if (!isApiError(error, "not_found")) throw error;
-              }),
-            { timeout: 12_000 },
-          )
-          .toMatchObject({ state: "open" });
-        expect((await signer.handleShared(await jobs.outcome(job))).kind).toBe("deferred");
+        const receive = async (method: string, params: string[]) => {
+          const content = nip44.encrypt(
+            JSON.stringify({ id: opId(), method, params }),
+            nip44.utils.getConversationKey(caller, signerKey),
+          );
+          const event = finalizeEvent(
+            {
+              kind: 24133,
+              tags: [["p", signerKey]],
+              content,
+              created_at: api.now(),
+            },
+            caller,
+          );
+          await Promise.any(pool.publish([fixture.builtin], event));
+          // The inbound job ID is the hash of the account and the Relay event.
+          const id = createHash("sha256")
+            .update(accountId + event.id, "hex")
+            .digest("hex");
+          await expect
+            .poll(
+              () =>
+                jobs.outcome(id).catch((error: unknown) => {
+                  if (!isApiError(error, "not_found")) throw error;
+                }),
+              { timeout: 12_000 },
+            )
+            .toMatchObject({ state: "open" });
+          return { id, result: await signer.handleShared(await jobs.outcome(id)) };
+        };
+        expect((await receive("connect", [signerKey, secret])).result.kind).toBe("completed");
+        const { id: job, result } = await receive("sign_event", [
+          JSON.stringify({ kind: 1, created_at: api.now(), content: "waits", tags: [] }),
+        ]);
+        expect(result.kind).toBe("deferred");
         const snapshot = await current(log);
         const wait = [...(snapshot.shared?.pendingApprovals.values() ?? [])].find(
           ({ record }) => record.jobId === job,
@@ -1032,7 +1039,6 @@ test.skipIf(!e2eEnabled)(
               pendingSeq: wait.originSeq,
               pendingAuthor: wait.author,
               action: "always",
-              template: "minimal",
             })
           )?.result,
         ).toBe("appended");
@@ -1064,7 +1070,8 @@ test.skipIf(!e2eEnabled)(
         expect(carried.shared?.choices).toEqual(known.shared?.choices);
         expect(carried.shared?.historyCandidates).toEqual(known.shared?.historyCandidates);
         expect(carried.shared?.unreconciled?.has(job)).toBe(true);
-        expect(carried.clients.get(client)?.connected).not.toBe(true);
+        // The open choice of the revoked device grants nothing.
+        expect(carried.permissionsV2?.(client)?.signKinds).toEqual([]);
       } finally {
         caller.fill(0);
         pool.destroy();

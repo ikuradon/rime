@@ -64,10 +64,21 @@ export async function jobAfter(server, client, previous) {
   return server.latest(client.key);
 }
 
+/** API 2: the scope is chosen before the URI exists, and the app that pastes it needs no approval. */
+export async function makeBunkerUri(page) {
+  const scope = page.getByRole("group", { name: "bunker URI で許す範囲を選ぶ" });
+  await scope.getByRole("radio", { name: /^基本/u }).check();
+  await page.getByRole("button", { name: /^bunker URI を作る（基本/u }).click();
+  return page.getByLabel("bunker URI", { exact: true });
+}
+
 async function connectClient(first, server, protocol) {
+  const legacy = protocol === "legacy";
   await first.page.goto(`${webOrigin}/connect`);
-  await button(first.page, "bunker URI を作る").click();
-  const uri = first.page.getByLabel("bunker URI", { exact: true });
+  if (legacy) await button(first.page, "bunker URI を作る").click();
+  const uri = legacy
+    ? first.page.getByLabel("bunker URI", { exact: true })
+    : await makeBunkerUri(first.page);
   await expect(uri).toBeVisible();
   const client = await c3Client(await uri.inputValue(), relayUrl);
   try {
@@ -75,22 +86,17 @@ async function connectClient(first, server, protocol) {
     const request = await client.connect();
     const job = await jobAfter(server, client);
     await first.deliver(job);
-    await expect
-      .poll(() => server.latest(client.key).state)
-      .toBe(protocol === "legacy" ? "leased" : "awaiting_approval");
-    const query = new URLSearchParams({
-      account: job.account,
-      job: job.job,
-      deadline: String(job.deadline),
-    });
-    await first.page.goto(`${webOrigin}/confirm?${query.toString()}`);
-    if (protocol === "legacy") {
+    if (legacy) {
+      await expect.poll(() => server.latest(client.key).state).toBe("leased");
+      const query = new URLSearchParams({
+        account: job.account,
+        job: job.job,
+        deadline: String(job.deadline),
+      });
+      await first.page.goto(`${webOrigin}/confirm?${query.toString()}`);
       await first.page.getByRole("switch", { name: "イベントに署名する", exact: true }).check();
       await first.page.getByLabel("署名を許す kind").fill("1");
       await button(first.page, "承認する").click();
-    } else {
-      await first.page.getByRole("radio", { name: /^基本/u }).check();
-      await first.page.getByRole("button", { name: /^つなぐ（基本/u }).click();
     }
     await expect.poll(() => server.latest(client.key).state).toBe("completed");
     await expect.poll(() => client.connected(request)).toBe(true);

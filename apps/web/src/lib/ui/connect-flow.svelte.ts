@@ -9,21 +9,21 @@
  * 処理（bunker URI の作成、nostrconnect:// の確認と送信、保存した結果の照会）は、今の `/connect` の画面と同じ。
  * 置き場所と表示だけを変える。
  */
-import type { JobOutcome } from "@rime/api-types";
 import { untrack } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import { current } from "../signer/ledger.ts";
-import { connectSecretTag } from "../signer/connect-tag.ts";
 import type { Permissions } from "../policy/index.ts";
+import { bunkerClock } from "../sync/bunker.ts";
+import type { PermissionsV2 } from "../sync/types.ts";
 import type {
   OutboundStatus,
   ReviewedConnection,
   SharedOutbound,
 } from "../signer/outbound-results.ts";
-import type { PermissionTemplate } from "../signer/templates.ts";
+import { expandTemplate, type PermissionTemplate } from "../signer/templates.ts";
 import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
-import { connectResult, type BoundJob, type ConnectResult } from "./connect-approval.ts";
+import { bunkerSettled, bunkerStatus, type BunkerStatus } from "./bunker-status.ts";
 import { describeError } from "./messages.ts";
 import { BUNKER_URI_MS, within } from "./storage-stall.ts";
 import { readNostrConnect, templatePermissions, type NostrConnectInfo } from "./permissions.ts";
@@ -37,7 +37,9 @@ export type OutboundPort = Pick<SharedOutbound, "list" | "check" | "review" | "c
 
 /** この画面で使う署名器の操作。 */
 export interface ConnectSigner {
-  createBunkerUri(): Promise<string>;
+  /** `scope` は版 2 だけ（URI を作る前に選んだ範囲）。 */
+  createBunkerUri(scope?: PermissionsV2): Promise<string>;
+  cancelBunkerUri(secret: string): Promise<void>;
   connectOutbound(uri: string, permissions: Permissions): Promise<{ kind: string }>;
   readonly sharedOutbound: OutboundPort;
 }
@@ -47,20 +49,15 @@ export interface ConnectEnv {
   /** 共有（API 版 2）のアカウント。 */
   shared(account: Account): boolean;
   signer(account: Account): ConnectSigner;
-  /** シートの中で出した承認（4.5）が終わったあと、確かめた権限ログから何が起きたかを読む。 */
-  inlineResult?(
-    account: Account,
-    outcome: JobOutcome,
-    bound: BoundJob,
-    secret: string,
-  ): Promise<ConnectResult>;
+  /** 作った bunker URI の今の様子を、確かめた権限ログから読む（版 2。4.5）。 */
+  bunkerStatus(account: Account, secret: string, expiresAt?: number): Promise<BunkerStatus>;
 }
 
 const pageEnv: ConnectEnv = {
   shared: (account) => account.api.protocol === 2,
   signer: (account) => pageSigner(account),
-  inlineResult: async (account, outcome, bound, secret) =>
-    connectResult(await current(account.log), outcome, bound, secret),
+  bunkerStatus: async (account, secret, expiresAt) =>
+    bunkerStatus(await current(account.log), secret, bunkerClock(account.api), expiresAt),
 };
 
 let harnessEnv: ConnectEnv | undefined;
@@ -138,6 +135,8 @@ function released(): void {
   });
 }
 
+/** 出している bunker URI の様子を読み直す間隔。 */
+const BUNKER_POLL_MS = 3000;
 export const CONNECTED = "つながりました。クライアントの画面で確かめてください。";
 /** B1 (t443): the bunker URI's Writer call has not settled within `BUNKER_URI_MS`. Only what is known. */
 export const BUNKER_PENDING_NOTICE =
@@ -150,8 +149,14 @@ export const NOT_CONNECTED =
 export class ConnectFlow {
   /** 作った bunker URI。シートを閉じると消す（4.2: 閉じると、この URI はもう表示しない）。 */
   bunker = $state("");
-  /** その URI を作ったアカウント（シートの中の承認は、このアカウントの間だけ出す。4.5）。 */
-  #bunkerAccount = $state.raw<Account>();
+  /** 次に作る URI で許す範囲（版 2。作る前に選ぶ）。 */
+  bunkerTemplate = $state<PermissionTemplate>("minimal");
+  /** 出している URI と、それを作ったアカウント・範囲（版 2。4.5）。 */
+  #issued = $state.raw<{ account: Account; secret: string; template: PermissionTemplate }>();
+  /** 最後に読めた様子。まだ読めていなければ無い。 */
+  #status = $state.raw<BunkerStatus>();
+  /** 利用者がこのシートで取り消した。 */
+  bunkerCancelled = $state(false);
   /** シートの中だけの誤り（形式の誤り・読み取りの失敗・bunker URI の作成の失敗）。閉じると消す。 */
   error = $state("");
   /** この部品の中の、bunker URI の作成・接続一覧の照会の間。 */
@@ -215,32 +220,77 @@ export class ConnectFlow {
     });
   }
 
-  /**
-   * 見せている bunker URI の secret と、その device-local の印（4.5）。URI を見せていない・作ったアカウントが今の
-   * アカウントでない・版 2 でないときは無い。シートの中の承認は、この印と同じ印の承認待ちだけを出す。
-   */
-  readonly bunkerBinding = $derived.by(() => {
-    const account = this.#bunkerAccount;
-    const secret =
-      this.bunker === "" || account === undefined || app.account !== account || !this.shared
-        ? null
-        : new URL(this.bunker).searchParams.get("secret");
-    return account === undefined || secret === null || secret === ""
-      ? undefined
-      : { account, secret, tag: connectSecretTag(secret) };
-  });
+  /** 出している URI の範囲と様子（版 2）。作ったアカウントが今のアカウントでなければ無い。 */
+  readonly bunkerIssued = $derived(
+    this.#issued !== undefined && this.#issued.account === app.account
+      ? { template: this.#issued.template, status: this.#status }
+      : undefined,
+  );
 
-  /** シートの中で出した承認の結果を、確かめた権限ログから読む（4.5）。読めない作りなら `unknown`。 */
-  inlineResult(
-    account: Account,
-    outcome: JobOutcome,
-    bound: BoundJob,
-    secret: string,
-  ): Promise<ConnectResult> {
-    return (
-      connectEnv().inlineResult?.(account, outcome, bound, secret) ??
-      Promise.resolve({ kind: "unknown" })
+  /**
+   * 出している bunker URI の様子を、シートを開いて見ている間だけ、決まるまで読み直す（4.5）。部品の `$effect` の中で
+   * 呼び、返した関数で止める。
+   */
+  watchBunker(): () => void {
+    const issued = this.#issued;
+    if (issued === undefined) return noop;
+    let reading = false;
+    const refresh = async (): Promise<void> => {
+      if (reading || bunkerSettled(this.#status) || document.visibilityState !== "visible") return;
+      reading = true;
+      try {
+        await this.#readBunker(issued);
+      } finally {
+        reading = false;
+      }
+    };
+    const wake = (): void => {
+      void refresh().catch(() => {});
+    };
+    queueMicrotask(wake);
+    document.addEventListener("visibilitychange", wake);
+    const interval = setInterval(wake, BUNKER_POLL_MS);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }
+
+  async #readBunker(issued: { account: Account; secret: string }): Promise<void> {
+    const known = this.#status;
+    const status = await connectEnv().bunkerStatus(
+      issued.account,
+      issued.secret,
+      known?.kind === "waiting" ? known.expiresAt : undefined,
     );
+    if (this.#issued !== issued || bunkerSettled(this.#status)) return;
+    this.#status = status;
+    // 使い終えた URI は、もう見せない。
+    if (status.kind !== "waiting") this.bunker = "";
+  }
+
+  /** 「この URI を取り消す」。先にアプリが使っていたら、その結果を出す。 */
+  async cancelBunker(): Promise<void> {
+    const issued = this.#issued;
+    if (issued === undefined || this.busy) return;
+    this.#busy = true;
+    this.#clearErrors();
+    try {
+      await connectEnv().signer(issued.account).cancelBunkerUri(issued.secret);
+      await this.#readBunker(issued);
+      if (this.#issued === issued && this.#status?.kind === "gone") this.bunkerCancelled = true;
+    } catch (cause) {
+      if (this.#issued === issued) this.error = describeError(cause);
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  #forgetBunker(): void {
+    this.bunker = "";
+    this.#issued = undefined;
+    this.#status = undefined;
+    this.bunkerCancelled = false;
   }
 
   /** 「つなぐ」を押したあと、送信が終わるまで（4.2 のガード）。同じ文書のどのページの送信でも。 */
@@ -390,20 +440,23 @@ export class ConnectFlow {
     this.#busy = true;
     issuing.add(account.accountId);
     this.#clearErrors();
-    this.bunker = "";
+    this.#forgetBunker();
+    const template = this.bunkerTemplate;
+    const scope = this.shared ? expandTemplate(template, null) : undefined;
     const stillAsked = (): boolean => run === this.#bunkerRun && app.account === account;
     const show = (outcome: { uri: string } | { cause: unknown }, late: boolean): void => {
       if (!stillAsked()) return;
       if ("uri" in outcome) {
-        this.#bunkerAccount = account;
         this.bunker = outcome.uri;
+        const secret = new URL(outcome.uri).searchParams.get("secret");
+        if (scope !== undefined && secret !== null) this.#issued = { account, secret, template };
         // A late URI never clears an error of a later action.
         if (!late) this.error = "";
       } else if (!late || this.error === "") this.error = describeError(outcome.cause);
     };
     const settled = (async (): Promise<{ uri: string } | { cause: unknown }> => {
       try {
-        return { uri: await connectEnv().signer(account).createBunkerUri() };
+        return { uri: await connectEnv().signer(account).createBunkerUri(scope) };
       } catch (cause) {
         return { cause };
       } finally {
@@ -522,8 +575,8 @@ export class ConnectFlow {
    */
   sheetClosed(): void {
     this.#bunkerRun += 1;
-    this.bunker = "";
-    this.#bunkerAccount = undefined;
+    this.#forgetBunker();
+    this.bunkerTemplate = "minimal";
     this.error = "";
     this.scanning = false;
     this.pasted = "";

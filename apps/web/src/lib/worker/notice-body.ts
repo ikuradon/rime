@@ -2,7 +2,9 @@ import { burstWarning } from "../signer/shared-proposal.ts";
 import { isHttpMethod, isZapAmount } from "../sync/policy-display.ts";
 import { normalizeHttpUrl, query } from "../sync/scope.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
+import type { Pairing } from "../sync/types.ts";
 import { shortKey, toMeta, unverifiedText } from "../ui/client-meta.ts";
+import { scopeText } from "../ui/scope-text.ts";
 import { NOTICE_ASK } from "./notice.ts";
 
 /** Only the two allowlisted kind-specific summaries are projected to the lock screen. */
@@ -71,6 +73,22 @@ function operationLabel(method: string): string {
   }
 }
 
+function claimedApp({ clientMetadata: meta }: ApprovalDisplay, client: string): string {
+  return meta === null || meta === undefined
+    ? shortKey(client)
+    : unverifiedText(toMeta(meta.name, meta.host === null ? null : `https://${meta.host}`), client);
+}
+
+/** bunker URI でつながった後の知らせ。つなぐ範囲は URI を作る前に選んであるので、承認は求めない。 */
+export function pairingNoticeBody(
+  details: boolean,
+  { client, display, permissions }: Pick<Pairing, "client" | "display" | "permissions">,
+): string {
+  if (!details) return "アプリがつながりました。開いて確かめてください";
+  const app = display === undefined ? shortKey(client) : claimedApp(display, client);
+  return `${app} がつながりました · ${scopeText(permissions)} · 切断はここから`;
+}
+
 export function sharedNoticeBody(
   details: boolean,
   automatic: boolean,
@@ -79,14 +97,7 @@ export function sharedNoticeBody(
 ): string {
   if (!details || display === undefined || client === undefined)
     return automatic ? "要求を自動処理しました" : NOTICE_ASK;
-  const meta = display.clientMetadata;
-  const app =
-    meta === null || meta === undefined
-      ? shortKey(client)
-      : unverifiedText(
-          toMeta(meta.name, meta.host === null ? null : `https://${meta.host}`),
-          client,
-        );
+  const app = claimedApp(display, client);
   const status = automatic ? "を自動処理しました" : "の承認が必要です";
   const extra = detail(display);
   return `${app} · ${operationLabel(display.method)}${status}${extra === undefined ? "" : ` · ${extra}`}`;

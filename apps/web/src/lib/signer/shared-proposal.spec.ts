@@ -364,9 +364,55 @@ test("session control, unknown methods, and connect keep their policy order", ()
     metadata: null,
   } as const;
   expect(evaluate(connect)).toEqual({ kind: "deny", reason: "secret_required" });
-  expect(evaluate({ ...connect, secret: "not-issued" }).kind).toBe("deny");
-  for (const template of ["minimal", "basic", "broad"] as const)
-    expect(validSelection(displayFor(client, user, connect), { action: "once", template })).toBe(
-      true,
+  expect(evaluate({ ...connect, secret: "not-issued" })).toEqual({
+    kind: "deny",
+    reason: "secret_invalid",
+  });
+});
+
+describe("t507: a connection by bunker URI", () => {
+  const secret = "5e".repeat(32);
+  const author = "ab".repeat(32);
+  const bunker = {
+    secret,
+    author,
+    expiresAt: now + 1,
+    permissions: { signKinds: [1, 7], crypto: [] },
+  };
+  const base = { ...snapshot(), members: [author], bunker };
+  const stranger = "bb".repeat(32);
+  const pair = (
+    from: PermissionSnapshot,
+    {
+      at = now,
+      perms = null,
+      app = stranger,
+    }: { at?: number; perms?: string | null; app?: string } = {},
+  ) =>
+    sharedProposal(
+      from,
+      app,
+      { id, method: "connect", secret, requestedPermissions: perms, metadata: null },
+      { now: at, userKey: user, relays: [] },
     );
+  const refused = { kind: "deny", reason: "secret_invalid" };
+
+  test("grants the scope of the URI without asking, and the app can only narrow it", () => {
+    expect(pair(base)).toEqual({ kind: "allow", pairing: bunker.permissions });
+    expect(pair(base, { perms: "sign_event:7,sign_event:0,nip44_encrypt" })).toEqual({
+      kind: "allow",
+      pairing: { signKinds: [7], crypto: [] },
+    });
+  });
+
+  test("refuses from the deadline on, waits without a clock, and refuses a revoked issuer", () => {
+    expect(pair(base, { at: bunker.expiresAt })).toEqual(refused);
+    expect(pair(base, { at: Number.NaN })).toEqual({ kind: "wait" });
+    expect(pair({ ...base, members: [user] })).toEqual(refused);
+  });
+
+  test("a blocked app stays refused", () => {
+    const blocked = { ...base, clients: new Map([[client, { ...row, blocked: true }]]) };
+    expect(pair(blocked, { app: client })).toEqual({ kind: "deny", reason: "blocked" });
+  });
 });

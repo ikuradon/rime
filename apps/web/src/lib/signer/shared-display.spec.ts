@@ -31,7 +31,14 @@ function snapshot(): PermissionSnapshot {
     clients: new Map(),
     permissionsV2: () => {},
     pending: new Map(),
-    secrets: new Set([secret]),
+    secrets: new Set(),
+    members: [user],
+    bunker: {
+      secret,
+      author: user,
+      expiresAt: 1600,
+      permissions: { signKinds: [1, 7], crypto: [] },
+    },
     currentRequest() {},
   };
 }
@@ -60,7 +67,7 @@ test("the claim changes only the display, never the automatic decision or select
   const decisions = requests.map((request) =>
     sharedProposal(snapshot(), client, request, { now: 1000, userKey: user, relays: [] }),
   );
-  expect(decisions[0]).toEqual({ kind: "ask" });
+  expect(decisions[0]).toEqual({ kind: "allow", pairing: { signKinds: [1], crypto: [] } });
   expect(decisions.slice(1)).toEqual([decisions[0], decisions[0]]);
   for (const request of requests) {
     const display = withClaimedClient(displayFor(client, user, request), request);

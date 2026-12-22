@@ -1,8 +1,8 @@
 /**
- * The one page-side write of a shared approval choice (v2). The confirmation page (`/confirm`) and the connect sheet's
- * inline approval (docs/ui-sheets.md 4.5) both use it: check the server outcome, compare-and-set the device's mailbox
- * row from `ready` to `submitted` (`SharedMailbox.submit`), then wake the worker with `approval.resume`. The worker
- * alone appends `approval_choice`, writes the decision and answers the app. A page never does.
+ * The one page-side write of a shared approval choice (v2), used by the confirmation page (`/confirm`): check the
+ * server outcome, compare-and-set the device's mailbox row from `ready` to `submitted` (`SharedMailbox.submit`), then
+ * wake the worker with `approval.resume`. The worker alone appends `approval_choice`, writes the decision and answers
+ * the app. A page never does.
  */
 import type { SharedSelection } from "../signer/shared-proposal.ts";
 import { SharedMailbox, type SharedApprovalRow } from "../worker/shared-mailbox.ts";

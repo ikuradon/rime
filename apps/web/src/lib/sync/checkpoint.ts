@@ -14,6 +14,7 @@ import {
   type State,
 } from "./state.ts";
 import { readSharedCheckpoint, writeSharedCheckpoint } from "./shared-checkpoint.ts";
+import { carryBunker } from "./bunker.ts";
 import { isClientMetadata, isPermissionsV2 } from "./shared-wire.ts";
 import { assertScopeReservations, isProvisional } from "./scope.ts";
 import {
@@ -58,7 +59,7 @@ export function checkpointState(
   requests: RequestState[],
   version: 2 | 3 | 4 = 2,
 ): Uint8Array {
-  invariant(version >= 3 || state.shared === undefined);
+  invariant(version >= 3 || (state.shared === undefined && state.bunker === undefined));
   const outboundAuthors = [...state.pending.values()]
     .flatMap(({ record, author }) => {
       if (record.kind !== "decision" || record.outbound === undefined) return [];
@@ -84,6 +85,7 @@ export function checkpointState(
       },
     ]),
     secrets: [...state.secrets],
+    ...(state.bunker === undefined ? {} : { bunker: state.bunker }),
     requests,
     ...(outboundAuthors.length === 0 ? {} : { outboundAuthors }),
     ...(unreconciled.length === 0 ? {} : { unreconciled }),
@@ -95,6 +97,7 @@ export function readCheckpoint(
   opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
   base: SyncHead,
   signerKey?: string,
+  rulesId?: string,
   maximumVersion = 4,
 ): State {
   const raw = decode(opened.state);
@@ -119,6 +122,7 @@ export function readCheckpoint(
     invariant(hex(secret) && !state.secrets.has(secret));
     state.secrets.add(secret);
   }
+  carryBunker(state, raw["bunker"], version, rulesId);
   for (const request of raw["requests"] as unknown[]) {
     invariant(isRequestState(request, base.seq, version));
     const key = requestKey(request.original);

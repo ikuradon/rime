@@ -7,7 +7,7 @@ import { serverInfo } from "../api/test-support.ts";
 import type { PushResult } from "../signer/index.ts";
 import type { Jobs } from "../signer/jobs.ts";
 import type { StageNotifier } from "../signer/stage.ts";
-import type { PermissionLog, PermissionSnapshot } from "../sync/types.ts";
+import type { Pairing, PermissionLog, PermissionSnapshot } from "../sync/types.ts";
 import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
@@ -107,6 +107,7 @@ async function rig() {
     shared.choices.set(key, { author: device, originSeq: 2, createdAt: 100, record });
     return Promise.resolve({ result: "appended", seq: 2 });
   });
+  const paired = vi.fn<NonNullable<PermissionSnapshot["pairing"]>>();
   const catchUp: PermissionLog["catchUp"] = () =>
     Promise.resolve({
       result: "current",
@@ -115,6 +116,7 @@ async function rig() {
         members: [device],
         lastNarrowing: () => narrowing,
         pending: new Map(),
+        pairing: paired,
       } as unknown as PermissionSnapshot,
     });
   const make = (
@@ -180,6 +182,7 @@ async function rig() {
     written,
     shared,
     current,
+    paired,
     make,
     outcome(next: JobOutcome) {
       outcome = next;
@@ -2611,72 +2614,62 @@ test("the SW shows the update when resuming a submitted approval against newer r
   }
 });
 
-describe("t418: the connect secret tag (docs/ui-sheets.md 4.5)", () => {
-  const tag = hex(9);
-  const open: JobOutcome = { job_id: job, state: "open", session_applied: false };
-
-  /** A push whose run defers this job at `fence` with `result` (the outcome then waits at fence 1). */
-  async function deferred(result: PushResult) {
-    const r = await rig();
-    r.outcome(open);
-    r.run.mockImplementationOnce(() => {
-      r.outcome(wait);
-      return Promise.resolve(result);
-    });
-    await r.make().push(push);
-    expect(r.run).toHaveBeenCalledOnce();
-    return r;
-  }
-
-  test("a connect this device deferred stores its tag on the ready row of that fence", async () => {
-    const r = await deferred({ kind: "deferred", fence: 1, connectTag: tag });
-    expect(await r.mailbox.read({ account, device, job })).toMatchObject({
-      phase: "ready",
-      fence: 1,
-      connectTag: tag,
-    });
-  });
+describe("t507: an app that connected by bunker URI without an approval", () => {
+  const pairing: Pairing = {
+    client,
+    jobId: job,
+    permissions: { signKinds: [1, 6, 7, 16, 1111], crypto: [] },
+    display: {
+      appName: "0404",
+      method: "connect",
+      clientMetadata: { name: "Example Notes", host: "notes.example" },
+    },
+    state: "connected",
+  };
+  const eventId = hex(7);
+  const named =
+    "未検証のアプリ 『Example Notes』 · 04040404…040404（未検証のサイト notes.example） がつながりました · 追加した自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト ほか 1 種類 · 切断はここから";
+  const url = `/clients?sheet=client&c=${client.slice(0, 16)}`;
 
   test.each([
-    ["from another fence", { kind: "deferred", fence: 2, connectTag: tag }],
-    ["absent", { kind: "deferred" }],
-  ] as const)("a tag %s leaves the row unbound", async (_case, result) => {
-    const r = await deferred(result);
-    const row = await r.mailbox.read({ account, device, job });
-    expect(row).toMatchObject({ phase: "ready", fence: 1 });
-    expect(row).not.toHaveProperty("connectTag");
-  });
-
-  test("a row projected by a tick (another device deferred) carries no tag", async () => {
+    [true, named],
+    [false, "アプリがつながりました。開いて確かめてください"],
+  ])("always tells the user, with a link to disconnect it (details: %s)", async (details, body) => {
     const r = await rig();
-    await r.make().tick(account);
-    const row = await r.mailbox.read({ account, device, job });
-    expect(row).toMatchObject({ phase: "ready" });
-    expect(row).not.toHaveProperty("connectTag");
+    await savePreferences(r.pageDb(), details, false);
+    r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
+    r.outcome({
+      job_id: job,
+      state: "completed",
+      session_applied: true,
+      response_event_id: eventId,
+    });
+    r.run.mockResolvedValueOnce({
+      kind: "completed",
+      eventId,
+      automatic: true,
+      client,
+      display: must(pairing.display),
+      paired: pairing.permissions,
+    });
+    await r.make().push(push);
+    const shown = r.show.mock.lastCall?.[0].options;
+    expect(shown).toMatchObject({ body, tag: jobTag(account, job), data: { url } });
+    expect(shown?.body).not.toContain("承認");
   });
 
-  test("the tag stays through the submitted and accepted row, and a new fence drops it", async () => {
-    const r = await deferred({ kind: "deferred", fence: 1, connectTag: tag });
-    const row = await r.mailbox.read({ account, device, job });
-    if (row === undefined) throw new Error("missing projected form");
-    await expect(r.mailbox.submit(row, { action: "deny" }, 100)).resolves.toBe(true);
-    expect(await r.mailbox.read(row)).toMatchObject({ phase: "submitted", connectTag: tag });
-    await r.make().resume(account, job);
-    expect(r.written).toHaveBeenCalledOnce();
-    expect(await r.mailbox.read(row)).toMatchObject({ phase: "accepted", connectTag: tag });
-    // A reconfirm at fence 2 deferred elsewhere: the new form is unbound.
-    const next = { ...pending, approvalFence: 2 };
-    r.shared.pendingApprovals.set(approvalKey(next), {
-      author: hex(8),
-      originSeq: 3,
-      createdAt: 100,
-      record: next,
+  test("a device that gets the push after another one finished shows the same notice", async () => {
+    const r = await rig();
+    r.paired.mockReturnValue(pairing);
+    r.outcome({
+      job_id: job,
+      state: "completed",
+      session_applied: true,
+      response_event_id: eventId,
     });
-    r.outcome({ ...wait, approval: { fence: 2, deadline } });
-    await r.make().tick(account);
-    const again = await r.mailbox.read(row);
-    expect(again).toMatchObject({ phase: "ready", fence: 2 });
-    expect(again).not.toHaveProperty("connectTag");
+    await r.make().push(push);
+    expect(r.run).not.toHaveBeenCalled();
+    expect(r.show.mock.lastCall?.[0].options).toMatchObject({ body: named, data: { url } });
   });
 });
 
