@@ -148,6 +148,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "a57cb7dc597e4f55774878c726811cc4c6c4b6abd7e71681e2a9b140abb79368",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t504: packages/crypto-interop の試験だけの依存（NDK・welshman・applesauce と、welshman の @noble/hashes の override）を足し、pnpm-lock.yaml が変わった。製品と同期のコードは変えない。lockfile の importers から依存をたどり、apps/web・apps/kit・packages/api-types が解決する snapshot の集合が、変更の前（t501 の 538ab682）と後で同じ（230・216・202 件、増減なし）ことを確かめた。Cargo.lock は変わらない。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }
