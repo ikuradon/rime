@@ -2,7 +2,7 @@
   "name": "@rime/crypto-interop",
   "version": "0.0.0",
   "private": true,
-  "description": "Checks rime-core's signatures and ciphertexts with nostr-tools (an independent implementation).",
+  "description": "Checks rime-core with nostr-tools, and the running server with real client libraries.",
   "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "scripts": {
@@ -10,7 +10,15 @@
     "test": "vp test"
   },
   "devDependencies": {
+    "@nostr-dev-kit/ndk": "3.0.3",
     "@types/node": "26.6.6",
+    "@welshman/lib": "0.16.1",
+    "@welshman/net": "0.16.1",
+    "@welshman/signer": "0.16.1",
+    "@welshman/util": "0.16.1",
+    "applesauce-core": "7.2.0",
+    "applesauce-relay": "7.3.0",
+    "applesauce-signers": "7.4.0",
     "nostr-tools": "2.26.1",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
