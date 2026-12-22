@@ -303,13 +303,12 @@ async function proposedDecision(
   const wait = outcome.approval;
   if (
     parsed.request.method === "connect" &&
-    parsed.request.signer === options.signerKey &&
     (await activeSession(jobs, job, snapshot, options.signerKey, identity.client))
   ) {
     return { ...base, decision: { kind: "allow" } };
   }
   const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
-  const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request, {
+  const evaluated = sharedProposal(snapshot, identity.client, parsed.request, {
     now,
     userKey: options.userKey,
     relays: job.request.relays,
@@ -726,7 +725,7 @@ async function authorizeLatest(
     return { kind: "deny", reason: "not_connected" } as const;
   if (authorization.kind === "deny" || request?.method !== "sign_event") return authorization;
   const now = await signatureTime(jobs.api);
-  const evaluated = sharedProposal(snapshot, identity.client, signerKey, request, {
+  const evaluated = sharedProposal(snapshot, identity.client, request, {
     now,
     userKey,
     relays: job.request.relays,

@@ -4,7 +4,6 @@ import { decide, type ClientRecord, type Nip46Request } from "./index.ts";
 const connect: Nip46Request = {
   method: "connect",
   id: "1",
-  signer: "b",
   secret: null,
   requestedPermissions: "sign_event:1",
   metadata: null,

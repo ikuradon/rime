@@ -509,7 +509,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       try {
         await expect(
           client.sendRequest("connect", [signerKey, unusedSecret, "sign_event:2222"]),
-        ).resolves.toBe(unusedSecret);
+        ).resolves.toBe("ack");
       } finally {
         await client.close();
       }
@@ -551,7 +551,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       try {
         // The real server refreshes its signer watch on its one-second tick.
         await delay(1100);
-        await expect(first.sendRequest("connect", [otherB])).rejects.toThrow("wrong_signer");
+        await expect(first.sendRequest("connect", [otherB])).resolves.toBe("ack");
         await expect(second.connect()).rejects.toThrow("secret_used");
         await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
         expect(await api.request<ClientSessionList>("GET", "/v1/sessions")).toEqual({

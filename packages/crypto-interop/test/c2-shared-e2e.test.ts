@@ -649,6 +649,99 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   });
 
+  /** Sends one raw request, as a client library puts it on the wire, and waits for its only answer. */
+  async function rawRequest(key: Uint8Array, message: object): Promise<WireReply> {
+    const id = opId();
+    await sendNip46(key, { id, ...message });
+    const answers = () => repliesTo(key).filter((reply) => reply.id === id);
+    await expect.poll(() => answers().length, { timeout: 15_000 }).toBeGreaterThan(0);
+    return required(answers()[0], "answer");
+  }
+
+  test("NDK's connect shape gets the same approval and an ack, and never skips the secret", async () => {
+    const key = clientKey();
+    const secret = required(new URL(await page.createBunkerUri()).searchParams.get("secret"));
+    const seen = seenJobs();
+    // NDK 3 leaves the signer key out of `connect` and accepts only "ack".
+    const login = await rawRequest(key, { method: "connect", params: ["", secret] });
+    expect(login).toMatchObject({ result: "ack" });
+    const job = required(newJobs(seen)[0], "connect job");
+    expect(approvals.filter((entry) => entry.job === job)).toEqual([
+      { device: 1, job, method: "connect", choice: "once" },
+    ]);
+    expect((await current(d1.log)).secrets.has(secret)).toBe(false);
+    expect(await rawRequest(key, { method: "get_public_key", params: [] })).toMatchObject({
+      result: userKey,
+    });
+    approver = () => {
+      throw new Error("An approval was requested");
+    };
+    try {
+      // After a login NDK sends the user's key; the known session is confirmed.
+      expect(await rawRequest(key, { method: "connect", params: [userKey] })).toMatchObject({
+        result: "ack",
+      });
+      const stranger = clientKey();
+      for (const [params, error] of [
+        [[""], "secret_required"],
+        [["", secret], "secret_used"],
+        [["", "not-issued"], "secret_used"],
+      ] as const) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one client, one request at a time
+        expect(await rawRequest(stranger, { method: "connect", params })).toMatchObject({ error });
+      }
+      expect((await current(d1.log)).clients.get(getPublicKey(stranger))).toBeUndefined();
+    } finally {
+      approver = approveOnce;
+    }
+  }, 60_000);
+
+  test("a request that cannot be read is answered with an error and changes nothing", async () => {
+    const key = clientKey();
+    await (await bunker(key)).close();
+    const clientPublic = getPublicKey(key);
+    const api = fixture.server.signed(d1.key);
+    const sessions = () => api.request<ClientSessionList>("GET", "/v1/sessions");
+    const before = await sessions();
+    const grants = (await current(d1.log)).clients.get(clientPublic);
+    const seen = seenJobs();
+    approver = () => {
+      throw new Error("An approval was requested");
+    };
+    try {
+      for (const message of [
+        { method: "sign_event", params: [draft()] },
+        { method: "sign_event" },
+        { method: "sign_event", params: [JSON.stringify({ ...draft(), tags: undefined })] },
+        { method: "connect", params: {} },
+      ]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one client, one request at a time
+        const reply = await rawRequest(key, message);
+        expect(reply.error).toBe("invalid_request");
+        expect(reply.result).toBeUndefined();
+      }
+      const jobs = newJobs(seen);
+      expect(jobs.length).toBeGreaterThanOrEqual(4);
+      for (const job of jobs) {
+        const steps = jobPosts(job).map(({ step }) => step);
+        expect(steps).not.toContain("sign_user_event");
+        expect(steps).not.toContain("defer");
+      }
+      expect(await sessions()).toEqual(before);
+      expect((await current(d1.log)).clients.get(clientPublic)).toEqual(grants);
+      // A field Rime does not know does not stop a valid request.
+      expect(
+        await rawRequest(key, {
+          jsonrpc: "2.0",
+          method: "sign_event",
+          params: [JSON.stringify(draft())],
+        }),
+      ).toHaveProperty("result");
+    } finally {
+      approver = approveOnce;
+    }
+  }, 60_000);
+
   test("nostr-tools reconnects with the same client key without approval or a change of grants", async () => {
     const key = clientKey();
     const uri = await page.createBunkerUri();
@@ -671,7 +764,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       try {
         await expect(
           client.sendRequest("connect", [signerKey, unusedSecret, "sign_event:2222"]),
-        ).resolves.toBe(unusedSecret);
+        ).resolves.toBe("ack");
       } finally {
         await client.close();
       }
@@ -708,10 +801,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     try {
       // The server refreshes its signer watch on its one-second tick.
       await delay(1100);
-      await expect(first.sendRequest("connect", [otherB])).rejects.toThrow("wrong_signer");
-      await expect(
-        first.sendRequest("connect", [getPublicKey(generateSecretKey())]),
-      ).rejects.toThrow("wrong_signer");
+      // The first parameter is only a label: the event is addressed and encrypted to this B.
+      await expect(first.sendRequest("connect", [otherB])).resolves.toBe("ack");
       // The same C with B's spent secret, and without a secret, is refused by the other account.
       await expect(second.connect()).rejects.toThrow("secret_used");
       await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
@@ -1164,8 +1255,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         key,
       );
       expect(JSON.parse(await run.next())).toHaveProperty("sent");
-      // A first connect with a secret is answered with that secret (NIP-46).
-      expect(JSON.parse(await run.next())).toMatchObject({ result: secret });
+      expect(JSON.parse(await run.next())).toMatchObject({ result: "ack" });
       expect(await run.done).toBe(true);
     } finally {
       approver = previous;

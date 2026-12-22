@@ -236,10 +236,8 @@ export class Signer {
       const sessionKnown =
         prior === undefined &&
         request?.method === "connect" &&
-        request.signer === signerKey &&
         (await activeSession(this.jobs, job, snapshot, signerKey, identity.client));
       const proposed = proposal(
-        signerKey,
         identity,
         parsed,
         snapshot,

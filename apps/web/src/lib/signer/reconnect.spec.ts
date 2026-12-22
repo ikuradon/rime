@@ -63,7 +63,6 @@ test("only effect-free, allowed connect decisions confirm a session", () => {
   const request: Nip46Request = {
     id: "connect",
     method: "connect",
-    signer,
     secret: null,
     requestedPermissions: null,
     metadata: null,

@@ -52,7 +52,6 @@ function connect(name: string | null, url: string | null): Nip46Request {
   return {
     id: "c1",
     method: "connect",
-    signer: hex(9),
     secret: null,
     requestedPermissions: null,
     metadata: { name, url, image: "https://notes.example/icon.png" },

@@ -137,6 +137,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "7eb8cc633ebbf25e44d4a24b0c1ef376e3ff82e94fce31c1b7508ba3c6df5e71",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t501: 復号した NIP-46 の要求の読み取り（rime-core の nip46・nip44、WASM の parseNip46Request・responseBinding）だけを変えた。connect の第 1 引数を照合に使わず、ID を読める要求はすべて応答の束縛を作れるようにした。これまで有効だった要求の request_key と request_digest は同じ（固定ベクトル response_binding_uses_stable_keyed_jcs_tags）。同期の記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・サーバは変えない（この変更で新しく応答する要求も、既存の形の decision と job_history を書く）。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

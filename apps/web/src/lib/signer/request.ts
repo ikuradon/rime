@@ -71,7 +71,10 @@ export async function decodeRequest(
   return { parsed, identity };
 }
 
-/** Shared mode binds the validated wire envelope before interpreting its method. */
+/**
+ * Shared mode binds the wire request before interpreting its method. A request with a readable ID always
+ * comes back, with `parsed.error` when it can only be refused; a repeated id, method or params does not.
+ */
 export function decodeSharedRequest(
   {
     wasm,
@@ -93,10 +96,7 @@ export function decodeSharedRequest(
     const binding = key.responseBinding(accountId, signerKey, event.pubkey, plaintext);
     const parsed = parseRequest(wasm, plaintext, userKey);
     if (parsed === undefined) throw new NoReply();
-    const envelope: unknown = JSON.parse(plaintext);
-    if (!isRecord(envelope)) throw new NoReply();
-    // Wasm rejected duplicate fields and validated the string arguments.
-    const operation = JSON.stringify({ method: envelope["method"], params: envelope["params"] });
+    const operation = "error" in parsed ? plaintext : wireOperation(plaintext);
     const encoder = new TextEncoder();
     const bytes = encoder.encode(operation);
     const legacy = encoder.encode(plaintext);
@@ -122,8 +122,14 @@ export function decodeSharedRequest(
   }
 }
 
+/** Wasm rejected duplicate fields and validated the string arguments. */
+function wireOperation(plaintext: string): string {
+  const envelope: unknown = JSON.parse(plaintext);
+  if (!isRecord(envelope)) throw new NoReply();
+  return JSON.stringify({ method: envelope["method"], params: envelope["params"] });
+}
+
 export function proposal(
-  signerKey: string,
   identity: RequestIdentity,
   parsed: DecodedRequest,
   snapshot: PermissionSnapshot,
@@ -141,8 +147,6 @@ export function proposal(
   if (request.method === "logout")
     return { ...base, decision: { kind: "allow" }, effect: { kind: "logout" } };
   if (request.method !== "connect") return { ...base, decision: { kind: "allow" } };
-  if (request.signer !== signerKey)
-    return { ...base, decision: { kind: "deny", reason: "wrong_signer" } };
   if (prior !== undefined)
     return prior.requestHash === identity.requestHash
       ? { ...prior, ...identity }

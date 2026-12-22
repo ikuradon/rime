@@ -224,7 +224,7 @@ test("a conflicting single signature, scope revocation and logout preserve the o
   applyRecord(state, { kind: "confirm", jobId: firstJob.jobId }, 4, 100, device, 3);
   const { request } = appDataRequest("once");
   const context = { now: 100, userKey: a, relays: [], policy };
-  expect(sharedProposal(snapshot, first, b, request, context).kind).toBe("allow");
+  expect(sharedProposal(snapshot, first, request, context).kind).toBe("allow");
   const opponent = selected(state, {
     client: competing,
     seq: 5,
@@ -233,7 +233,7 @@ test("a conflicting single signature, scope revocation and logout preserve the o
     action: "once",
     conflict: true,
   });
-  expect(sharedProposal(snapshot, competing, b, request, context)).toMatchObject({
+  expect(sharedProposal(snapshot, competing, request, context)).toMatchObject({
     kind: "ask",
     detail: { conflict: true },
   });
@@ -250,7 +250,7 @@ test("a conflicting single signature, scope revocation and logout preserve the o
   expect(() => encodeLogRecord(revoke, 2)).toThrow("invalid permission log");
   expect(readVersionedLogRecord(encodeLogRecord(revoke, 3)).record).toEqual(revoke);
   applyRecord(state, revoke, 8, 100, device, 3);
-  expect(sharedProposal(snapshot, first, b, request, context).kind).toBe("ask");
+  expect(sharedProposal(snapshot, first, request, context).kind).toBe("ask");
   applyRecord(
     state,
     {
@@ -297,7 +297,7 @@ test("a conflicting single signature, scope revocation and logout preserve the o
     device,
     3,
   );
-  expect(sharedProposal(snapshot, first, b, request, context).kind).toBe("ask");
+  expect(sharedProposal(snapshot, first, request, context).kind).toBe("ask");
   expect(policy.appData.get(appDataKey(scope.appData))?.client).toBe(first);
 });
 
@@ -351,7 +351,7 @@ test("v3 head re-evaluation counts 10 signed reservations through rotation and r
     },
   };
   function evaluate(now: number, from = policy) {
-    return sharedProposal(snapshot, first, b, request, {
+    return sharedProposal(snapshot, first, request, {
       policy: from,
       userKey: a,
       relays: [],

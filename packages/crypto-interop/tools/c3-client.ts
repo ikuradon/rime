@@ -140,7 +140,7 @@ export async function c3Client(uri: string, relayUrl: string) {
     replay: ({ id, draft }: { id: string; draft: EventTemplate }) =>
       send("sign_event", [JSON.stringify(draft)], id),
     count: (id: string) => replies.get(id)?.size ?? 0,
-    connected: (id: string) => replies.get(id)?.values().next().value === bunkerSecret,
+    connected: (id: string) => replies.get(id)?.values().next().value === "ack",
     responseId: (id: string) => replies.get(id)?.keys().next().value,
     verified(id: string, draft: EventTemplate, publicKey: string) {
       return verifies(replies.get(id)?.values().next().value, draft, publicKey);

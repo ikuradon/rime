@@ -223,7 +223,6 @@ const KNOWN_REASONS = new Set([
   "secret_used",
   "rejected",
   "reserved_kind",
-  "wrong_signer",
   "unsupported",
 ]);
 

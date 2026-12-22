@@ -78,7 +78,7 @@ const encrypt: Nip46Request = { id: "enc", method: "nip44_encrypt", peer, plaint
 async function decision(settings: ClientSettings, client: string, request: Nip46Request) {
   const snapshot = await snapshotOf(settings.log);
   return settings.api.protocol === 2
-    ? sharedProposal(snapshot, client, settings.signerKey, request, {
+    ? sharedProposal(snapshot, client, request, {
         now: settings.api.now(),
         userKey,
         relays: [],

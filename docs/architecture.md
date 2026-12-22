@@ -1119,11 +1119,17 @@ sequenceDiagram
 
 - shared モードの受信ジョブでは、復号・イベント検証後、判断ログ・承認待ち・A の処理・応答より先に
   `steps bind_request { lease, request_key, request_digest }` を送る。通常 claim の作業用ジョブ ID は外側イベントごと、
-  応答を選べる代表ジョブは論理要求ごとに一つ。復号できない要求や有効な ID を読めない要求は応答しない。
+  応答を選べる代表ジョブは論理要求ごとに一つ。復号できない要求、有効な ID を読めない要求、`id`・`method`・`params` の
+  どれかが重複する要求は応答しない。**それ以外の、有効な ID を読める要求には必ず応答する**。`method` が文字列でない、`params` が
+  無い・文字列の配列でないなど、処理できない形は `invalid_request` のエラーにする。このエラーは B で署名した応答と、
+  拒否の `decision`・`job_history` の記録だけを作り、A の署名、承認の依頼、権限・secret・セッションの変更は起こさない。
+  最上位の未知の項目は無視する。
 - 端末は B/C の NIP-44 会話鍵から別用途の鍵を HKDF-Expand(SHA-256, info = UTF-8 `rime/nip46/response-binding/v1`,
   L = 32) で導出する。この鍵で HMAC-SHA256 を使い、`request_key = HMAC(key, 0x00 ‖ JCS([account_id,B,C,requestId]))`、
   `request_digest = HMAC(key, 0x01 ‖ JCS({id,method,params}))` を得る。JCS は RFC 8785 の UTF-8 表現。method は
-  解釈前の要求の文字列を使い、params は検証済みの全引数を使う。JSON の重複キーや不正形は拒否する。鍵は端末の暗号処理の
+  解釈前の要求の文字列を使い、params は文字列の全引数を使う。`method` か `params` の型が違う要求は、
+  `request_digest = HMAC(key, 0x02 ‖ 復号した平文の UTF-8)` にする。数値の丸めや入れ子の重複キーで異なる内容が同じ値に
+  ならないようにするためで、同じ平文なら端末によらず同じ値になる。鍵は端末の暗号処理の
   内部（Wasm、WebCrypto 鍵に依存しない）に保持し、境目へ返すのは小文字 hex のタグだけ。B/C が同じなら、端末・権限ログ世代・外側の署名・到着 Relay に
   依存しない。サーバには要求 ID・内容・会話鍵を渡さない。タグからは同じ要求が繰り返されたことを照合できる。
 - writer はアカウント・B・C・`request_key` の組を一意にし、最初に束縛したジョブと digest を固定する。
@@ -1590,16 +1596,13 @@ sequenceDiagram
 - **ジョブの中で**: `begin` は承認した `connect` と現役の接続を確認する `connect` の応答に付ける。C はジョブの要求イベントの `pubkey`、B はジョブの B から
   決める。拒否・エラー応答・ほかのメソッドの応答には付けないので、応答が完了しただけでは既知にならない。`begin` と `end` の
   同時指定は `bad_request`。
-- **現役の接続の確認**（shared・legacy）: 署名を検証した要求の送信元 C と宛先 B が同じで、復号した `connect` の対象も
-  B と一致し、最新の権限ログで C が接続済みかつ未切断・未 block であり、`GET /v1/sessions` の同じ `(B,C)` の行が
+- **現役の接続の確認**（shared・legacy）: 署名を検証した要求の送信元 C と宛先 B が同じで、最新の権限ログで C が接続済みかつ未切断・未 block であり、`GET /v1/sessions` の同じ `(B,C)` の行が
   `known` で claim と同じ世代なら、再読込などの後の `connect` に自動で応答する。行と claim の世代が異なる場合は
   リースを解放する。現役の接続がなければ新しい接続として扱い、有効な未消費の secret と利用者の承認を要する。
   同じ要求 ID の再送の重複排除は 4.4.4.1 と 4.4.5 に従う。
   - 以前は secret を省いた初回の `connect` も承認に進んだが、今は `secret_required` で拒否する。Rime が発行する
     bunker URI には secret が含まれるため通常の接続手順に影響はなく、手で作った secret なしの bunker URI では初回接続できない。
-  - 成功時の `result` は secret が付いていれば要求の値（古い値もそのまま）、なければ `"ack"`。NIP-46 の secret を
-    照合するクライアントと従来の ack を受け取るクライアントの両方に対応する。nostr-tools と rust-nostr の再生成後の
-    `connect` を実サーバで試験する。
+  - 成功時の `result` は、初回の接続と同じく常に `"ack"`。
   - 要求の `permissions` は無視し、権限は設定画面から変更する。権限ログには重複排除用の効果なしの `decision` と、
     shared では通常の `job_history` だけを書く。secret の消費・権限の変更・利用時刻の追記は行わない。
     確認フォームや再接続の個別通知は出さない（受信 push の一般通知は既存の規則に従う）。
@@ -1607,6 +1610,10 @@ sequenceDiagram
     最終変更時刻・`session_applied` は変わらない。切断などで行の世代が先に変われば成功は確定しない。
     shared は権限ログの head も確定時に検査する。legacy では最後のログ確認後に `logout` が追記され、サーバ行の更新前に
     完了が競合すると、再接続の成功応答だけは確定しうる。この場合も権限は復活せず、後続の署名要求は切断として拒否する。
+- **`connect` の第 1 引数と応答**: 第 1 引数（署名者の公開鍵）は照合しない。要求は B 宛てに署名・暗号化されており、
+  NDK は空の文字列や A の公開鍵を送る。secret・承認・block・現役の接続の規則は第 1 引数によらず同じ。bunker URI からの
+  `connect` の成功は `"ack"` だけを返す（NDK は `"ack"` しか受け付けない。nostr-tools と rust-nostr は実サーバで試験する）。
+  secret を返すのは `nostrconnect://` の初回応答だけ。
 - **端末から始める接続（`nostrconnect://`、ジョブの外の初回応答）**: まだ要求がないので、端末は `POST /v1/outbound`
   （`StartOutboundRequest`: C の公開鍵）で**自分だけにリースされたジョブ**（`OutboundJob`: B の ECDH 部分点、B の nonce
   commitment、世代、ログの head）を受け取る。QR と貼り付けは 5.5 の同じ利用者確認を通す。サーバは応答を
@@ -3729,6 +3736,10 @@ U20 の履歴は再公開を確定した追随の outcome の応答 ID と追随
   返さない。9.2）。サーバのジョブ経路（U5）は、`content` が NIP-04 の形（`<base64>?iv=<base64>`）の要求をジョブにせず数えて
   捨てる（push しない）。端末も、復号できない・NIP-44 v2 でない `content` には何も応答しない。`rime_core` の B 用の API は
   NIP-44 だけ（今のまま）。
+- 実在するクライアントに合わせ、次の形は受け付ける: `connect` の空の第 4 引数と、値が null のメタデータの項目、
+  `ping`・`get_public_key` の余分な引数一つ、`sign_event` の下書きの空の `pubkey`（無いのと同じ）。`tags` の無い下書きはエラー。
+- エラー応答は `{id, error}` で、`result` は付けない。rust-nostr 0.45 は空の `result` をメソッドごとの形で先に解釈して
+  失敗し、`sign_event` や `get_public_key` でエラーの理由が呼び手に届かなくなる。
 - 10 メソッド（[NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md)）:
 
 | メソッド                          | サーバへの追加の手順           | 備考                                                                                      |
