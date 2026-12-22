@@ -28,7 +28,8 @@
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import { Connection } from "../lib/storage/connection.ts";
-  import { startStallJournal } from "../lib/storage/index.ts";
+  import { startStallJournal, startWriteMarks } from "../lib/storage/index.ts";
+  import { recordAppState } from "../lib/ui/app-state.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
   import { formatLogBasis } from "../lib/sync/log-basis.ts";
@@ -240,9 +241,11 @@
     if (document.readyState === "complete") register();
     else window.addEventListener("load", register, { once: true });
     const db = new Connection();
+    // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
+    const recordHolder = startWriteMarks(db, "page", pageDocument);
     diagnostics = new WorkerDiagnostics(db);
     // B1: 3 秒を超えて終わらない保存の処理を localStorage に控え、前の文書の分を記録へ写す。
-    const stopStallJournal = startStallJournal(pageDocument, diagnostics);
+    const stopStallJournal = startStallJournal(pageDocument, diagnostics, recordHolder);
     // 承認待ちの発見と案内の時刻の診断（R1d-2）。版 2 だけ。
     const stopApprovalDiagnostics =
       jobProtocol === 2 ? startApprovalPageDiagnostics(diagnostics) : () => {};
@@ -266,6 +269,7 @@
       if (document.visibilityState === "visible") {
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW
         worker?.controller?.postMessage(CLEANUP_NOTIFICATIONS);
+        if (diagnostics !== undefined) void recordAppState(diagnostics);
       }
     };
     clean();

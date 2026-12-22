@@ -101,6 +101,8 @@ export {
   type DiagnosticEventFor,
   type Diagnostic,
   DIAGNOSTIC_LIMIT,
+  isKept,
+  KEPT_LIMIT,
   WorkerDiagnostics,
 } from "./diagnostics.ts";
 export {
@@ -179,7 +181,14 @@ export {
   type F2ProbeVariant,
 } from "./notification-probe.ts";
 export type { DiagnosticProbeVariant } from "./diagnostics.ts";
-export type { DiagnosticFailureDetails, DiagnosticFailureSummary } from "./diagnostic-failures.ts";
+export {
+  failureReason,
+  type DiagnosticFailureDetails,
+  type DiagnosticFailureSummary,
+} from "./diagnostic-failures.ts";
+export { buildId } from "./build-id.ts";
+export { startWriteMarks, type MarkContext } from "./write-marks.ts";
+export { loadWriteMarks, sortWriteMarks, type WriteMark } from "./write-mark-records.ts";
 export {
   INTERACTIVE_STORAGE_MS,
   isStorageStalled,

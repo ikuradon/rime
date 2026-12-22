@@ -19,7 +19,7 @@
 import { Connection } from "./connection.ts";
 import { onSuccess, transact, write } from "./db.ts";
 import { STORES } from "./schema.ts";
-import { addDiagnostic, DIAGNOSTIC_LIMIT, eventsFromStore } from "./diagnostic-rows.ts";
+import { addDiagnostic, DIAGNOSTIC_LIMIT, eventsFromStore, trimRows } from "./diagnostic-rows.ts";
 import { trackRingWrite, type Bounded, type RingWriteResult } from "./diagnostic-failures.ts";
 import type { Diagnostic } from "./diagnostics.ts";
 
@@ -179,7 +179,7 @@ export class RingQueue {
         onSuccess<unknown>(store.get("events"), (value) => {
           let rows = eventsFromStore(value);
           for (const { entry } of batch) rows = addDiagnostic(rows, { ...entry });
-          store.put(rows, "events");
+          store.put(trimRows(rows), "events");
         });
       },
       signal,

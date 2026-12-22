@@ -164,9 +164,14 @@ export function stallRow(entry: StallJournalEntry) {
 
 /**
  * Journal this document's unsettled transactions, and copy the entries of earlier documents into the ring
- * (once each). Returns the stop function.
+ * (once each). `stalled` is told of each unsettled transaction (t511: it records who holds the database). Returns the
+ * stop function.
  */
-export function startStallJournal(doc: string, diagnostics: WorkerDiagnostics): () => void {
+export function startStallJournal(
+  doc: string,
+  diagnostics: WorkerDiagnostics,
+  stalled?: () => void,
+): () => void {
   const entries = readStallJournal();
   const earlier = entries.filter((entry) => entry.doc !== doc && entry.copied !== true);
   // The entry's ID is the row's `attempt`: a retried import replaces its row instead of adding one. An entry is
@@ -175,6 +180,7 @@ export function startStallJournal(doc: string, diagnostics: WorkerDiagnostics): 
   watchStalls({
     unsettled(record) {
       journalUnsettled({ ...record, doc });
+      stalled?.();
     },
     settled(record) {
       journalSettled({ ...record, doc });
