@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::store::jobs::{
-  ClaimPairs, JobAccess, JobError, OutboundJobInput, SignIntent, SignPurpose,
+  ClaimPairs, JobAccess, JobError, OutboundJobInput, OutboxEntry, SignIntent, SignPurpose,
 };
 
 const JOB: Id = [70; 32];
@@ -263,6 +263,263 @@ fn a_job_with_a_committed_answer_is_not_touched() {
       unreconciled(&db),
       [("binding".into(), 1), ("terminal".into(), 0)]
     );
+  }
+}
+
+/// Binds the job of the fixture, and prepares the answer it gets when nobody approves in time.
+fn waiting_for_approval(db: &mut Database) {
+  use nostr::prelude::*;
+  let keys = Keys::generate();
+  let event = EventBuilder::new(Kind::NostrConnect, "answer")
+    .tag(Tag::public_key(PublicKey::from_byte_array(CLIENT)))
+    .custom_created_at(Timestamp::from_secs(NOW))
+    .finalize(&keys)
+    .unwrap();
+  let event = serde_json::to_value(event).unwrap();
+  let request = serde_json::json!({ "event": event, "relays": ["wss://relay.example/"] });
+  fixture_round(db);
+  let signer = keys.public_key().to_bytes();
+  db.main
+    .execute("UPDATE account_keys SET public_key = ?1", [signer])
+    .unwrap();
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, signer_key = ?1, request = ?2",
+      params![signer, serde_json::to_vec(&request).unwrap()],
+    )
+    .unwrap();
+  db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO job_approval_waits (job_id, lease_id, fence, device_key, started_at, body_hash, event)
+       VALUES (?1, ?2, 1, ?3, ?4, X'', ?5)",
+      params![JOB, LEASE, DEVICE, NOW, serde_json::to_vec(&event).unwrap()],
+    )
+    .unwrap();
+  db.main
+    .execute("UPDATE jobs SET approval_deadline = deadline", [])
+    .unwrap();
+}
+
+fn shared_store(files: &Files) -> Store {
+  Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300).unwrap()
+}
+
+/// `local.db` takes an intent, but not the confirmation that the main database has the write.
+async fn refuse_confirmations(store: &Store, refuse: bool) {
+  store
+    .run(move |db| {
+      Ok(db.local.execute_batch(if refuse {
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON ratchet
+           BEGIN SELECT RAISE(ABORT, 'full'); END;"
+      } else {
+        "DROP TRIGGER full"
+      })?)
+    })
+    .await
+    .unwrap();
+}
+
+/// Leaves an answer in the main database that `local.db` has not confirmed.
+async fn unconfirmed_answer(files: &Files) -> (Store, Arc<At>) {
+  let mut db = files.open();
+  waiting_for_approval(&mut db);
+  drop(db);
+  // Test-only raw copy, taken offline, of the main database before the answer.
+  fs::copy(files.directory().join("main.db"), files.backup()).unwrap();
+  let store = shared_store(files);
+  let clock = Arc::new(At(NOW + 121));
+  refuse_confirmations(&store, true).await;
+  assert!(store.maintain_jobs(clock.clone()).await.is_err());
+  store
+    .run(|db| {
+      assert_eq!(job_state(db, JOB), "expired_with_response");
+      assert_eq!(count(&db.main, "job_outbox"), 1);
+      Ok(())
+    })
+    .await
+    .unwrap();
+  (store, clock)
+}
+
+#[tokio::test]
+async fn an_answer_leaves_only_after_the_local_confirmation_and_then_once() {
+  let nothing: [OutboxEntry; 0] = [];
+  for restart in [false, true] {
+    let files = Files::new();
+    let (mut store, clock) = unconfirmed_answer(&files).await;
+    let hidden = async |store: &Store| {
+      assert_eq!(
+        store.take_job_outbox(16, clock.clone()).await.unwrap(),
+        nothing
+      );
+      assert!(matches!(
+        store.job_outcome(JOB, TARGET, DEVICE, clock.clone()).await,
+        Err(JobError::Unavailable)
+      ));
+      assert!(matches!(
+        store
+          .replayed_job_completion(access(), [1; 32], clock.clone())
+          .await,
+        Err(JobError::Unavailable)
+      ));
+    };
+    // The check cannot confirm it either, and the server says that it is in trouble.
+    store.maintain_storage(clock.clone()).await.unwrap();
+    assert!(!store.ready());
+    hidden(&store).await;
+    // The space comes back. The answer still waits for the confirmation.
+    refuse_confirmations(&store, false).await;
+    hidden(&store).await;
+    if restart {
+      drop(store);
+      store = shared_store(&files);
+    } else {
+      // The next check of a failing server.
+      store
+        .run(|db| {
+          db.settle_or_warn(NOW + 121);
+          Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+      store
+        .take_job_outbox(16, clock.clone())
+        .await
+        .unwrap()
+        .len(),
+      1
+    );
+    assert_eq!(
+      store.take_job_outbox(16, clock.clone()).await.unwrap(),
+      nothing
+    );
+    let outcome = store
+      .job_outcome(JOB, TARGET, DEVICE, clock.clone())
+      .await
+      .unwrap();
+    assert!(outcome.response_event_id.is_some());
+  }
+}
+
+#[tokio::test]
+async fn an_answer_that_left_is_never_forgotten_with_an_older_main_database() {
+  let files = Files::new();
+  let (store, clock) = unconfirmed_answer(&files).await;
+  refuse_confirmations(&store, false).await;
+  // The answer leaves as soon as the server lets it.
+  for _ in 0..2 {
+    if !store
+      .take_job_outbox(16, clock.clone())
+      .await
+      .unwrap()
+      .is_empty()
+    {
+      break;
+    }
+    store.maintain_storage(clock.clone()).await.unwrap();
+  }
+  drop(store);
+  files.restore();
+  let mut db = open_shared(&files);
+  assert!(db.in_safe_mode());
+  assert!(db.confirm_restore(NOW).unwrap());
+  drop(db);
+  let db = open_shared(&files);
+  let (state, answered): (String, bool) = db
+    .local
+    .query_row(
+      "SELECT state, event_id IS NOT NULL FROM job_terminal_intents",
+      [],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap();
+  assert_eq!((state.as_str(), answered), ("expired_with_response", true));
+  assert_eq!(count(&db.main, "job_terminal_choices"), 0);
+}
+
+#[tokio::test]
+async fn a_binding_is_confirmed_locally_before_a_retry_succeeds() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d'",
+      [],
+    )
+    .unwrap();
+  drop(db);
+  let store = shared_store(&files);
+  let bind = async || {
+    store
+      .run(|db| Ok(db.bind_job_request(&access(), [10; 32], [11; 32], NOW)))
+      .await
+      .unwrap()
+  };
+  refuse_confirmations(&store, true).await;
+  assert!(bind().await.is_err());
+  refuse_confirmations(&store, false).await;
+  assert!(matches!(bind().await, Err(JobError::Unavailable)));
+  store.maintain_storage(Arc::new(FixedClock)).await.unwrap();
+  assert!(bind().await.is_ok());
+}
+
+#[test]
+fn an_interrupted_answer_is_closed_only_if_its_rows_prove_that_it_never_left() {
+  // The change to local.db, the change to main.db, and how many jobs are settled.
+  for (local, main, settled) in [
+    ("", "", 1),
+    // An older version wrote the intent. It could answer before local.db had confirmed that.
+    ("DELETE FROM intent_restore_marks", "", 0),
+    // The intents name another request, or the job belongs to another account.
+    (
+      "UPDATE job_terminal_intents SET request_key = zeroblob(32)",
+      "",
+      0,
+    ),
+    (
+      "",
+      "INSERT INTO accounts VALUES (zeroblob(32)); UPDATE jobs SET account_id = zeroblob(32)",
+      0,
+    ),
+  ] {
+    let files = Files::new();
+    let mut db = files.open();
+    waiting_for_approval(&mut db);
+    db.main
+      .execute_batch(
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON job_terminal_choices
+           BEGIN SELECT RAISE(ABORT, 'full'); END;",
+      )
+      .unwrap();
+    assert!(db.maintain_jobs(NOW + 121).is_err());
+    db.main.execute_batch("DROP TRIGGER full").unwrap();
+    db.local.execute_batch(local).unwrap();
+    db.main.execute_batch(main).unwrap();
+    assert_eq!(
+      db.close_unfinished_jobs(NOW + 122).unwrap().len(),
+      settled,
+      "{local}{main}"
+    );
+    let state: String = db
+      .local
+      .query_row("SELECT state FROM job_terminal_intents", [], |row| {
+        row.get(0)
+      })
+      .unwrap();
+    assert_eq!(
+      state,
+      if settled == 1 {
+        "cancelled"
+      } else {
+        "expired_with_response"
+      }
+    );
+    assert_eq!(count(&db.main, "job_outbox"), 0);
   }
 }
 

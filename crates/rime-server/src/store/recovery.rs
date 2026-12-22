@@ -802,6 +802,12 @@ impl Database {
     Ok(())
   }
 
+  /// Confirms that the main database has reached its present sequence. Intents stay as they are.
+  pub(super) fn confirm_main_commits(&self) -> Result<()> {
+    self.local.execute(ADVANCE, [sequence(&self.main)?])?;
+    Ok(())
+  }
+
   fn advance_ratchet(&mut self) -> Result<()> {
     let local = self.local.transaction()?;
     advance_ratchet(&self.main, &local)?;

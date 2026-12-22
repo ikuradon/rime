@@ -136,6 +136,19 @@ function unfinishedWrites(directory: string) {
   };
 }
 
+/** Whether `local.db` has not confirmed the last commit of `main.db`. */
+function unconfirmed(directory: string): boolean {
+  using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+  db.exec(`ATTACH '${join(directory, "data", "main.db")}' AS main_db`);
+  const row = db
+    .prepare(
+      `SELECT (SELECT commit_seq FROM main_db.store_state)
+            > (SELECT commit_seq FROM main.ratchet) AS behind`,
+    )
+    .get();
+  return row?.["behind"] === 1;
+}
+
 function outboundDatabase(directory: string) {
   return {
     outboundAuthorization(job: string): { head: number; id: string } | undefined {
@@ -264,6 +277,7 @@ function fixture(
     },
     ...outboundDatabase(directory),
     unfinishedWrites: () => unfinishedWrites(directory),
+    unconfirmed: () => unconfirmed(directory),
     /** Moves the deadline and the lease of a job into the past. */
     expireJob(job: string): void {
       using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });

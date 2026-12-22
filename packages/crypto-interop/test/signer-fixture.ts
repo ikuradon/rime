@@ -420,6 +420,11 @@ export async function launchSignerFixture(
         if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
         storage.set({ full: 2, after: "" });
       },
+      /** `local.db` cannot be written once `main.db` has stored the response with this content. */
+      fullDiskAfterResponse(content: string) {
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ full: 3, after: content.slice(0, 31) });
+      },
     };
   } catch (error) {
     await close();

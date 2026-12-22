@@ -1,7 +1,8 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- one phone and one app against one real server
 /*
  * A server whose disk was full takes requests again by itself, with and without a restart. The write that
- * failed is settled. A request that it closed is never answered, and it does not stop later ones.
+ * failed is settled. A request that it closed is never answered, and it does not stop later ones. An answer
+ * leaves only after both databases have confirmed it.
  */
 import { setTimeout } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
@@ -47,6 +48,8 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
   /** The write that finds the disk full, and the job it belongs to. */
   let next: (typeof writes)[number] | undefined;
   let job = "";
+  /** The next answer is stored, but the disk is full before `local.db` can confirm it. */
+  let unconfirmed = false;
   /** The jobs whose write found the disk full. */
   const old: { id: string; ends: string }[] = [];
 
@@ -65,6 +68,10 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
         if (next !== undefined && call === next.call) {
           fixture.fullDisk(true, next.after);
           next = undefined;
+        }
+        if (unconfirmed && call === "complete") {
+          fixture.fullDiskAfterResponse(/"content":"([^"]+)"/u.exec(body)?.[1] ?? "no response");
+          unconfirmed = false;
         }
         return fetch(input, init);
       },
@@ -104,6 +111,27 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
     const draft = { kind: 1, created_at: Math.floor(Date.now() / 1000), content, tags: [] };
     return phone.app.signEvent(draft);
   }
+
+  test("sends an answer only after local.db has confirmed it", async () => {
+    unconfirmed = true;
+    let answered = false;
+    const answer = sign("confirmed").then((event) => {
+      answered = true;
+      return event;
+    });
+    await expect.poll(() => fixture.server.unconfirmed(), SETTLED).toBe(true);
+    const id = job;
+    await expect.poll(ready, SETTLED).toBe("failing");
+    // The server publishes every second, and checks its disk every five seconds.
+    await setTimeout(7000);
+    expect(answered).toBe(false);
+    expect(fixture.server.unconfirmed()).toBe(true);
+
+    await freeSpace(false);
+    expect(verifyEvent(await answer)).toBe(true);
+    expect(fixture.server.unconfirmed()).toBe(false);
+    await expect(jobs().outcome(id)).resolves.toMatchObject({ state: "completed" });
+  }, 60_000);
 
   describe.each([{ restart: false }, { restart: true }])("restart: $restart", ({ restart }) => {
     test.each(writes)(

@@ -155,11 +155,26 @@ impl Database {
   }
 
   fn maintain_storage(&mut self, now: u64) {
-    if !self.safe_mode && self.storage.check_due() {
-      self.check_storage(now);
-      self.storage.checked = Some(Instant::now());
+    if !self.safe_mode {
+      match self.unconfirmed() {
+        Ok(false) => {}
+        Ok(true) => self.storage.fail("Unconfirmed"),
+        Err(error) => self.storage.note(&error),
+      }
+      if self.storage.check_due() {
+        self.check_storage(now);
+        self.storage.checked = Some(Instant::now());
+      }
     }
     self.update_ready();
+  }
+
+  /// Whether `local.db` has not yet confirmed the last commit of the main database.
+  ///
+  /// If the main database were replaced by a copy from before that commit, a start would not notice.
+  /// So nothing that the commit decided may leave the server until `local.db` has caught up.
+  pub(super) fn unconfirmed(&self) -> Result<bool> {
+    Ok(sequence(&self.main)? > ratchet_seq(&self.local)?)
   }
 
   fn check_storage(&mut self, now: u64) {
@@ -208,16 +223,22 @@ impl Database {
     }
   }
 
-  /// Settles writes whose intent is in `local.db` while `main.db` does not have the operation.
+  /// Settles writes whose intent is in `local.db` while `main.db` does not have the operation, and
+  /// confirms in `local.db` the commits of the main database that it missed.
   ///
   /// A failed commit can leave a complete transaction in the write-ahead log, and a restart would
   /// bring it back. Only a later commit on the main database overwrites it. So the operation is
   /// looked up after such a commit.
   fn settle_interrupted_writes(&mut self, now: u64) -> Result<()> {
-    if self.pending_log_intents()?.is_empty() && self.unfinished_jobs()?.is_empty() {
+    let unconfirmed = self.unconfirmed()?;
+    if !unconfirmed && self.pending_log_intents()?.is_empty() && self.unfinished_jobs()?.is_empty()
+    {
       return Ok(());
     }
     self.commit_both()?;
+    if unconfirmed {
+      self.confirm_main_commits()?;
+    }
     let logs = self.settle_log_intents()?;
     if logs > 0 {
       tracing::warn!(
@@ -241,19 +262,18 @@ impl Database {
 /// older than a restore if there ever was one.
 pub(super) fn unrestored(local: &Connection, operation: Id) -> rusqlite::Result<bool> {
   local.query_row(
-    "SELECT EXISTS (SELECT 1 FROM intent_restore_marks m JOIN restore_receipt r ON r.run_id = m.run
-                    WHERE m.operation = ?1)
-       OR NOT EXISTS (SELECT 1 FROM restore_receipt
-                      UNION ALL SELECT 1 FROM intent_restore_marks WHERE operation = ?1)",
+    "SELECT coalesce((SELECT run FROM intent_restore_marks WHERE operation = ?1), X'00')
+       = coalesce((SELECT run_id FROM restore_receipt), X'00')",
     [operation],
     |row| row.get(0),
   )
 }
 
-/// Ties an intent to the last restore of this store, if there was one.
+/// Ties an intent to the last restore of this store, or to there having been none (`X'00'`).
 pub(super) fn mark_intent(local: &Connection, operation: Id) -> rusqlite::Result<()> {
   local.execute(
-    "INSERT INTO intent_restore_marks SELECT ?1, run_id FROM restore_receipt",
+    "INSERT INTO intent_restore_marks
+     VALUES (?1, coalesce((SELECT run_id FROM restore_receipt), X'00'))",
     [operation],
   )?;
   Ok(())

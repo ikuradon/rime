@@ -219,11 +219,11 @@ async fn restore_gate(
   if !notification_probe && request.uri().path() == push_probe::PATH {
     return Err(ErrorCode::NotFound.into());
   }
-  let public = request.method() == Method::GET
-    && matches!(
-      request.uri().path(),
-      "/healthz" | "/v1/server" | "/v1/ready"
-    );
+  let public = match request.uri().path() {
+    "/healthz" | "/v1/server" => request.method() == Method::GET,
+    "/v1/ready" => matches!(*request.method(), Method::GET | Method::HEAD),
+    _ => false,
+  };
   if !public
     && store
       .run(|db| Ok(db.in_safe_mode()))

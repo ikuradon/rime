@@ -73,16 +73,20 @@ struct TerminalRow {
   account: Id,
   signer: Id,
   client: Id,
+  key: Option<Id>,
   state: String,
   operation: Id,
   answered: bool,
+  /// An older version wrote the intent.
+  unmarked: bool,
 }
 
 fn terminal(local: &Connection, job: Id) -> rusqlite::Result<Option<TerminalRow>> {
   local
     .query_row(
-      "SELECT account_id, signer_key, client_key, state, operation,
-              event_id IS NOT NULL OR response_fence IS NOT NULL
+      "SELECT account_id, signer_key, client_key, request_key, state, operation,
+              event_id IS NOT NULL OR response_fence IS NOT NULL,
+              operation NOT IN (SELECT operation FROM intent_restore_marks)
        FROM job_terminal_intents WHERE job_id = ?1",
       [job],
       |row| {
@@ -90,9 +94,11 @@ fn terminal(local: &Connection, job: Id) -> rusqlite::Result<Option<TerminalRow>
           account: row.get(0)?,
           signer: row.get(1)?,
           client: row.get(2)?,
-          state: row.get(3)?,
-          operation: row.get(4)?,
-          answered: row.get(5)?,
+          key: row.get(3)?,
+          state: row.get(4)?,
+          operation: row.get(5)?,
+          answered: row.get(6)?,
+          unmarked: row.get(7)?,
         })
       },
     )
@@ -207,9 +213,11 @@ impl Database {
 
   /// Settles, without a response, the jobs whose write to the main database never completed.
   ///
-  /// A response and its delivery are in the same main transaction as the terminal choice. So a job
-  /// without a choice has sent nothing, and is closed. A job can also end, by its deadline for
-  /// example, before its lost binding is settled. Then only the binding is stored.
+  /// A response and its delivery are in the same main transaction as the terminal choice, and leave
+  /// only after `local.db` has confirmed it. So a job without a choice has sent nothing, and is
+  /// closed. Older versions did not wait for `local.db`: their intents that name a response stay.
+  /// A job can also end, by its deadline for example, before its lost binding is settled. Then only
+  /// the binding is stored.
   /// The request stays bound to the job, and is never answered.
   /// The caller has made a commit on the main database.
   pub(in crate::store) fn close_unfinished_jobs(&mut self, now: u64) -> Result<Vec<String>> {
@@ -247,7 +255,17 @@ impl Database {
     };
     let job = match JobRow::load(&self.main, id, account) {
       Ok(job) => Some(job),
-      Err(JobError::NotFound) => None,
+      Err(JobError::NotFound) => {
+        let elsewhere: bool = self.main.query_row(
+          "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1)",
+          [id],
+          |row| row.get(0),
+        )?;
+        if elsewhere {
+          return Ok(None);
+        }
+        None
+      }
       Err(error) => return Err(error.into()),
     };
     let choice: Option<Id> = self
@@ -271,10 +289,13 @@ impl Database {
           job.state.as_str(),
           "queued" | "leased" | "awaiting_approval" | "cancelled" | "expired"
         )
-    }) || intent
-      .as_ref()
-      .is_some_and(|row| (row.account, row.signer, row.client) != (account, signer, client))
-    {
+    }) || intent.as_ref().is_some_and(|row| {
+      (row.account, row.signer, row.client) != (account, signer, client)
+        || row
+          .key
+          .zip(bound.as_ref())
+          .is_some_and(|(key, bound)| key != bound.key)
+    }) {
       return Ok(None);
     }
     if let Some(choice) = choice {
@@ -290,6 +311,7 @@ impl Database {
       return Ok(bound.filter(|_| bind && ended).map(Unfinished::Binding));
     }
     let operation = match &intent {
+      Some(row) if row.answered && row.unmarked => return Ok(None),
       Some(row) if applied(&self.main, row.operation)? => return Ok(None),
       Some(row) => row.operation,
       None => random()?,

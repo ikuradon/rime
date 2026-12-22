@@ -500,9 +500,14 @@ impl Database {
     Ok(())
   }
 
+  /// Whether both databases agree on how the job ended, and on every commit so far. A commit that
+  /// `local.db` has not confirmed must not be seen outside.
   pub(super) fn check_job_journal(&self, job: &JobRow) -> JobResult<()> {
     if !job.shared {
       return Ok(());
+    }
+    if self.unconfirmed()? {
+      return Err(JobError::Unavailable);
     }
     let local = self
       .local
