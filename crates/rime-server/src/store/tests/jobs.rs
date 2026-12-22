@@ -293,6 +293,101 @@ async fn release_expiry_and_effective_revocation_requeue_push_with_device_cooldo
   );
 }
 
+fn claim_with_nonce(db: &mut Database) -> Result<JobAccess, JobError> {
+  db.commit_claim_once(|db| {
+    let pairs = ClaimPairs {
+      signer: PAIR,
+      user: None,
+      seconds: 30,
+    };
+    let claim = db.claim_job(JOB, TARGET, DEVICE, pairs, NOW, None)?;
+    let access = JobAccess {
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id,
+        fence: claim.lease.fence,
+      },
+      ..access()
+    };
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)?;
+    Ok(access)
+  })
+}
+
+fn fixture_queued(db: &Database) {
+  fixture(db);
+  db.main
+    .execute(
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      params![JOB, TARGET, SIGNER, CLIENT, DEVICE, NOW + 120],
+    )
+    .unwrap();
+}
+
+fn leased(main: &Connection) -> (String, u64) {
+  main
+    .query_row("SELECT state, fence FROM jobs", [], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })
+    .unwrap()
+}
+
+pub(super) fn crash_in_claim(db: &mut Database) {
+  let _ = claim_with_nonce(db);
+}
+
+// Both commits of a claim are FULL, so a power cut leaves what a kill leaves:
+// everything before the first commit is gone, everything after it is kept.
+#[test]
+fn power_cut_between_the_two_commits_of_a_claim_leaves_no_lease_and_no_nonce() {
+  let files = Files::new();
+  fixture_queued(&files.open());
+  files.crash("job_claim_local_committed", None);
+  {
+    let local = Connection::open(files.directory().join("local.db")).unwrap();
+    let main = Connection::open(files.directory().join("main.db")).unwrap();
+    assert_eq!(count(&local, "secret_nonces"), 1);
+    assert_eq!(count(&main, "nonce_refs"), 0);
+    assert_eq!(leased(&main), ("queued".into(), 0));
+  }
+  let mut db = files.open();
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert_eq!(claim_with_nonce(&mut db).unwrap().lease.fence, 1);
+  assert_eq!(count(&db.local, "secret_nonces"), 1);
+  assert_eq!(count(&db.main, "nonce_refs"), 1);
+}
+
+#[test]
+fn failed_claim_write_takes_no_lease_and_keeps_commits_durable() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_queued(&db);
+  db.main
+    .execute_batch(
+      "CREATE TRIGGER fail_round BEFORE INSERT ON job_signing_rounds
+       BEGIN SELECT RAISE(ABORT, 'synthetic main failure'); END;",
+    )
+    .unwrap();
+  assert!(matches!(
+    claim_with_nonce(&mut db),
+    Err(JobError::Storage(_))
+  ));
+  assert_eq!(leased(&db.main), ("queued".into(), 0));
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert!(db.main.is_autocommit() && db.local.is_autocommit());
+
+  db.main.execute_batch("DROP TRIGGER fail_round;").unwrap();
+  let access = claim_with_nonce(&mut db).unwrap();
+  // A lease whose nonce is gone is ended, although the claim is refused.
+  db.local.execute("DELETE FROM secret_nonces", []).unwrap();
+  let refused = db.commit_claim_once(|db| {
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)
+  });
+  assert!(matches!(refused, Err(JobError::LeaseLost)));
+  let main = Connection::open(files.directory().join("main.db")).unwrap();
+  assert_eq!(leased(&main), ("queued".into(), 1));
+}
+
 pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
   db.checkpoint = |stage| {
     if stage == "nonce_main_committed" {

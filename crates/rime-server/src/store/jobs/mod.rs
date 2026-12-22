@@ -831,7 +831,7 @@ impl Database {
     Ok(id)
   }
 
-  fn claim_job(
+  pub(in crate::store) fn claim_job(
     &mut self,
     id: Id,
     account: Id,
@@ -911,7 +911,7 @@ impl Database {
     if request.is_some() {
       signing::check_ecdh_budget(&self.main, account, now)?;
     }
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     if let Some(old) = job.lease {
       drop_rounds(&tx, &old.id)?;
     }
@@ -967,7 +967,7 @@ impl Database {
     } else {
       self.terminal_intent(job, state, None)?
     };
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     if let Some(lease) = job.lease {
       drop_rounds(&tx, &lease.id)?;
     }

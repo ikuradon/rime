@@ -341,6 +341,8 @@ fn crash_worker() {
     assert!(db.confirm_restore(NOW).unwrap());
   } else if stage == "job_binding_intent_committed" {
     jobs::crash_after_binding_intent(&mut db);
+  } else if stage == "job_claim_local_committed" {
+    jobs::crash_in_claim(&mut db);
   } else if stage == "job_t1" {
     let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
     jobs::crash_after_job_t1(&mut db, id);

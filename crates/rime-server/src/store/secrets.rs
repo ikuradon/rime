@@ -255,7 +255,7 @@ impl Database {
     enrollment: &Id,
     guard: &NonceGuard,
     nonce: &PersistedCheckNonce,
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(
       enrollment,
@@ -271,7 +271,7 @@ impl Database {
     binding: &JobNonceBinding,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(binding.target(), binding.purpose(), guard, value, publish)
   }
@@ -282,7 +282,7 @@ impl Database {
     purpose: &str,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.check_nonce_guard(guard)?;
     let id: Id = random()?;
@@ -306,7 +306,7 @@ impl Database {
       "INSERT INTO secret_nonces (id, purpose, envelope) VALUES (?1, ?2, ?3)",
       params![id, purpose, envelope],
     )?;
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     tx.execute(
       "INSERT INTO nonce_refs VALUES (?1, ?2, ?3, 0)
        ON CONFLICT (target, purpose) DO UPDATE SET nonce_id = excluded.nonce_id, consumed = 0",
