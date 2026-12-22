@@ -1,7 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function -- user operations and their observations are kept together. */
 import { expect, test, type Page } from "@playwright/test";
 import { deriveSasSid } from "../src/lib/pairing/sas-code.ts";
-import { openAdd, openBoxes, start } from "./devices-sas-support.ts";
+import { openAdd, start } from "./devices-sas-support.ts";
 import { devicesLog, iPhone, sasPoint } from "./real-entry.ts";
 
 async function paste(page: Page, value: string): Promise<void> {
@@ -19,7 +19,6 @@ test.describe("iPhone width", () => {
     page.on("pageerror", (error) => errors.push(error.name));
     await start(page);
     const sheet = await openAdd(page);
-    await openBoxes(sheet);
     const field = sheet.getByRole("textbox", { name: "照合コード（8 桁の数字）" });
     const form = sheet.getByRole("form", { name: "照合コード" });
     const submit = form.getByRole("button", { name: "絵文字で照合する" });
@@ -101,7 +100,6 @@ test.describe("tap a box to edit there", () => {
         document.documentElement.style.fontSize = size;
       }, scale);
       const sheet = await openAdd(page);
-      await openBoxes(sheet);
       const field = sheet.getByRole("textbox", { name: "照合コード（8 桁の数字）" });
       const form = sheet.getByRole("form", { name: "照合コード" });
       await field.fill("0123456");
@@ -157,7 +155,6 @@ for (const width of [390, 320]) {
           document.documentElement.style.fontSize = size;
         }, scale);
         const sheet = await openAdd(page);
-        await openBoxes(sheet);
         const field = sheet.getByRole("textbox", { name: "照合コード（8 桁の数字）" });
         await field.fill("01234567");
         await field.blur();
@@ -218,34 +215,3 @@ for (const width of [390, 320]) {
     }
   });
 }
-
-test("the default field takes both forms by typing and paste", async ({ page }, info) => {
-  await start(page);
-  const sheet = await openAdd(page);
-  const form = sheet.getByRole("form", { name: "照合コード" });
-  const field = form.locator("input");
-  const submit = form.getByRole("button", { name: "絵文字で照合する" });
-  await form.screenshot({ path: info.outputPath("desktop-empty.png") });
-  await field.focus();
-  await expect(field).toHaveAttribute("inputmode", "text");
-  await paste(page, "0".repeat(32));
-  await expect(field).toHaveValue("");
-  await expect(submit).toBeDisabled();
-  await field.pressSequentially("AB".repeat(16));
-  await expect(field).toHaveValue("ab".repeat(16));
-  await expect(submit).toBeEnabled();
-  await paste(page, "01234567");
-  await expect(field).toHaveAttribute("inputmode", "text");
-  await expect(field).toHaveValue("01234567");
-  await expect(submit).toBeEnabled();
-  await openBoxes(sheet);
-  await expect(field).toBeFocused();
-  await expect(field).toHaveAttribute("inputmode", "numeric");
-  await paste(page, "１".repeat(32));
-  await expect(field).toHaveAttribute("inputmode", "text");
-  await expect(field).toHaveValue("1".repeat(32));
-  await expect(form.getByText("8 桁を入力しました")).toHaveCount(0);
-  expect(await devicesLog(page)).toMatchObject({ sasCalls: 0 });
-  await submit.click();
-  await expect.poll(() => sasPoint(page)).toBe("P0");
-});

@@ -8,7 +8,7 @@ import { relayBody } from "../../pairing/relay.ts";
 import { freshFactory, tab } from "../../storage/test-support.ts";
 import type * as Storage from "../../storage/index.ts";
 import type { SasUi } from "../sas-flow.ts";
-import { attemptOverrides, key, puts, quick, runRecipient, shown, sid } from "./session-support.ts";
+import { attemptOverrides, key, puts, quick, runRecipient, shown } from "./session-support.ts";
 import SasSession from "./SasSession.svelte";
 
 const recordPublishing = vi.hoisted(() => vi.fn<typeof Storage.recordSasPublishing>());
@@ -105,7 +105,7 @@ function fails(): never {
 }
 
 const confirmation: SasMessage = {
-  sid,
+  sid: "01".repeat(16),
   kind: "confirm2",
   value: new Uint8Array(32),
   free() {},

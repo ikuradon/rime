@@ -175,8 +175,8 @@ test("a stalled main database also stops 「絵文字で照合する」 before a
   stall = holdReadwrites(DB_NAME);
   render(Page);
   await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
-  await fireEvent.input(screen.getByLabelText("照合コード（32 桁の英数字）"), {
-    target: { value: "ab".repeat(16) },
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "01234567" },
   });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   expect(await screen.findByText(READ_STALLED_NOTICE, {}, { timeout: 5000 })).toBeTruthy();
@@ -435,8 +435,8 @@ test("an orphan that resolves while a SAS attempt is live is ended, not adopted"
   await screen.findByText(ADD_PREPARING_UNCONFIRMED_NOTICE);
 
   await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "browser" } });
-  await fireEvent.input(screen.getByLabelText("照合コード（32 桁の英数字）"), {
-    target: { value: "ab".repeat(16) },
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "01234567" },
   });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   await waitFor(() => {
@@ -505,8 +505,8 @@ test("closing the sheet during the SAS probe starts no SAS and shows no stall te
   stall = holdReadwrites(DB_NAME);
   render(Page);
   await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
-  await fireEvent.input(screen.getByLabelText("照合コード（32 桁の英数字）"), {
-    target: { value: "ab".repeat(16) },
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "01234567" },
   });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   await fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
@@ -716,8 +716,8 @@ async function pressSasDuringProbe(form: { name: string; basis: string }): Promi
     await fireEvent.input(screen.getByLabelText("停止した端末の診断に出る照合情報"), {
       target: { value: form.basis },
     });
-  await fireEvent.input(screen.getByLabelText("照合コード（32 桁の英数字）"), {
-    target: { value: "ab".repeat(16) },
+  await fireEvent.input(screen.getByLabelText("照合コード（8 桁の数字）"), {
+    target: { value: "01234567" },
   });
   const held = stallTransactions(
     "late",

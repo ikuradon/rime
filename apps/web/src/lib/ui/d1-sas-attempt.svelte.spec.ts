@@ -26,7 +26,7 @@ const PEER = "9".repeat(64);
 const PAIRS = { user: "7".repeat(64), signer: "6".repeat(64) };
 
 function view(phase: SasView["phase"], reason?: SasView["reason"]): SasView {
-  return { phase, sid: "ab".repeat(16), emoji: undefined, reason };
+  return { phase, code: undefined, emoji: undefined, reason };
 }
 
 function device(state: DeviceInfo["state"], pairs = PAIRS): DeviceInfo {

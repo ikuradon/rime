@@ -151,14 +151,17 @@ const comparison = (page) => page.getByRole("list", { name: /.+/u }).filter({ vi
 const matches = (page) => page.getByRole("button", { name: /同じ順で同じ/u });
 
 /**
- * The code goes into the default field as the other screen shows it, and the add ends on both screens. With `slow`,
- * the first device cannot publish the permissions for the new one before the caller releases it.
+ * The eight digits go into the default field as the other screen shows them, and the add ends on both screens. With
+ * `slow`, the first device cannot publish the permissions for the new one before the caller releases it.
  */
 export async function pair(first, second, slow) {
   await second.goto(`${webOrigin}/join`);
   await button(second, "カメラを使わず絵文字で照合する").click();
-  const code = second.getByRole("textbox", { name: "照合コード", exact: true });
-  await expect(code).toBeVisible();
+  const boxes = second
+    .getByRole("group", { name: "照合コード", exact: true })
+    .locator(".cells span");
+  await expect(boxes).toHaveText(Array.from({ length: 8 }, () => /^\s*[0-9]\s*$/u));
+  const code = (await boxes.allInnerTexts()).join("");
   await first.goto(`${webOrigin}/devices`);
   await button(first, "端末を追加する").click();
   const add = first.getByRole("dialog", { name: "端末を追加" });
@@ -166,8 +169,8 @@ export async function pair(first, second, slow) {
   const entry = add.getByRole("form", { name: "照合コード" }).getByRole("textbox");
   await entry.click();
   // Typed, not pasted: a phone has no clipboard in common with the other screen.
-  await first.keyboard.type(await code.inputValue());
-  await expect(entry).toHaveValue(await code.inputValue());
+  await first.keyboard.type(code);
+  await expect(entry).toHaveValue(code);
   await button(add, "絵文字で照合する").click();
   // Compare the accessible values produced by the two implementations. No
   // assumptions about number of symbols, punctuation or the order of UI elements.
