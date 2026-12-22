@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
+  unreachable: false,
   /** The account's main database: a real fake-indexeddb connection, so the add's probe really runs. */
   db: undefined as unknown,
 }));
@@ -49,6 +50,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
       return mocks.members;
     },
     refreshDevices: mocks.refresh,
+    refresh: () => Promise.resolve(mocks.unreachable ? undefined : mocks.list),
+    refreshMembership: () => Promise.resolve(),
     settleKit: mocks.settle,
   },
 }));
@@ -113,6 +116,7 @@ afterEach(() => {
   document.body.removeAttribute("style");
   mocks.members = undefined;
   mocks.reason = null;
+  mocks.unreachable = false;
   vi.clearAllMocks();
 });
 
@@ -122,6 +126,18 @@ test("a kit in its grace period shows the 4.6 message and can be cancelled", asy
   expect(await screen.findByText(/キットの失効が 3 日後 に効きます/u)).toBeTruthy();
   await openDevice(/^Kit/u);
   expect(screen.getByRole("button", { name: "失効を取り消す" })).toBeTruthy();
+});
+
+test("a list that could not be read shows its states as old ones and offers no cancellation", async () => {
+  mocks.unreachable = true;
+  mocks.members = new Set([kit("active", 0).device_key]);
+  mocks.list = listWith(kit("revocation_pending", now + 3 * 86_400));
+  render(Page);
+  expect(await screen.findByText(/^端末の一覧を読めませんでした。/u)).toBeTruthy();
+  expect(screen.getByText(/最後に読めたときは「失効の猶予中」/u)).toBeTruthy();
+  expect(screen.queryByText(/に効きます/u)).toBeNull();
+  await openDevice(/^Kit/u);
+  expect(screen.queryByRole("button", { name: "失効を取り消す" })).toBeNull();
 });
 
 test("a stale list whose grace already ended shows no cancel button and refreshes", async () => {
@@ -235,7 +251,9 @@ test("a refused camera leaves QR paste and explicit SAS selection available", as
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" }).disabled).toBe(
     true,
   );
-  expect(screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）").disabled).toBe(false);
+  expect(screen.getByLabelText<HTMLInputElement>("照合コード（32 桁の英数字）").disabled).toBe(
+    false,
+  );
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
 });
 
@@ -244,7 +262,7 @@ test("SAS accepts a pasted upper-case code with surrounding spaces and submits l
   mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
   render(Page);
   await openAdd();
-  const code = screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）");
+  const code = screen.getByLabelText<HTMLInputElement>("照合コード（32 桁の英数字）");
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
   expect(code.getAttribute("autocapitalize")).toBe("off");
   expect(code.getAttribute("autocorrect")).toBe("off");

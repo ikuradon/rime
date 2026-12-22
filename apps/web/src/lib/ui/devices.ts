@@ -67,6 +67,18 @@ export const STATE_LABELS: Record<DeviceInfo["state"], string> = {
   revoked: "失効済み",
 };
 
+/**
+ * 一覧と詳細に出す状態。一覧が古いか読めていない（`stale`）間は、最後に読めたときの状態だと言う。失効だけは戻らないので、
+ * 古い一覧でもそのまま言える。
+ */
+export function stateLabel(
+  device: DeviceInfo,
+  { pending, stale }: { pending: boolean; stale: boolean },
+): string {
+  const label = pending ? "権限ログの公開待ち" : STATE_LABELS[device.state];
+  return stale && device.state !== "revoked" ? `最後に読めたときは「${label}」` : label;
+}
+
 export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {
   browser: "ブラウザ",
   recovery_kit: "復旧キット",
