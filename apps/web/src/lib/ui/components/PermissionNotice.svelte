@@ -1,0 +1,65 @@
+<script lang="ts">
+  // 権限ログを確かめられないときの帯。鍵がまだ届いていないだけ（`no_epoch_keys`。追加された直後の端末は、追加した端末が
+  // 新しい鍵世代を公開するまで読めない）なら、失敗とは言わずに待ち、自分で確かめ直す。
+  import { app } from "../app.svelte.ts";
+  import { formatLogBasis } from "../../sync/log-basis.ts";
+  import { ignore, sleep } from "../time.ts";
+
+  /** 届くのを待つ間の確かめ直し。この回数の後は、ふだんの一覧の読み直し（30 秒おき。`app.svelte.ts`）に任せる。 */
+  const RETRY_MS = 3000;
+  const RETRIES = 40;
+
+  const diagnostic = $derived(app.phase === "ready" ? app.permissionDiagnostic : undefined);
+  const waiting = $derived(diagnostic?.reason === "no_epoch_keys");
+
+  async function retry(signal: AbortSignal): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop -- One check at a time. */
+    for (let left = RETRIES; left > 0; left -= 1) {
+      await sleep(RETRY_MS, signal);
+      if (signal.aborted) return;
+      if (document.visibilityState === "visible") await app.refreshDevices().catch(ignore);
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  $effect(() => {
+    if (!waiting) return;
+    const life = new AbortController();
+    void retry(life.signal).catch(ignore);
+    return () => {
+      life.abort();
+    };
+  });
+</script>
+
+{#if diagnostic !== undefined}
+  <section class="notice">
+    {#if waiting}
+      <p role="status">
+        この端末にアプリの許可が届くのを待っています。届くまで、この端末では署名できません。届かないときは、この端末を追加した端末で
+        Rime を開いてください。
+      </p>
+    {:else}
+      <p role="alert">{app.permissionFailure}</p>
+    {/if}
+    <button type="button" onclick={() => void app.refreshDevices().catch(ignore)}>
+      もう一度確認する
+    </button>
+    <details>
+      <summary>診断</summary>
+      <p>{diagnostic.origin} · API {diagnostic.protocol} · {diagnostic.reason}</p>
+      <p>{new Date(diagnostic.at).toLocaleString("ja-JP")}</p>
+      {#if diagnostic.verifiedHead}
+        <p>別の端末で追加や復旧を試す場合は、次の照合情報を使います。</p>
+        <textarea
+          readonly
+          rows="3"
+          aria-label="照合情報"
+          value={formatLogBasis({
+            accountId: diagnostic.accountId,
+            head: diagnostic.verifiedHead,
+          })}></textarea>
+      {/if}
+    </details>
+  </section>
+{/if}
