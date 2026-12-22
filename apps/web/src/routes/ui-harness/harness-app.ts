@@ -103,9 +103,11 @@ function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): 
     key: { publicKey: self },
     api: useHttp ? new ApiClient(location.origin, protocol, signer) : api,
   };
-  const staged =
-    db === undefined ? {} : { rt: { db }, ...(approvals ? { log: harnessApprovalLog() } : {}) };
-  if (clients === undefined) return { ...account, ...staged } as unknown as Account;
+  const staged = db === undefined ? {} : { rt: { db } };
+  if (clients === undefined) {
+    const read = approvals ? { log: harnessApprovalLog() } : {};
+    return { ...account, ...staged, ...read } as unknown as Account;
+  }
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {
     ...account,
