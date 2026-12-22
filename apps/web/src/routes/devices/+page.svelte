@@ -198,6 +198,8 @@
   const visible = $derived(
     list?.devices.filter((device) => device.state !== "revoked" || false) ?? [],
   );
+  /** 権限ログの公開を、まだ一度も確かめていない。 */
+  const unchecked = $derived(app.publishedMembers === undefined);
   const kitCount = $derived(stale ? undefined : countKits(list));
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
@@ -937,7 +939,7 @@
     {/if}
     <ul class="list devices">
       {#each visible as device (device.device_key)}
-        {@const grace = stale ? undefined : kitGraceMessage(device, now)}
+        {@const grace = kitGraceMessage(device, now, true, stale)}
         {@const pending = kitPublicationPending(device)}
         <li class="linked">
           <button
@@ -954,9 +956,11 @@
                 {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
               </b>
               <span>
-                {KIND_LABELS[device.kind]}・{stateLabel(device, { pending, stale })}・追加 {when(
-                  device.created_at,
-                )}
+                {KIND_LABELS[device.kind]}・{stateLabel(device, {
+                  pending,
+                  stale,
+                  unchecked,
+                })}・追加 {when(device.created_at)}
                 {#if device.kit_generation !== undefined}
                   ・世代 {device.kit_generation}{!pending &&
                   !stale &&
@@ -969,7 +973,7 @@
             <span class="go"><Icon name="chev" /></span>
           </button>
           {#if grace !== undefined}
-            <p class="warning row-note" role="alert">{grace}</p>
+            <p class="warning row-note" role={stale ? undefined : "alert"}>{grace}</p>
           {:else if !stale && kitGraceEnded(device, now)}
             <p class="warning row-note" role="status">
               失効の期限に達しました。もう取り消せません。一覧を更新しています。
@@ -1041,6 +1045,7 @@
     current={list?.current_kit_generation}
     pending={kitPublicationPending(device)}
     {stale}
+    {unchecked}
     {busy}
     gate={revocation.gate.state}
     onRecheck={() => {

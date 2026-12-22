@@ -15,11 +15,13 @@ function serverTimeKnown(now: number): boolean {
  * 設計書 4.6 の文面。キットの失効が 72 時間の猶予に入っているときに見せる。
  * サーバ時刻がまだ分からないときは、残りを推し量らず何も言わない（`undefined`）。
  * `advise` を偽にすると、期限だけを言い、取り消しを勧めない（利用者が今頼んだ失効。復旧の続き）。
+ * `stale`（一覧が古いか読めていない）でも、心当たりのない失効の知らせは消さず、最後に読めたときのものとして言う。
  */
 export function kitGraceMessage(
   device: DeviceInfo,
   now: number,
   advise = true,
+  stale = false,
 ): string | undefined {
   if (device.kind !== "recovery_kit" || device.state !== "revocation_pending") return undefined;
   if (!serverTimeKnown(now)) return undefined;
@@ -27,7 +29,7 @@ export function kitGraceMessage(
   const left = Math.max(0, (device.revocation_at ?? now) - now);
   const days = Math.ceil(left / 86_400);
   const when = left < 86_400 ? `あと ${Math.max(1, Math.ceil(left / 3600))} 時間` : `${days} 日後`;
-  return `キットの失効が ${when} に効きます。${advise ? "心当たりがなければ取り消してください" : ""}`;
+  return `${stale ? "最後に読めたときの情報では、" : ""}キットの失効が ${when} に効きます。${advise ? "心当たりがなければ取り消してください" : ""}`;
 }
 
 /**
@@ -69,12 +71,14 @@ export const STATE_LABELS: Record<DeviceInfo["state"], string> = {
 
 /**
  * 一覧と詳細に出す状態。一覧が古いか読めていない（`stale`）間は、最後に読めたときの状態だと言う。失効だけは戻らないので、
- * 古い一覧でもそのまま言える。
+ * 古い一覧でもそのまま言える。公開をまだ一度も確かめていなければ（`unchecked`）、公開待ちだったとは言わない。
  */
 export function stateLabel(
   device: DeviceInfo,
-  { pending, stale }: { pending: boolean; stale: boolean },
+  { pending, stale, unchecked }: { pending: boolean; stale: boolean; unchecked: boolean },
 ): string {
+  if (stale && pending && unchecked)
+    return `最後に読めたときは「${STATE_LABELS[device.state]}」（権限ログの公開は未確認）`;
   const label = pending ? "権限ログの公開待ち" : STATE_LABELS[device.state];
   return stale && device.state !== "revoked" ? `最後に読めたときは「${label}」` : label;
 }

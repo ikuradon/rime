@@ -45,7 +45,8 @@ export async function unreachableDeviceList(page) {
   ).toBeVisible();
   const rows = page.getByRole("list").first().getByRole("listitem");
   const current = rows.filter({ hasText: /・(?:有効|失効の猶予中|権限ログの公開待ち)・/u });
-  await expect(rows.first()).toContainText("最後に読めたときは「有効」");
+  // The server orders the rows by device key, which is random: name the row, never take the first one.
+  await expect(rows.filter({ hasText: "この端末" })).toContainText("最後に読めたときは「有効」");
   await expect(current).toHaveCount(0);
   await page.unroute("**/v1/devices");
   await button(page, "もう一度読む").click();

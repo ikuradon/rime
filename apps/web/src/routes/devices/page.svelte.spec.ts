@@ -135,9 +135,38 @@ test("a list that could not be read shows its states as old ones and offers no c
   render(Page);
   expect(await screen.findByText(/^端末の一覧を読めませんでした。/u)).toBeTruthy();
   expect(screen.getByText(/最後に読めたときは「失効の猶予中」/u)).toBeTruthy();
-  expect(screen.queryByText(/に効きます/u)).toBeNull();
+  const grace =
+    "最後に読めたときの情報では、キットの失効が 3 日後 に効きます。心当たりがなければ取り消してください";
+  expect(screen.getByText(grace)).toBeTruthy();
   await openDevice(/^Kit/u);
+  expect(screen.getAllByText(grace)).toHaveLength(2);
+  expect(screen.getByText("一覧を読み直せると、ここで失効を取り消せます。")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "失効を取り消す" })).toBeNull();
+});
+
+test("an unread list promises no cancellation of a kit whose grace has ended", async () => {
+  mocks.unreachable = true;
+  mocks.list = listWith(kit("revocation_pending", now));
+  render(Page);
+  await screen.findByText(/^端末の一覧を読めませんでした。/u);
+  await openDevice(/^Kit/u);
+  expect(screen.getByRole("button", { name: "失効する" })).toBeTruthy();
+  expect(screen.queryByText(/失効を取り消せます/u)).toBeNull();
+  expect(screen.queryByText(/に効きます/u)).toBeNull();
+});
+
+test("an unread list says a kit was awaiting publication only when that was read", async () => {
+  mocks.unreachable = true;
+  mocks.list = listWith(kit("active", 0));
+  const never = render(Page);
+  expect(
+    await screen.findByText(/最後に読めたときは「有効」（権限ログの公開は未確認）/u),
+  ).toBeTruthy();
+  never.unmount();
+
+  mocks.members = new Set();
+  render(Page);
+  expect(await screen.findByText(/最後に読めたときは「権限ログの公開待ち」/u)).toBeTruthy();
 });
 
 test("a stale list whose grace already ended shows no cancel button and refreshes", async () => {

@@ -1,6 +1,9 @@
 <script lang="ts">
   // 権限ログを確かめられないときの帯。鍵がまだ届いていないだけ（`no_epoch_keys`。追加された直後の端末は、追加した端末が
-  // 新しい鍵世代を公開するまで読めない）なら、失敗とは言わずに待ち、自分で確かめ直す。
+  // 新しい鍵世代を公開するまで読めない）なら、失敗とは言わずに待ち、自分で確かめ直す。キットで復旧したブラウザは
+  // 自分で公開するので、同じ理由でも待つ相手がいない: 今までどおり警告する（最初の端末は空の状態から始まり、この理由に
+  // ならない）。
+  import { recoveryFollowup } from "../../storage/index.ts";
   import { app } from "../app.svelte.ts";
   import { formatLogBasis } from "../../sync/log-basis.ts";
   import { ignore, sleep } from "../time.ts";
@@ -10,7 +13,19 @@
   const RETRIES = 40;
 
   const diagnostic = $derived(app.phase === "ready" ? app.permissionDiagnostic : undefined);
-  const waiting = $derived(diagnostic?.reason === "no_epoch_keys");
+  /** ほかの端末に追加された端末だと確かめた（既にある復旧の印が無い）。読めないうちは、警告のままにする。 */
+  let added = $state(false);
+  const waiting = $derived(added && diagnostic?.reason === "no_epoch_keys");
+
+  $effect(() => {
+    const account = app.account;
+    added = false;
+    if (account === undefined) return;
+    void (async () => {
+      const recovered = await recoveryFollowup(account.rt.db, account.rt.origin);
+      if (app.account === account) added = recovered === undefined;
+    })().catch(ignore);
+  });
 
   async function retry(signal: AbortSignal): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop -- One check at a time. */
