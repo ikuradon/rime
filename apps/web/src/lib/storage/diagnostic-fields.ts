@@ -71,6 +71,8 @@ const storeNames: ReadonlySet<string> = new Set(Object.values(STORES));
 /** t511: the page's notification permission and push subscription (never the endpoint or a key). */
 const permissions = ["default", "denied", "granted", "unsupported"] as const;
 const subscriptions = ["present", "absent", "unsupported"] as const;
+/** t511: whose write mark. */
+const holders = ["page", "sw"] as const;
 /** B1: the SW event an `sw-event-start`/`sw-event-end` row belongs to. */
 const swEvents = ["push", "notificationclick", "message", "activate"] as const;
 
@@ -108,8 +110,16 @@ export interface DiagnosticFields {
    * Code names and numbers only.
    */
   txs?: string;
-  /** t511: the ID of the page's build (`app-state`). */
+  /** t511: the ID of the build: the page's (`app-state`), or the holder's (`write-started`, `write-queued`). */
   build?: string;
+  /** t511: the context of a write mark, its document or SW run, and the lock manager's client ID. */
+  holder?: (typeof holders)[number];
+  holderId?: string;
+  clientId?: string;
+  /** t511: the storage operation's code name of a write mark. */
+  label?: string;
+  /** t511: since when the mark's write had started, or had been waiting. */
+  since?: number;
   permission?: (typeof permissions)[number];
   subscription?: (typeof subscriptions)[number];
 }
@@ -150,6 +160,19 @@ function nonNegativeInteger(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
 
+type MarkFields = Pick<DiagnosticFields, "holder" | "holderId" | "clientId" | "label" | "since">;
+
+/** t511: the fields of a write mark. */
+function markFields({ holder, holderId, clientId, label, since }: MarkFields): MarkFields {
+  return {
+    ...(holder !== undefined && holders.includes(holder) && { holder }),
+    ...(typeof holderId === "string" && diagnosticUuid.test(holderId) && { holderId }),
+    ...(typeof clientId === "string" && /^[0-9A-Za-z-]{1,64}$/u.test(clientId) && { clientId }),
+    ...(typeof label === "string" && /^[a-z][a-z0-9-]{0,39}$/u.test(label) && { label }),
+    ...(nonNegativeInteger(since) && { since }),
+  };
+}
+
 /** Rebuild the stored row from the allowlist, including when called from plain JS. */
 // oxlint-disable-next-line eslint/complexity -- one allowlist check per stored field
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
@@ -183,5 +206,6 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(typeof build === "string" && /^[0-9A-Za-z._-]{1,40}$/u.test(build) && { build }),
     ...(permission !== undefined && permissions.includes(permission) && { permission }),
     ...(subscription !== undefined && subscriptions.includes(subscription) && { subscription }),
+    ...markFields(fields),
   };
 }

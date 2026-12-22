@@ -1,7 +1,8 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Playwright の試験: ブラウザの中の値を読む */
-// t511（M1）: 保存が止まったとき、始まって終わらないメインの readwrite を持つ画面を、別の画面の診断が名指しできる。
-// 保持している画面は、最初の要求が成功した直後にイベントループを止める（凍結の代わり）。凍結した画面は何も書けないので、
-// 印は凍結の前に出ていなければならない。待っているだけの画面は名指ししない。試験用のビルドの本物の配線で確かめる。
+// t511（M1）: 保存が止まったとき、始まって終わらないメインの readwrite を持つ画面か service worker を、別の画面の診断が
+// 名指しできる。保持している画面は、最初の要求が成功した直後にイベントループを止める（凍結の代わり）。凍結した画面は何も
+// できないので、印は凍結の前にロックの管理側へ届いていなければならない。待っているだけの画面は名指ししない。
+// 試験用のビルドの本物の配線で確かめる。
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { records, useHarnessApp } from "./real-entry.ts";
 
@@ -9,6 +10,8 @@ const HOLDER_STORES = "meta+device_keys";
 const WAITING_STORES = "meta+ops";
 /** 保持する画面が止まる時間。診断を読み終えるまで足りる長さで、試験の終わりに閉じられる。 */
 const FREEZE_MS = 20_000;
+/** service worker が書き込みを持つ時間。待つ側が停止を見て、診断を読み終えるまで足りる。 */
+const HOLD_MS = 10_000;
 
 async function openApp(context: BrowserContext): Promise<Page> {
   const page = await context.newPage();
@@ -56,8 +59,8 @@ function hold(page: Page, freezeMs: number): Promise<void> {
   );
 }
 
-/** 待つ側の接続は保持の前に開いておく（WebKit は、readwrite の実行中の `open` を待たせることがある）。 */
-function connect(page: Page): Promise<void> {
+/** 保持の後ろに並ぶメインの readwrite（始まらない）。 */
+function queue(page: Page): Promise<void> {
   return page.evaluate(
     () =>
       new Promise<void>((resolve, reject) => {
@@ -66,32 +69,27 @@ function connect(page: Page): Promise<void> {
           reject(new Error("database unavailable"));
         });
         open.addEventListener("success", () => {
-          Reflect.set(globalThis, "rimeWaiterDb", open.result);
+          open.result.transaction(["meta", "ops"], "readwrite").objectStore("meta").get("t511");
           resolve();
         });
       }),
   );
 }
 
-/** 保持の後ろに並ぶメインの readwrite（始まらない）。 */
-function queue(page: Page): Promise<void> {
-  return page.evaluate(() => {
-    const db = Reflect.get(globalThis, "rimeWaiterDb") as IDBDatabase;
-    db.transaction(["meta", "ops"], "readwrite").objectStore("meta").get("t511");
-  });
-}
-
-/** 診断の文の先頭にある、保存を持っていたものの部分（次の空行まで）。 */
-function holderSection(text: string): string {
-  const start = text.indexOf("保存を持っていたもの");
+/** 診断の文の、`title` で始まる部分（次の空行か、次の見出しの前まで）。 */
+function section(text: string, title: string): string {
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => line.startsWith(title));
   if (start === -1) return "";
-  const end = text.indexOf("\n\n", start);
-  return text.slice(start, end === -1 ? undefined : end);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => !line.startsWith("  "));
+  return [lines[start], ...rest.slice(0, end === -1 ? undefined : end)].join("\n");
 }
 
+/** 停止を見た画面が記録に残した、保存を持っていたもの。 */
 async function readHolder(page: Page): Promise<string> {
   await page.getByRole("button", { name: "更新" }).click();
-  return holderSection(await records(page));
+  return section(await records(page), "保存を持っていたもの");
 }
 
 test("始まって終わらない書き込みを持つ画面を、第三の画面の診断が名指しする。待っている画面は名指ししない", async ({
@@ -101,36 +99,76 @@ test("始まって終わらない書き込みを持つ画面を、第三の画�
   const holder = await openApp(context);
   const waiter = await openApp(context);
   const reader = await openApp(context);
-  await connect(waiter);
   await hold(holder, FREEZE_MS);
   await queue(waiter);
   await reader.goto("/diagnostics");
 
+  // 待っている画面が停止を見て、記録を残す。
   await expect
     .poll(() => readHolder(reader), { timeout: 15_000 })
     .toContain(`stores=${HOLDER_STORES}`);
-  const section = await readHolder(reader);
-  expect(section).toContain("画面");
-  expect(section).not.toContain(WAITING_STORES);
-  expect(section.match(/stores=/gu)).toHaveLength(1);
+  const recorded = await readHolder(reader);
+  expect(recorded).toContain("画面");
+  expect(recorded).not.toContain(WAITING_STORES);
+  expect(recorded.match(/stores=/gu)).toHaveLength(1);
   const text = await records(reader);
-  // 持ち主は文の先頭（アプリの版の次）にある。
+  // 持ち主は文の先頭（アプリの版の次）にある。止まっている間は、今の持ち主としても出る。
+  const live = section(text, "今、保存を持っているもの");
+  expect(live).toContain(`stores=${HOLDER_STORES}`);
+  expect(live).not.toContain(WAITING_STORES);
   expect(text.indexOf("保存を持っていたもの")).toBeLessThan(text.indexOf("controller "));
   // 待っている側は、待っていた書き込みとして別に出る。
-  await expect
-    .poll(async () => {
-      await reader.getByRole("button", { name: "更新" }).click();
-      return records(reader);
-    })
-    .toMatch(
-      new RegExp(`待っていた書き込み[\\s\\S]*stores=${WAITING_STORES.replace("+", "\\+")}`, "u"),
-    );
+  expect(section(text, "待っていた書き込み")).toContain(`stores=${WAITING_STORES}`);
 
-  // 強制終了の代わりに、待っている画面と保持する画面を閉じる。診断は持ち主を名指ししたまま残る。
+  // 強制終了の代わりに、待っている画面と保持する画面を閉じる。記録は持ち主を名指ししたまま残る。
   await waiter.close();
   await holder.close();
   await reader.reload();
   await expect
     .poll(() => readHolder(reader), { timeout: 15_000 })
     .toContain(`stores=${HOLDER_STORES}`);
+});
+
+test("service worker が持つ始まった書き込みは、サービスワーカーと名指しする", async ({
+  context,
+}) => {
+  test.setTimeout(90_000);
+  const waiter = await openApp(context);
+  const reader = await openApp(context);
+  await expect.poll(() => context.serviceWorkers().length).toBeGreaterThan(0);
+  const [worker] = context.serviceWorkers();
+  await waiter.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  // SW の中で、始めた readwrite を `HOLD_MS` の間だけ持ち続ける。
+  await worker?.evaluate(
+    (ms) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("rime");
+        open.addEventListener("error", () => {
+          reject(new Error("database unavailable"));
+        });
+        open.addEventListener("success", () => {
+          const tx = open.result.transaction(["meta", "device_keys"], "readwrite");
+          const until = Date.now() + ms;
+          const next = (): void => {
+            tx.objectStore("meta")
+              .get("t511")
+              .addEventListener("success", () => {
+                resolve();
+                if (Date.now() < until) next();
+              });
+          };
+          next();
+        });
+      }),
+    HOLD_MS,
+  );
+  await queue(waiter);
+  await reader.goto("/diagnostics");
+
+  await expect
+    .poll(() => readHolder(reader), { timeout: 15_000 })
+    .toContain(`stores=${HOLDER_STORES}`);
+  const recorded = await readHolder(reader);
+  expect(recorded).toContain("サービスワーカー");
+  expect(recorded).not.toContain(WAITING_STORES);
 });

@@ -25,14 +25,14 @@
     type DiagnosticFailureSummary,
   } from "../../lib/storage/index.ts";
   import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
-  import { buildLabel, writeMarkLines } from "./write-mark-lines.ts";
+  import { buildLabel, markRowFields, writeMarkLines } from "./write-mark-lines.ts";
 
   let { sheet = false }: { sheet?: boolean } = $props();
 
   const probe = RIME_NOTIFICATION_PROBE ? import("./NotificationProbe.svelte") : undefined;
 
   // The panel is never blank (B1): the SW lines do not wait for IndexedDB.
-  // t511: whoever held storage comes first.
+  // t511: whoever holds or held storage comes first.
   let holderLines = $state<string[]>([]);
   let workerLines = $state<string[]>([]);
   let journal = $state<string[]>([]);
@@ -132,6 +132,7 @@
       ["pending", row.pending],
       // t480: those transactions by mode, store names and age in ms, oldest first.
       ["txs", row.txs],
+      ...markRowFields(row),
       // t511: ビルド・通知の許可・購読の変化。
       ["permission", row.permission],
       ["subscription", row.subscription],
@@ -218,12 +219,16 @@
     const [details, events, marks] = await Promise.allSettled([
       diagnostics.readFailureDetails(),
       diagnostics.read(),
-      loadWriteMarks(db),
+      loadWriteMarks(),
     ]);
     if (id !== refreshId) return;
     stopLoading();
     journal = journalLines();
-    if (marks.status === "fulfilled") holderLines = writeMarkLines(marks.value, Date.now());
+    holderLines = writeMarkLines(
+      marks.status === "fulfilled" ? marks.value : [],
+      events.status === "fulfilled" ? events.value : [],
+      Date.now(),
+    );
     if (details.status === "fulfilled") failures = failureLines(details.value);
     if (events.status === "fulfilled") {
       records = events.value.filter((row) => !isKept(row)).map((row) => line(row));

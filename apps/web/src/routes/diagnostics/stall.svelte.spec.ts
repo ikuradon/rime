@@ -13,7 +13,6 @@ import {
   rawPut,
   stallTransactions,
   type TransactionStall,
-  writeMarksDatabase,
 } from "../../lib/storage/test-support.ts";
 import { STORES } from "../../lib/storage/schema.ts";
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
@@ -32,7 +31,7 @@ beforeEach(async () => {
   });
   vi.stubGlobal("navigator", { serviceWorker: worker });
   localStorage.clear();
-  // The databases exist already, as on the device; they stop answering afterwards.
+  // The database exists already, as on the device; it stops answering afterwards.
   const db = new Connection();
   const ring = diagnosticsDatabase(db);
   await rawPut(ring, STORES.workerDiagnostics, "write-failures", 2);
@@ -42,9 +41,6 @@ beforeEach(async () => {
     event: "approval-found",
     error: "UnknownError",
   });
-  const marks = writeMarksDatabase(db);
-  await rawPut(marks, STORES.workerDiagnostics, "seeded", 0);
-  marks.close();
   ring.close();
   db.close();
 });

@@ -241,11 +241,11 @@
     if (document.readyState === "complete") register();
     else window.addEventListener("load", register, { once: true });
     const db = new Connection();
-    // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面の診断から読めるようにする。
-    startWriteMarks(db, "page", pageDocument);
+    // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
+    const recordHolder = startWriteMarks(db, "page", pageDocument);
     diagnostics = new WorkerDiagnostics(db);
     // B1: 3 秒を超えて終わらない保存の処理を localStorage に控え、前の文書の分を記録へ写す。
-    const stopStallJournal = startStallJournal(pageDocument, diagnostics);
+    const stopStallJournal = startStallJournal(pageDocument, diagnostics, recordHolder);
     // 承認待ちの発見と案内の時刻の診断（R1d-2）。版 2 だけ。
     const stopApprovalDiagnostics =
       jobProtocol === 2 ? startApprovalPageDiagnostics(diagnostics) : () => {};
