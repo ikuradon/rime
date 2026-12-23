@@ -780,10 +780,13 @@
       if (result === "published") {
         // やめる操作に間に合わなかったことを伝えた文は、残す。
         if (messages.add.notice !== KIT_TOO_LATE_NOTICE) messages.add.notice = KIT_ACTIVE_NOTICE;
+        // 「やめられたか確かめられない」の文は、待ちが済んだ今は古い（t542）。
+        messages.add.error = "";
       } else if (result === "ended" && givenUp) {
         messages.add.notice = KIT_GIVEN_UP_NOTICE;
       } else if (result === "other") {
         messages.add.notice = KIT_OTHER_NOTICE;
+        messages.add.error = "";
       } else {
         messages.add.notice = "";
         messages.add.error =
@@ -822,8 +825,10 @@
     kitClosing = job;
     messages.add.error = "";
     try {
-      const result = await job.giveUp();
-      if (result === "given-up" && app.kitWait === job) app.kitWait = undefined;
+      // 片付けの間に別の画面へ移って戻っても、やめたキットの待ちを続けない（t542）。
+      const result = await job.giveUp(() => {
+        if (app.kitWait === job) app.kitWait = undefined;
+      });
       // 登録の待ちが先に終わりを知って、文も出し終えた（または、次の追加を始めた）。
       if (life !== pageLifetime || (kitJob !== job && (result === "given-up" || addLive()))) return;
       if (result === "active") {

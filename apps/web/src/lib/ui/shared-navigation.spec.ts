@@ -874,3 +874,26 @@ test.each([
     stop();
   },
 );
+
+test("t542: a mailbox that does not answer takes the old number and request back until a read succeeds", async () => {
+  const r = setup();
+  r.location.pathname = "/history";
+  const stalled = vi.fn<(now: boolean) => void>();
+  const waiting = vi.fn<(rows: readonly unknown[]) => void>();
+  const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, { stalled, waiting });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.banner.mock.lastCall?.slice(0, 2)).toEqual([1, confirmUrl(account, job, 2000)]);
+
+  r.list.mockImplementation(() => new Promise(() => {}));
+  await vi.advanceTimersByTimeAsync(4500);
+  expect(stalled).toHaveBeenLastCalledWith(true);
+  expect(r.banner.mock.lastCall?.slice(0, 2)).toEqual([0, undefined]);
+  expect(waiting).toHaveBeenLastCalledWith([]);
+
+  // The same request again: it is shown again, although nothing about it changed.
+  r.list.mockImplementation(() => Promise.resolve([row()]));
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(stalled).toHaveBeenLastCalledWith(false);
+  expect(r.banner.mock.lastCall?.slice(0, 2)).toEqual([1, confirmUrl(account, job, 2000)]);
+  stop();
+});

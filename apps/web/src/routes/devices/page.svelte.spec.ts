@@ -1,6 +1,7 @@
 // oxlint-disable eslint/max-lines -- The device route tests share the account, SAS and camera fixtures.
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
+import type { KitJob } from "../../lib/ui/app.svelte.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 import { StorageStalledError } from "../../lib/storage/index.ts";
@@ -9,7 +10,7 @@ import { installDialogShim } from "../../lib/ui/components/dialog-test-support.t
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const now = 2_000_000;
-type Offer = { finish: () => Promise<void>; giveUp?: () => Promise<string> };
+type Offer = { finish: () => Promise<void>; giveUp?: (closed?: () => void) => Promise<string> };
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   settle: vi.fn<() => Promise<string>>(),
@@ -257,21 +258,28 @@ test.each([
 
 const attempt = { user: "44".repeat(32), signer: "55".repeat(32) };
 /** This page's attempt, kept while the user was on another page. */
-function keepWaiting(account = "aa".repeat(32)): void {
+function keepWaiting(
+  account = "aa".repeat(32),
+  giveUp: KitJob["giveUp"] = () => Promise.resolve("given-up"),
+): void {
   app.kitWait = {
     account,
     key: "11".repeat(32),
     pairs: attempt,
     finish: mocks.finish,
-    giveUp: () => Promise.resolve("given-up"),
+    giveUp,
   };
 }
 
-async function giveUpInSheet(): Promise<void> {
+async function pressGiveUp(): Promise<void> {
   await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "このキットをやめる" }));
   const question = await screen.findByRole("alertdialog", { name: "このキットをやめますか？" });
   await fireEvent.click(within(question).getByRole("button", { name: "このキットをやめる" }));
+}
+
+async function giveUpInSheet(): Promise<void> {
+  await pressGiveUp();
   await screen.findByText(/この画面で始めた、このキットの作成をやめました。/u);
 }
 
@@ -315,19 +323,62 @@ test("a kit that another account was making is not resumed", async () => {
   expect(app.kitWait).toBeUndefined();
 });
 
+/** A kit of which only this half is registered. */
+function halfRegistered(purpose: "user" | "signer"): void {
+  const pair = {
+    pair_id: attempt[purpose],
+    purpose,
+    state: "active",
+    device_share: "02".padEnd(66, "1"),
+  };
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling", pairs: [pair] }],
+  };
+}
+
+test("t542: a kit given up on a page that was left during the clean-up is not shown as being made", async () => {
+  halfRegistered("user");
+  mocks.settle.mockReturnValue(new Promise(() => {}));
+  // The server has closed the attempt, and the clean-up in this browser goes on.
+  keepWaiting(undefined, (closed) => {
+    closed?.();
+    return new Promise(() => {});
+  });
+  try {
+    render(Page);
+    await pressGiveUp();
+    await screen.findByRole("button", { name: "やめています…" });
+    cleanup();
+    render(Page);
+    expect(await screen.findByText(/15 分ほどで自動的に「未完了」に変わります/u)).toBeTruthy();
+    expect(mocks.settle).toHaveBeenCalledTimes(1);
+  } finally {
+    mocks.settle.mockReset();
+  }
+});
+
+test.each(["published", "other"])(
+  "t542: a wait that ends as %s takes the unanswered give-up off the screen",
+  async (result) => {
+    halfRegistered("user");
+    const settled = Promise.withResolvers<string>();
+    mocks.settle.mockReturnValueOnce(settled.promise);
+    keepWaiting(undefined, () => Promise.reject(new Error("offline")));
+    render(Page);
+    await pressGiveUp();
+    await screen.findByText(/やめられたか、確かめられませんでした/u);
+    settled.resolve(result);
+    await waitFor(() => {
+      expect(screen.queryByText(/やめられたか、確かめられませんでした/u)).toBeNull();
+    });
+  },
+);
+
 test.each(["user", "signer"] as const)(
   "a kit given up after only its %s half was registered is shown as unusable, not as being made",
   async (purpose) => {
-    const pair = {
-      pair_id: attempt[purpose],
-      purpose,
-      state: "active",
-      device_share: "02".padEnd(66, "1"),
-    };
-    mocks.list = {
-      ...listWith(kit("active", 0)),
-      devices: [{ ...kit("active", 0), state: "enrolling", pairs: [pair] }],
-    };
+    halfRegistered(purpose);
     mocks.settle.mockReturnValueOnce(new Promise(() => {}));
     keepWaiting();
     render(Page);

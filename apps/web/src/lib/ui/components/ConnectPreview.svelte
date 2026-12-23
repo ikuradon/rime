@@ -11,5 +11,9 @@
   <p>クライアント:</p>
   <UnverifiedClient meta={info.meta} client={info.client} />
   <p class="muted">Relay: {info.relays.join("、")}</p>
+  <p class="muted">
+    つないだ後も、アプリとのやりとりはこの Relay を通ります。Relay の運営者には、アプリと Rime
+    の公開鍵と、やりとりの時刻が見えます。内容は見えません。
+  </p>
   <p>まだつないでいません。内容を確かめて、つなぐ範囲を選んでから「つなぐ」を押してください。</p>
 </div>

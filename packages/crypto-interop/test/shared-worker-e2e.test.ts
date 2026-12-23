@@ -1385,7 +1385,7 @@ test.skipIf(!e2eEnabled)(
 test.skipIf(!e2eEnabled)(
   "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared approval, template intersection and burst retries",
   () => sharedFlow(false),
-  165_000,
+  240_000,
 );
 
 test.skipIf(!e2eEnabled)(

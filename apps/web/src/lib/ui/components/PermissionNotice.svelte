@@ -6,6 +6,7 @@
   import { getRecoveryState } from "../../storage/index.ts";
   import { app } from "../app.svelte.ts";
   import { formatLogBasis } from "../../sync/log-basis.ts";
+  import { openedAgainInVain } from "../opened-again.ts";
   import { ignore, sleep } from "../time.ts";
 
   /** 届くのを待つ間の確かめ直し。この回数の後は、ふだんの一覧の読み直し（30 秒おき。`app.svelte.ts`）に任せる。 */
@@ -19,6 +20,11 @@
    */
   let added = $state(false);
   const waiting = $derived(added && diagnostic?.reason === "no_epoch_keys");
+
+  const mismatch = $derived(diagnostic?.reason === "rules_mismatch");
+  const stale = $derived(mismatch || diagnostic?.reason === "protocol_mismatch");
+  /** 開き直しても、規則の違いが残っている（t542）。文は `describeError` が同じ印で選ぶ。 */
+  const inVain = $derived(mismatch && openedAgainInVain());
 
   $effect(() => {
     const account = app.account;
@@ -54,6 +60,10 @@
   });
 </script>
 
+{#snippet reload()}
+  <button type="button" onclick={() => location.reload()}>読み込み直す</button>
+{/snippet}
+
 {#if diagnostic !== undefined}
   <section class="notice">
     {#if waiting}
@@ -64,13 +74,15 @@
     {:else}
       <p role="alert">{app.permissionFailure}</p>
     {/if}
-    {#if diagnostic.reason === "rules_mismatch" || diagnostic.reason === "protocol_mismatch"}
+    {#if stale && !inVain}
       <!-- 古い画面のまま確かめ直しても通らない（t533）。 -->
-      <button type="button" onclick={() => location.reload()}>読み込み直す</button>
+      {@render reload()}
     {:else}
       <button type="button" onclick={() => void app.refreshDevices().catch(ignore)}>
         もう一度確認する
       </button>
+      <!-- 画面のファイルが後から替わることはあるので、開き直す手段は残す（t542）。 -->
+      {#if stale}{@render reload()}{/if}
     {/if}
     <details>
       <summary>診断</summary>
