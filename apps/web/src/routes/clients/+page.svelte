@@ -119,6 +119,12 @@
     // 文書を離れる遷移の確かめ（試験用のビルドだけ）: シートの開閉に依らず、`UNSAVED`・`SAVE_UNKNOWN` の続けられる
     // 通知がある間（docs/ui-s6-plan.md 3 章）。
     leave: () => leaveWanted([...narrowings.values(), ...earlier.values()]),
+    working: () =>
+      inFlight !== undefined ||
+      editing !== undefined ||
+      connectFlow.sending ||
+      connectFlow.scanning ||
+      connectFlow.bunker !== "",
   });
 
   let rows = $state.raw<ClientRow[]>([]);

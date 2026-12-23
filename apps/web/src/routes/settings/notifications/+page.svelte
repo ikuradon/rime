@@ -30,6 +30,7 @@
     path: "/settings/notifications",
     kinds: { diagnostics: {} },
     available: () => afterStartup(app.phase),
+    working: () => saving,
   });
   const withDetails = noticePreview(true, false);
   const withoutDetails = noticePreview(false, false);
