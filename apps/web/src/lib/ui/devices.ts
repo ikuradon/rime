@@ -112,7 +112,10 @@ export function kitProgress(
   if (list === undefined) return "waiting";
   const entry = list.devices.find((device) => device.device_key === key);
   if (entry === undefined || kitUnfinished(entry)) return "ended";
-  if (entry.state === "revoked" || (entry.revocation_at !== undefined && entry.revocation_at <= now))
+  if (
+    entry.state === "revoked" ||
+    (entry.revocation_at !== undefined && entry.revocation_at <= now)
+  )
     return "revoked";
   return entry.kind === "recovery_kit" && entry.state !== "enrolling" ? "member" : "waiting";
 }
