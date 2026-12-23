@@ -156,7 +156,7 @@ async function recordFailure(
     await bounded((signal) => {
       underlying = write(
         db,
-        "diagnostics",
+        "diagnostics-once",
         undefined,
         (tx) => {
           const store = tx.objectStore(STORES.workerDiagnostics);

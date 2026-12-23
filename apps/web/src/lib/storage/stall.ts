@@ -1,13 +1,14 @@
 /**
  * B1: an IndexedDB transaction that never settles (no `complete`, `error` or `abort`, even after
- * `tx.abort()`), as in the installed iOS PWA. `runTransaction` settles only on those events, so a timeout
- * signal there only asks for `tx.abort()`.
+ * `tx.abort()`), as in the installed iOS PWA. `runTransaction` settles on those events, or at once when a signal
+ * stops a transaction that had no answer yet (t544). One that had, or that is committing, still waits for its event.
  *
  * `settleOnStall` races one interactive storage call of the page against its timeout: the call gets the signal
  * (so the transaction is still asked to abort, as before), and the returned promise rejects at once with
  * `StorageStalledError` when the timeout fires, whether or not the engine ever answers. It is used only at the
  * page's interactive call sites (the confirmation's mailbox submit and read, the approval watcher's reads, the
- * connect sheet's mailbox reads, the page's diagnostics, the probe of the main database). Writer-owned writes and everything else keep settling only on their transaction's events.
+ * connect sheet's mailbox reads, the page's diagnostics, the probe of the main database). Everything else settles as
+ * `runTransaction` does.
  *
  * This module and its callers stay outside the sync-rules validation closure (the storage files reachable from
  * `lib/sync`): the transaction layer itself is unchanged.
@@ -16,7 +17,8 @@
  * that saving could not be confirmed, never that nothing was saved.
  *
  * A call still unsettled `STALL_JOURNAL_MS` after it started is given to the journal sink, if one is installed
- * (the page journals into localStorage). Only the calls made through `settleOnStall` are journaled.
+ * (the page journals into localStorage), and so is one that failed earlier because of its timeout: a stopped
+ * transaction without an answer now ends at once (t544). Only the calls made through `settleOnStall` are journaled.
  */
 import { STORES, type StoreName } from "./schema.ts";
 
@@ -111,14 +113,11 @@ export function settleOnStall<T>(
       control.signal.removeEventListener("abort", aborted);
     };
     function aborted(): void {
-      tracked.aborting();
-      stop();
       const reason: unknown = control.signal.reason;
-      reject(
-        reason instanceof DOMException && reason.name === "TimeoutError"
-          ? new StorageStalledError(op, mode, { cause: reason })
-          : asError(reason),
-      );
+      const timedOut = reason instanceof DOMException && reason.name === "TimeoutError";
+      tracked.aborting(timedOut);
+      stop();
+      reject(timedOut ? new StorageStalledError(op, mode, { cause: reason }) : asError(reason));
     }
     control.signal.addEventListener("abort", aborted, { once: true });
     if (owner?.aborted === true) follow();
@@ -157,7 +156,7 @@ export interface StallRecord {
 }
 
 export interface StallSink {
-  /** The call is still unsettled `STALL_JOURNAL_MS` after it started. */
+  /** The call is still unsettled `STALL_JOURNAL_MS` after it started, or its timeout ended it before that. */
   unsettled(record: StallRecord): void;
   /** A call given to `unsettled` settled after all. */
   settled(record: StallRecord): void;
@@ -171,7 +170,8 @@ export function watchStalls(next?: StallSink): void {
 }
 
 interface Tracked {
-  aborting(): void;
+  /** The call's signal aborts, because of its own timeout or of the owner. */
+  aborting(timedOut: boolean): void;
   settled(result: "ok" | "failed"): void;
 }
 
@@ -180,34 +180,35 @@ function track(op: StallOp): Tracked {
   const watching = sink;
   const startedAt = Date.now();
   let abortAt: number | undefined;
+  let expired = false;
   let reported: StallRecord | undefined;
   let done = false;
-  const timer =
-    watching === undefined
-      ? undefined
-      : setTimeout(() => {
-          if (done) return;
-          const record: StallRecord = {
-            id: crypto.randomUUID(),
-            op,
-            stores: [...stores],
-            mode,
-            startedAt,
-            ...(abortAt !== undefined && { abortAt }),
-          };
-          reported = record;
-          report(() => {
-            watching.unsettled({ ...record });
-          });
-        }, STALL_JOURNAL_MS);
+  const unsettled = (): void => {
+    const record: StallRecord = {
+      id: crypto.randomUUID(),
+      op,
+      stores: [...stores],
+      mode,
+      startedAt,
+      ...(abortAt !== undefined && { abortAt }),
+    };
+    reported = record;
+    report(() => {
+      watching?.unsettled({ ...record });
+    });
+  };
+  const timer = watching === undefined ? undefined : setTimeout(unsettled, STALL_JOURNAL_MS);
   return {
-    aborting() {
+    aborting(timedOut) {
       abortAt ??= Date.now();
+      expired = timedOut;
     },
     settled(result) {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      // The timeout itself ended the call: it did not answer for that long, and nothing is left to wait for.
+      if (reported === undefined && expired && result === "failed") unsettled();
       if (reported === undefined) return;
       const record = { ...reported, ...(abortAt !== undefined && { abortAt }) };
       report(() => {

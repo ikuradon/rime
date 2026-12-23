@@ -63,7 +63,7 @@ function claim(
   const id = crypto.randomUUID();
   return write<{ owner: Owner; current: Current; replacement?: string } | undefined>(
     db,
-    "registration-owner",
+    "registration-claim",
     undefined,
     (tx, done, fail) => {
       const meta = tx.objectStore(STORES.meta);

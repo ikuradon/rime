@@ -56,6 +56,8 @@ export function mockConnection(open: () => Promise<IDBDatabase>): Connection {
     open,
     close: () => {},
     lifetime: () => new AbortController().signal,
+    replace: () => {},
+    replaced: () => false,
   });
   return connection;
 }
@@ -239,6 +241,7 @@ export interface TransactionStall {
  * B1: make the matching new transactions misbehave like the installed iOS PWA.
  * - `never`: a transaction that runs no request and never fires `complete`, `error` or `abort`, even after
  *   `abort()` (WebKit bug 315804's signature).
+ * - `committing`: the same, but its commit is on the way already, so `abort()` throws and the outcome is unknown.
  * - `late`: the real transaction runs and commits, `abort()` is ignored, and its `complete`/`abort` events are
  *   held until `release()` (a commit that arrives after the caller gave up).
  *
@@ -249,13 +252,16 @@ export interface TransactionStall {
  * one out. This models a frozen client that holds a readwrite of `database`: every later readwrite there, from any
  * connection and on any store, waits forever (and ignores `abort()`). Reads, and every other database, still run.
  */
-export function holdReadwrites(database: string): TransactionStall {
-  return stallTransactions("never", (mode, name) => mode === "readwrite" && name === database);
+export function holdReadwrites(
+  database: string,
+  kind: "never" | "committing" = "never",
+): TransactionStall {
+  return stallTransactions(kind, (mode, name) => mode === "readwrite" && name === database);
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- one stub per kind of stall
 export function stallTransactions(
-  kind: "never" | "late",
+  kind: "never" | "committing" | "late",
   matches: (mode: IDBTransactionMode, database: string) => boolean = (mode) => mode === "readwrite",
 ): TransactionStall {
   // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
@@ -283,6 +289,7 @@ export function stallTransactions(
       addEventListener: () => {},
       abort: () => {
         aborts += 1;
+        if (kind === "committing") throw new DOMException("committing", "InvalidStateError");
       },
     };
   }
@@ -330,7 +337,7 @@ export function stallTransactions(
       const start = (): IDBTransaction => original.call(this, stores, mode, options);
       if (!matches(real, this.name)) return start();
       stalled += 1;
-      return kind === "never" ? never(real) : late(start());
+      return kind === "late" ? late(start()) : never(real);
     },
   });
   return {
