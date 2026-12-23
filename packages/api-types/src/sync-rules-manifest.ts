@@ -184,10 +184,10 @@ export const syncRulesManifest = String.raw`{
     },
     {
       "api_protocol": 2,
-      "rules_id": "1fb0d9547de539d9aca6fba5c6f55c5650be94de5e3f8aaa0a8db90e277e5e86",
+      "rules_id": "a6e37a16602440544afa97c9ef75b077f2bb99c2cf29a90d50691d65787ee8fe",
       "series": 1,
       "decision": "compatible",
-      "basis": "t544: ブラウザが取引を捨てたときの、端末の保存の続け方だけを変えた。ブラウザが自分から abort した取引（tx.error が無い、または UnknownError。こちらの判断での中止と容量不足は含まない）の後は、transaction.ts がその abort のイベントの中で接続を閉じ、新しい接続で、読み取り・照合・書き込みの一まとまり（body）を最初からやり直す。回数は 7 回まで。connection-state.ts に、その接続だけを替える replace を足した。db.ts は、繰り返すと数が進む操作（SAS の開始と診断の件数）だけを一度きりにする。permission-store.ts の比べて置く書き込みは、やり直しの中で、自分が置いた同じ値を見つけたときだけ成功とする。最初の回と、違う値が立っているときの拒否は前と同じ。transaction-census.ts は、返事の来ない取引を待つのをやめる口を足した。取引の範囲・種類・durability・照合の条件・保存する値は変えない。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・core・WASM・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験、storage/browser-abort.spec.ts。",
+      "basis": "t544: ブラウザが取引を捨てたときの、端末の保存の続け方だけを変えた。ブラウザが自分から abort した取引（tx.error が無い、または UnknownError。こちらの判断での中止と容量不足は含まない）の後は、transaction.ts がその abort のイベントの中で接続を閉じ、新しい接続で、読み取り・照合・書き込みの一まとまり（body）を最初からやり直す。回数は 7 回まで。こちらが止めた取引と signal による中止はやり直さず、始める前に終わった signal では取引を始めず、持ち主が閉じた接続は開き直さない。connection-state.ts に、その接続だけを替える replace を足した。db.ts は、繰り返すと数が進む操作（SAS の開始と診断の件数）だけを一度きりにする。permission-store.ts の比べて置く書き込みは、やり直しの中で、自分が置いた同じ値を見つけたときだけ成功とする。最初の回と、違う値が立っているときの拒否は前と同じ。transaction-census.ts は、返事の来ない取引を待つのをやめる口を足した。取引の範囲・種類・durability・照合の条件・保存する値は変えない。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・core・WASM・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験、storage/browser-abort.spec.ts。",
       "repair_reread": {
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
