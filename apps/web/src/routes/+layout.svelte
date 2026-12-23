@@ -84,6 +84,9 @@
   afterNavigate(({ from, to, type }) => {
     if (to === null) return;
     void approvalWatcher?.recordConfirmation(to.url);
+    // t556: 自分でホームへ移った利用者を、もう待っていた依頼へ連れ戻さない（行には残る）。
+    if (from !== null && from.url.pathname !== "/" && to.url.pathname === "/")
+      approvalWatcher?.wentHome();
     if (type === "enter") return;
     const job = confirmationJob(to.url);
     if (job === undefined) return;

@@ -428,7 +428,8 @@ interface Arrival {
  * shown or followed and sets no clock.
  *
  * Only home navigates on its own (`home`), and every page once after a real return to the front (`Arrival`). Both open
- * a job/fence at most once, and only after the server has confirmed that it still waits.
+ * a job/fence at most once, and only after the server has confirmed that it still waits. Home does not open what
+ * already waited when the user went there (`wentHome`).
  */
 // oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timers share the lifetime of this page
 export function watchSharedApprovals(
@@ -450,6 +451,8 @@ export function watchSharedApprovals(
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const visited = new Set<string>();
+  /** Waiting when the user went home. Home leaves them in the line; a return to the front can still open them. */
+  const left = new Set<string>();
   const opening = new Set<string>();
   let running = false;
   let queued: { wake: boolean; probe: boolean; trigger: CheckTrigger } | undefined;
@@ -520,6 +523,11 @@ export function watchSharedApprovals(
     } finally {
       opening.delete(job);
     }
+  }
+
+  /** The user went home from another page, knowing (or able to know) of the requests found so far (t556). */
+  function wentHome(): void {
+    for (const request of found) left.add(request);
   }
 
   function stopClocks(): void {
@@ -727,14 +735,15 @@ export function watchSharedApprovals(
       }
       if (!probing) return;
       const candidate = canNavigate()
-        ? ready.find((row) => !visited.has(visitKey(row)))
+        ? ready.find((row) => !visited.has(visitKey(row)) && !left.has(visitKey(row)))
         : undefined;
       const target = candidate ?? ready[0] ?? active[0];
       if (target !== undefined) {
         const observed = await approvalOutcome(account, target.job);
         const matches = currentForm(target, observed, api.now());
         pending = matches || active.length > 1;
-        const can = (): boolean => canNavigate() && readInterval === interval;
+        const can = (): boolean =>
+          canNavigate() && readInterval === interval && !left.has(visitKey(target));
         if (candidate !== undefined && undecided(target, observed, api.now()) && can())
           await open(target, can);
       }
@@ -848,5 +857,5 @@ export function watchSharedApprovals(
   function recheck(): void {
     void check(true, "release");
   }
-  return { stop, recordConfirmation, recheck };
+  return { stop, recordConfirmation, wentHome, recheck };
 }
