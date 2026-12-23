@@ -1,19 +1,27 @@
 // t550: a deployment never takes away a file that an older Rime on a phone still needs (docs/server-storage.md).
 //
-//   node scripts/release-files.mjs bundle [--first] <address> <web build>
+//   node scripts/release-files.mjs bundle [--first] <kept files> <address> <web build>
 //   node scripts/release-files.mjs check <address> <web build>
 //
 // `bundle` adds the /_app/immutable/ files of the earlier releases to a new build and writes the list of all of them
-// into the build. The files and the list come from the app's own address: every published build holds both, so there
-// is nothing to keep, or to forget, between two releases. Neither the app nor its worker reads the list.
+// into the build. The files and their hashes come from a directory that the operator keeps, and `bundle` adds the new
+// build to it. Nothing that the host serves enters a release: its list is only compared with the kept one. Neither the
+// app nor its worker reads the list.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const LIST = "/_app/release-files.json";
 const IMMUTABLE = "/_app/immutable";
 const TIME_LIMIT_MS = 30_000;
-// The list comes over the network: no name in it may leave the directory.
+// No name in a list may leave the directory.
 const NAME = /^\/_app\/immutable(?:\/[\w-][\w.~-]*)+$/u;
 
 /** @typedef {Record<string, string>} Files Path to SHA-256. */
@@ -63,43 +71,87 @@ async function publishedList() {
   return parseList(content.toString());
 }
 
-/** @param {boolean} first */
-async function bundle(first) {
+/** @param {string} directory */
+function filesIn(directory) {
   /** @type {Files} */
   const files = {};
-  for (const entry of readdirSync(join(build, IMMUTABLE), { recursive: true, withFileTypes: true }))
+  const top = join(directory, IMMUTABLE);
+  if (!existsSync(top)) return files;
+  for (const entry of readdirSync(top, { recursive: true, withFileTypes: true }))
     if (entry.isFile()) {
       const file = join(entry.parentPath, entry.name);
-      files[file.slice(build.length)] = sha256(readFileSync(file));
+      files[file.slice(directory.length)] = sha256(readFileSync(file));
     }
+  return files;
+}
 
-  /** @type {Files} */
-  let earlier = {};
-  try {
-    earlier = await publishedList();
-  } catch (error) {
-    if (!first) throw new Error(`${LIST} of the last release: ${reason(error)}`, { cause: error });
-  }
-  if (first && Object.keys(earlier).length > 0)
-    throw new Error("--first: this address already has a release");
+/**
+ * The file appears whole or not at all.
+ * @param {string} directory @param {string} path @param {string | Buffer} content
+ */
+function put(directory, path, content) {
+  const unfinished = join(directory, `${LIST}.tmp`);
+  mkdirSync(dirname(join(directory, path)), { recursive: true });
+  writeFileSync(unfinished, content, { flush: true });
+  renameSync(unfinished, join(directory, path));
+}
 
-  let added = 0;
+/**
+ * The first release of all: no list at the address, and nothing kept but what a first bundle of this same build left
+ * when it broke off.
+ * @param {string} kept @param {Files} files
+ */
+async function mustBeFirst(kept, files) {
+  // Only a definite answer counts: a host in trouble may well have a release.
+  const { status, headers } = await get(LIST);
+  const html = headers.get("content-type")?.startsWith("text/html") === true;
+  if (status !== 404 && !(status === 200 && html))
+    throw new Error(`${LIST}: status ${status}, so there may be a release`);
+  const names = existsSync(kept) ? readdirSync(kept) : [];
+  const list = join(kept, LIST);
+  const held = Object.entries(filesIn(kept));
+  if (existsSync(list)) held.push(...Object.entries(parseList(readFileSync(list, "utf8"))));
+  if (names.some((name) => name !== "_app") || held.some(([path, hash]) => files[path] !== hash))
+    throw new Error(`${kept} is not empty`);
+}
+
+/** @param {string} kept */
+async function earlierFiles(kept) {
+  const earlier = parseList(readFileSync(join(kept, LIST), "utf8"));
+  const published = await publishedList().catch((error) => {
+    throw new Error(`published ${LIST}: ${reason(error)}`);
+  });
+  for (const [path, hash] of Object.entries(published))
+    if (earlier[path] !== hash)
+      throw new Error(`${path} is published but not kept: old kept files, or a changed host`);
   for (const [path, hash] of Object.entries(earlier)) {
-    if (files[path] === hash) continue;
-    if (files[path] !== undefined) throw new Error(`${path}: same name, other content`);
-    // oxlint-disable-next-line eslint/no-await-in-loop -- One request at a time is kind to the host.
-    const { status, content } = await get(path);
-    if (status !== 200) throw new Error(`${path}: status ${status}`);
-    if (sha256(content) !== hash) throw new Error(`${path}: other content than in the list`);
-    mkdirSync(dirname(join(build, path)), { recursive: true });
-    writeFileSync(join(build, path), content, { flag: "wx" });
-    files[path] = hash;
-    added += 1;
+    const file = join(kept, path);
+    if (!existsSync(file) || sha256(readFileSync(file)) !== hash)
+      throw new Error(`${path}: the kept file is missing or changed`);
   }
-  const text = `${JSON.stringify(files, null, 2)}\n`;
-  parseList(text);
-  writeFileSync(join(build, LIST), text);
-  console.warn(`bundle: ${added} earlier files added, ${Object.keys(files).length} in all`);
+  return earlier;
+}
+
+/** @param {string} kept @param {boolean} first */
+async function bundle(kept, first) {
+  if (`${kept}/`.startsWith(`${build}/`)) throw new Error("the kept files are inside the build");
+  const files = filesIn(build);
+  parseList(JSON.stringify(files));
+  if (first) await mustBeFirst(kept, files);
+  const earlier = first ? {} : await earlierFiles(kept);
+  for (const [path, hash] of Object.entries(earlier))
+    if ((files[path] ?? hash) !== hash) throw new Error(`${path}: same name, other content`);
+
+  // Files first, lists last: whatever breaks off can be repeated with the same build.
+  const added = Object.keys(earlier).filter((path) => files[path] === undefined);
+  for (const path of added) put(build, path, readFileSync(join(kept, path)));
+  for (const path of Object.keys(files))
+    if (earlier[path] === undefined) put(kept, path, readFileSync(join(build, path)));
+  const all = { ...earlier, ...files };
+  const text = `${JSON.stringify(all, null, 2)}\n`;
+  put(kept, LIST, text);
+  put(build, LIST, text);
+  console.warn(`bundle: ${added.length} earlier files added, ${Object.keys(all).length} in all`);
 }
 
 /** @param {string} path @param {string} hash */
@@ -121,7 +173,7 @@ async function wrongMissing(path) {
 
 /** @param {string} list */
 async function wrongList(list) {
-  // The next release starts from the published list.
+  // The next bundle compares the published list with the kept one.
   return JSON.stringify(await publishedList()) === JSON.stringify(parseList(list))
     ? undefined
     : "not the list of this build";
@@ -152,16 +204,25 @@ async function check() {
 
 const [command, ...rest] = process.argv.slice(2);
 const first = command === "bundle" && rest[0] === "--first";
-const [address = "", directory = "", ...extra] = first ? rest.slice(1) : rest;
+if (first) rest.shift();
+const kept = command === "bundle" ? rest.shift() : undefined;
+const [address = "", directory = "", ...extra] = rest;
 const build = resolve(directory);
 if ((command !== "bundle" && command !== "check") || directory === "" || extra.length > 0) {
-  console.error("Usage: release-files.mjs bundle [--first] | check <address> <web build>");
+  console.error(
+    "Usage: release-files.mjs bundle [--first] <kept files> <address> <web build>\n" +
+      "       release-files.mjs check <address> <web build>",
+  );
   process.exit(2);
 }
 try {
-  if (command === "bundle") await bundle(first);
-  else await check();
+  if (kept === undefined) await check();
+  else await bundle(resolve(kept), first);
 } catch (error) {
   console.error(`${command}: ${reason(error)}`);
+  if (command === "bundle")
+    console.error(
+      "--first is for the first release of all. Never add it later: docs/server-storage.md",
+    );
   process.exitCode = 1;
 }

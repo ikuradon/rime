@@ -42,13 +42,18 @@ const run = (...args) =>
       done({ code: error === null ? 0 : error.code, output: stdout + stderr });
     });
   });
+
 void test("a new release holds the files of the last one, and the check sees every way to lose them", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "release-files-"));
-  const [site, build] = [join(root, "site"), join(root, "build")];
+  const [site, build, kept] = [join(root, "site"), join(root, "build"), join(root, "kept")];
   // What the host does wrong for the old WASM file, or for a file that does not exist.
   let wrong = "";
   const server = createServer((request, response) => {
     const path = new URL(request.url ?? "/", "http://host").pathname;
+    if (wrong === "down") {
+      response.writeHead(503).end();
+      return;
+    }
     const file = join(site, path);
     const old = path === oldWasm;
     if (!existsSync(file) || (old && wrong === "removed")) {
@@ -89,27 +94,46 @@ void test("a new release holds the files of the last one, and the check sees eve
   };
 
   write(build, { [oldWasm]: "old wasm", [oldChunk]: "old chunk" });
-  const forgotten = await run("bundle", address, build);
+  const forgotten = await run("bundle", kept, address, build);
   assert.equal(forgotten.code, 1, "no list, and nobody said that this is the first release");
-  assert.equal((await run("bundle", "--first", address, build)).code, 0);
+  wrong = "down";
+  const down = await run("bundle", "--first", kept, address, build);
+  assert.equal(down.code, 1, "a host in trouble may have a release");
+  wrong = "";
+  const started = await run("bundle", "--first", kept, address, build);
+  assert.equal(started.code, 0, started.output);
   publish();
+  const behind = join(root, "behind");
+  cpSync(kept, behind, { recursive: true });
 
   write(build, { [newWasm]: "new wasm", [oldChunk]: "another chunk" });
-  const again = await run("bundle", "--first", address, build);
+  const again = await run("bundle", "--first", join(root, "empty"), address, build);
   assert.equal(again.code, 1);
-  assert.match(again.output, /already has a release/u);
-  const clash = await run("bundle", address, build);
+  assert.match(again.output, /there may be a release/u);
+  const clash = await run("bundle", kept, address, build);
   assert.equal(clash.code, 1);
   assert.match(clash.output, /chunks\/old\.js: same name, other content/u);
   assert.equal(readFileSync(join(build, oldChunk), "utf8"), "another chunk", "not overwritten");
 
   rmSync(build, { recursive: true });
   write(build, { [newWasm]: "new wasm" });
-  const bundled = await run("bundle", address, build);
+  const damaged = join(root, "damaged");
+  cpSync(kept, damaged, { recursive: true });
+  write(damaged, { [oldWasm]: "other" });
+  const changed = await run("bundle", damaged, address, build);
+  assert.equal(changed.code, 1);
+  assert.ok(changed.output.includes(`${oldWasm}: the kept file is missing or changed`));
+
+  const bundled = await run("bundle", kept, address, build);
   assert.equal(bundled.code, 0, bundled.output);
   assert.equal(readFileSync(join(build, oldChunk), "utf8"), "old chunk", "not only the WASM");
   cpSync(build, join(root, "output"), { recursive: true });
   publish();
+
+  write(build, { [newWasm]: "new wasm" });
+  const outdated = await run("bundle", behind, address, build);
+  assert.equal(outdated.code, 1);
+  assert.ok(outdated.output.includes(`${newWasm} is published but not kept`));
 
   const check = () => run("check", address, join(root, "output"));
   const passed = await check();
