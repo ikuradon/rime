@@ -18,6 +18,7 @@
     v1Notices,
   } from "../../../lib/ui/notification-settings.ts";
   import { jobProtocol } from "../../../lib/ui/runtime.ts";
+  import { READ_STALLED_NOTICE, tellStall } from "../../../lib/ui/storage-stall.ts";
   import { afterStartup } from "../../../lib/ui/sheet/availability.ts";
   import { createSheetController } from "../../../lib/ui/sheet/controller.svelte.ts";
   import DiagnosticsPanel from "../../diagnostics/DiagnosticsPanel.svelte";
@@ -40,12 +41,15 @@
   let loadFailure = $state("");
   let saveFailure = $state("");
   let stale = $state(false);
+  let stalled = $state(false);
   let lifetime: AbortSignal | undefined;
 
   async function load(account: Account, signal: AbortSignal): Promise<void> {
     loadFailure = "";
     try {
-      const stored = await notificationSettings(account.rt.db, signal);
+      const stored = await tellStall(notificationSettings(account.rt.db, signal), (silent) => {
+        if (!signal.aborted) stalled = silent;
+      });
       if (!signal.aborted) settings = stored;
     } catch (cause) {
       if (!signal.aborted) loadFailure = describeError(cause);
@@ -187,7 +191,9 @@
         <p class="error" role="alert">通知の設定を読み込めませんでした。{loadFailure}</p>
         <button type="button" class="secondary" onclick={retryLoad}>設定を読み直す</button>
       {:else if settings === undefined}
-        <p role="status">通知の設定を読み込んでいます…</p>
+        <p role="status">
+          {stalled ? READ_STALLED_NOTICE : "通知の設定を読み込んでいます…"}
+        </p>
       {:else if saveFailure !== ""}
         <p class="error" role="alert">通知の設定を保存できませんでした。{saveFailure}</p>
       {/if}

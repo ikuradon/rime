@@ -31,10 +31,13 @@ export const approvals = $state<{
   watching: boolean;
   /** この端末の判断を待つ依頼の全部（新しい順）。確認ページの「ほかに」の行が読む。 */
   waiting: readonly WaitingApproval[];
+  /** 承認待ちの箱が応答しない。件数も依頼も出さず、保存の文を出す（t542）。 */
+  stalled: boolean;
 }>({
   pending: undefined,
   watching: false,
   waiting: [],
+  stalled: false,
 });
 /** 登録・端末の追加・復旧の途中のページ。 */
 const KEPT_PAGES: ReadonlySet<string> = new Set(["/register", "/join", "/recover"]);

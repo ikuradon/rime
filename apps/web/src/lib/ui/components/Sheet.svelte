@@ -1,10 +1,12 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- シートの枠。帯・窓・鍵盤の部品の import がある
   // シート（docs/ui-sheets.md 2 章）。狭い画面はボトムシート、幅 40rem 以上かつ高さ 30rem 以上は中央の窓。
   // 形は CSS のメディア問い合わせだけで決める（同じ DOM、同じ焦点の動き）。開閉と履歴は SheetController が持つ。
   import { onMount, type Snippet } from "svelte";
   import { resolve } from "$app/paths";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import { approvals } from "../sheet/auto-navigation.svelte.ts";
+  import { READ_STALLED_NOTICE } from "../storage-stall.ts";
   import {
     approvalPageDiagnostics,
     pageDocument,
@@ -184,7 +186,7 @@
          焦点は動かさない。 -->
     <div
       class="sheet-approvals slot"
-      class:empty={approvals.pending === undefined}
+      class:empty={approvals.pending === undefined && !approvals.stalled}
       aria-live="polite"
     >
       {#if approvals.pending !== undefined}
@@ -194,6 +196,8 @@
             承認待ちが {approvals.pending.count} 件あります
           </a>
         </span>
+      {:else if approvals.stalled}
+        <span class="sheet-approvals-line">{READ_STALLED_NOTICE}</span>
       {/if}
     </div>
   {:else if approvals.pending !== undefined}

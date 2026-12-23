@@ -17,7 +17,7 @@ import type { KitGiveUp } from "./qr-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { recordStorageLost } from "./storage-lost.ts";
-import { whileAnswering } from "./storage-stall.ts";
+import { READ_STALLED_NOTICE, tellStall, whileAnswering } from "./storage-stall.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
 import { ServerStatus } from "./server-status.svelte.ts";
@@ -58,7 +58,13 @@ async function permissionStop(
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
 export class AppState {
   phase = $state<Phase>("loading");
-  loadingMessage = $state("読み込んでいます…");
+  private blocked = $state(false);
+  private stalled = $state(false);
+  /** 起動を待つ間の文。どの画面も、`loading` の間はこれを出す。 */
+  readonly loadingMessage = $derived.by(() => {
+    if (this.blocked) return storageBlockedMessage;
+    return this.stalled ? READ_STALLED_NOTICE : "読み込んでいます…";
+  });
   failure = $state("");
   permissionDiagnostic = $state.raw<PermissionStop>();
   permissionFailure = $derived.by(() => {
@@ -94,7 +100,7 @@ export class AppState {
     this.started = true;
     try {
       const rt = await runtime(() => {
-        this.loadingMessage = storageBlockedMessage;
+        this.blocked = true;
       });
       this.rt = rt;
       this.server.start(rt, this.page.signal, () => {
@@ -107,7 +113,9 @@ export class AppState {
           return null;
         });
       this.info = info ?? undefined;
-      const result = await boot(rt);
+      const result = await tellStall(boot(rt), (stalled) => {
+        this.stalled = stalled;
+      });
       this.boot = result;
       this.watchForeground();
       if (result.kind === "ready") {

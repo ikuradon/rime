@@ -46,8 +46,9 @@ import Layout from "./+layout.svelte";
 import { page as routePage } from "./test-page-state.svelte.ts";
 import { INSTALL_TITLE, SAFARI_TAB_ROUTES } from "../lib/platform/requirements.ts";
 import { pageDocument } from "../lib/ui/approval-diagnostics.ts";
-import { holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+import { approvals, holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+import { READ_STALLED_NOTICE } from "../lib/ui/storage-stall.ts";
 import { TAKE_OVER } from "../lib/ui/worker-update.ts";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 
@@ -231,6 +232,18 @@ test.each(["/", "/devices", "/clients", "/connect", "/history", "/settings"])(
     );
   },
 );
+
+test("t542: while the storage does not answer, the line 承認待ち says so instead of a number", async () => {
+  renderReady("/");
+  approvals.stalled = true;
+  try {
+    await Promise.resolve();
+    expect(screen.getByRole("alert").textContent).toContain(READ_STALLED_NOTICE);
+    expect(screen.queryByRole("link", { name: /承認待ち/u })).toBeNull();
+  } finally {
+    approvals.stalled = false;
+  }
+});
 
 const tabs = [
   ["ホーム", "/"],

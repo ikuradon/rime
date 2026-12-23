@@ -94,6 +94,7 @@
   import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
   import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
+  import { OLD_BELOW, READ_STALLED_NOTICE, tellStall } from "../../lib/ui/storage-stall.ts";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
   import {
     createSheetController,
@@ -209,6 +210,8 @@
   let newer = $state(0);
   // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
   let listFailed = $state(false);
+  // 一覧の更新を待つ間に、保存が応答しなくなった。
+  let stalled = $state(false);
 
   // 版 2 の解除で選ぶテンプレート（一度ブロックしたアプリなので、はじめは最小）。
   let template = $state<PermissionTemplate>("minimal");
@@ -626,6 +629,12 @@
     busy = true;
     error = "";
     errorFrom = undefined;
+    await tellStall(readAgain(current), (silent) => {
+      stalled = silent;
+    });
+  }
+
+  async function readAgain(current: ClientSettings): Promise<void> {
     try {
       if (!clientLocksAvailable(current)) {
         showLocksUnavailable();
@@ -1387,7 +1396,9 @@
     <p class="notice" role="status">{sheets.pageNotice}</p>
   {/if}
 
-  {#if app.phase !== "ready"}
+  {#if app.phase === "loading"}
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <p class="lead">
@@ -1456,7 +1467,9 @@
       </button>
     </div>
 
-    {#if !loaded}
+    {#if stalled}
+      <p class="error" role="alert">{READ_STALLED_NOTICE}{loaded ? OLD_BELOW : ""}</p>
+    {:else if !loaded}
       <p role="status">読み込んでいます…</p>
     {:else if rows.length === 0}
       <p class="notice">

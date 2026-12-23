@@ -17,7 +17,12 @@
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
-  import { autoNavigation, provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import {
+    approvals,
+    autoNavigation,
+    provideLandingProbe,
+  } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { READ_STALLED_NOTICE } from "../lib/ui/storage-stall.ts";
   import {
     pageDocument,
     reportApprovalSurface,
@@ -347,6 +352,8 @@
             <span>タップして、内容を確かめてください</span>
           </span>
         </a>
+      {:else if approvals.stalled && !focused}
+        <p class="error" role="alert">承認待ちを確かめられません。{READ_STALLED_NOTICE}</p>
       {/if}
       {@render children()}
     </div>

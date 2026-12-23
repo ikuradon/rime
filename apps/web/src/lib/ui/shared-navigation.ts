@@ -11,7 +11,7 @@ import {
   type SharedApprovalRow,
 } from "../worker/shared-mailbox.ts";
 import { WorkerDiagnostics, type DiagnosticFields } from "../worker/diagnostics.ts";
-import { settleOnStall } from "../storage/index.ts";
+import { isStorageStalled, settleOnStall } from "../storage/index.ts";
 import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
 import {
   pageDocument,
@@ -315,6 +315,11 @@ export interface SharedApprovalWatchOptions {
   stay?: () => boolean;
   /** Every request that waits for this device, newest first, on each change (the line on the confirmation). */
   waiting?: (rows: readonly WaitingApproval[]) => void;
+  /**
+   * The mailbox did not answer in its time (`true`): what was shown before is taken back, because newer requests may
+   * wait. `false` with the next read that succeeds.
+   */
+  stalled?: (now: boolean) => void;
   /** The mailbox the check reads. Defaults to the account's; the sheet harness passes a fixed one. */
   mailbox?: Pick<SharedMailbox, "list" | "read">;
   /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
@@ -394,6 +399,7 @@ export function watchSharedApprovals(
     held = () => false,
     stay = () => false,
     waiting = () => {},
+    stalled = () => {},
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
     home = isHome,
@@ -566,6 +572,14 @@ export function watchSharedApprovals(
     );
   }
 
+  /** No number and no request from an earlier read is shown as the current state. */
+  function takeBack(): void {
+    showBanner([]);
+    // Whatever the next read finds is shown again.
+    shownBanner = undefined;
+    stalled(true);
+  }
+
   /**
    * `wake`: send `approval.tick` first. `probe`: ask for the outcome (and offer the automatic navigation); a read
    * without it still probes when it finds a new job/fence.
@@ -625,6 +639,7 @@ export function watchSharedApprovals(
       read = true;
       // A read from before a hidden interval is not shown or followed; the return reads again.
       if (!visible() || readInterval !== interval) return;
+      stalled(false);
       const ordered = rows.toSorted(newestFirst);
       const active = ordered.filter((row) => row.deadline > api.now());
       const ready = active.filter((row) => row.phase === "ready");
@@ -684,7 +699,8 @@ export function watchSharedApprovals(
           await open(target, can);
       }
       retry = 5000;
-    } catch {
+    } catch (error) {
+      if (!read && isStorageStalled(error) && visible() && readInterval === interval) takeBack();
       if (probing) {
         retry = Math.min(retry + 5000, 15000);
         pending = true;
