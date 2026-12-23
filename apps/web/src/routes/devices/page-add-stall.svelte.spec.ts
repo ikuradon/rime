@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case walks one stalled add on the real page
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- each case walks one stalled add on the real page
 // B1 (t477 Q1, t478): an add from 「端末」 never waits forever with no text when the main database is stalled.
 // The database is a real fake-indexeddb connection; `holdReadwrites` models a frozen client that holds a readwrite.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
@@ -18,9 +18,8 @@ import { installDialogShim } from "../../lib/ui/components/dialog-test-support.t
 import {
   ADD_PREPARING_UNCONFIRMED_NOTICE,
   ADD_PREPARING_WATCHDOG_MS,
-  KIT_PREPARING_GUARD,
-  KIT_WAITING_NOTICE,
 } from "../../lib/ui/device-sheets.ts";
+import { KIT_PREPARING_GUARD, KIT_WAITING_NOTICE } from "../../lib/ui/kit-sheet-texts.ts";
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 type Job = { finish: () => Promise<void>; completed: () => Promise<boolean> };
@@ -64,6 +63,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId: "aa".repeat(32),
       api: { now: () => 2_000_000, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
       get rt() {
@@ -99,6 +99,7 @@ vi.mock("../../lib/ui/sas-flow.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
 
 let restoreDialog = (): void => {};
 let stall: TransactionStall | undefined;
@@ -125,6 +126,8 @@ afterEach(() => {
   document.body.removeAttribute("style");
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the connection made in beforeEach
   (mocks.db as Connection).close();
+  // The app outlives the page: a kit left waiting by one test would be resumed in the next.
+  app.kitWait = undefined;
   vi.clearAllMocks();
   mocks.addDevice.mockReset();
   mocks.offerSas.mockReset();

@@ -244,7 +244,8 @@ target/debug/rime-server              # "rime-server listening addr=127.0.0.1:80
 ターミナル 2: 同一オリジンのプロキシ。`rime-server` は WebApp の静的ファイルを配らない。`packages/crypto-interop/tools/rime-origin.ts` が
 1 つのポートで、`/v1/*`・`/healthz`・`/relay`（`/relay/` と WebSocket を含む）を rime-server へ、それ以外を `apps/web/build` に流す
 （存在しない拡張子なしのパス、たとえば `/confirm` は `index.html` に落とす）。`127.0.0.1` だけで待ち受け、`--listen` と `--upstream` は loopback 以外を指定すると起動しない。`/` で始まらない・
-`//` や `\` を含むリクエスト先は 400 で拒否する。
+`//` や `\` を含むリクエスト先は 400 で拒否する。HTML には `Cache-Control: no-store` を付ける（理由は
+[server-storage.md](server-storage.md#アプリのファイルのキャッシュ)）。
 
 ```sh
 node packages/crypto-interop/tools/rime-origin.ts          # http://127.0.0.1:8090（--listen / --upstream / --root で変えられる）
@@ -299,6 +300,7 @@ python3 -m http.server 8091 --bind 127.0.0.1 --directory apps/kit/build
 ```sh
 curl -s  $RIME_ORIGIN/v1/server                  # JSON。"relay_url" が wss://<host>/relay で、"registration":"invite"
 curl -sI $RIME_ORIGIN/ | head -1                 # HTTP/2 200（または 1.1 200）
+curl -sI $RIME_ORIGIN/confirm | grep -i '^cache-control'                  # cache-control: no-store
 curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' \
   -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 $RIME_ORIGIN/relay | head -1   # 101 Switching Protocols
 ```
@@ -310,7 +312,7 @@ curl -s $RIME_ORIGIN/v1/server | grep -o '"api_version":[0-9]*'   # "api_version
 curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":true,"environment":"iphone"}（Web の観測を使うときだけ。既定では確かめない）
 ```
 
-3 つとも通ること。**3 つめ（WebSocket。HTTP/2 では Upgrade が使えないので `--http1.1` を付けている）が通らなければ先へ進まない**（トンネルが WebSocket を通さない。クライアントの
+4 つとも通ること。**4 つめ（WebSocket。HTTP/2 では Upgrade が使えないので `--http1.1` を付けている）が通らなければ先へ進まない**（トンネルが WebSocket を通さない。クライアントの
 `connect` が必ず時間切れになる）。Tailscale Funnel と cloudflared が `/relay` の WebSocket を通すかは**未確認**（実際に
 トンネルを張って確かめていない）。
 
@@ -340,6 +342,28 @@ curl -fsS -o /dev/null -D - -X OPTIONS "$RIME_ORIGIN/v1/server" \
 5. ホームの「通知」の**「通知を有効にする」**を押し、iOS の許可を求められたら許可する（ボタンを押した直後でないと
    許可を求められない）。「通知は有効です」に変われば購読の登録まで済んでいる。
 
+### iPhone だけで復旧キットを作る・使う（t514）
+
+ホーム画面の Rime と Safari のタブを行き来して、キットを一つ作り、そのキットで一度復旧する。試験用のアカウントだけを使う。
+
+1. ホーム画面の Rime で「端末」→「復旧キット」を開く。キットのページのアドレスが全部見えること、キットのページが Rime の
+   上に重なって開くリンクが無いことを確かめ、「アドレスをコピー」を押す。
+2. Safari に貼り付けて開き、「最初のキットを作る・作り直す」→「コードをコピー」。Rime に戻り、「端末を追加する」で種類を
+   「復旧キット」にして貼り付け、「追加する」を押す。
+3. 追加のシートを閉じ、一覧の上に「復旧キットを作成中です。」が出ることを確かめる。ホームへ移ってから「端末」に戻り、
+   同じ文と「作成中のキットを開く」がまた出ることを確かめる。
+4. **やめる。** Safari のタブを閉じる。Rime の「作成中のキットを開く」→「このキットをやめる」で終える。一覧からそのキットが
+   消えることを確かめ、手順 1 と 2 をもう一度行う（クリップボードに残っているのは前のコードで、アドレスではない）。すぐに
+   新しいコードを追加できること。
+5. **作る。** 数分以内に Safari へ戻り、「ファイルの作成へ進む」→「新しいキットを保存」で「ファイル」に保存し、「保存した
+   ファイル」で同じファイルを選ぶ。「「端末」のページに戻ってください」と出たら Rime に戻り、「復旧キットが有効になりました」を待つ。
+   Safari に戻り、「新しいキットを確認しました。」を確かめる。「権限ログを確認できませんでした」と出たら「権限ログをもう一度
+   確認する」を押し、そのことを記録する。
+6. **使う。** 端末登録が入っていない Safari のタブでキットのページを開き、手順 5 のファイルを選んで「復旧を開始」を押す。
+   「このブラウザを復旧しました。」と、キット側の完了を確かめる。
+7. それぞれの画面を離れていた時間、Safari のタブが読み込み直されたか、出た文を記録する。離れていた時間の実測は 2〜4 分まで
+   しかない（手元の記録）。それより長く離れたときに続けられるとは、文でも結果でも言わない。
+
 ### I6 C6 の配信と復旧
 
 [I6 C6 の製品確認](ios-probe.md#i6-c6-の製品確認オーナー) の 1 と 4 に対応する。試験用の iPhone、もう一台の現役端末と PC の
@@ -349,7 +373,7 @@ curl -fsS -o /dev/null -D - -X OPTIONS "$RIME_ORIGIN/v1/server" \
    場合は手順 1 の API 1 の設定を使う。旧版の配布物を使うときは、その revision のビルド手順で同じオリジンを設定し、
    `/v1/server` が API 1 を返すことを確かめる。既に用意した旧保存を使う場合は、旧 PWA、旧 `$T`、接続済みの PC の依頼元
    とキットのファイルを保つ。quick tunnel を使う場合は二つとも更新が終わるまで起動したままにする。
-2. **旧ファイルを保存。** iPhone の Safari でキットを開き、「最初のキットを作る・作り直す」を選ぶ。登録済みの WebApp の
+2. **旧ファイルを保存。** iPhone の Safari でキットを開き（ホーム画面の Rime の復旧キットのシートにあるアドレスをコピーして貼る）、「最初のキットを作る・作り直す」を選ぶ。登録済みの WebApp の
    「端末を追加する」で種類を「復旧キット」にして招待コードを貼る。キット側の「ファイルの作成へ進む」から iPhone の
    「ファイル」に保存し、「保存したファイル」から同じファイルを選ぶ。WebApp の「端末」のページを開いて権限ログの公開を
    待ち、「新しいキットを確認しました。」を確認する。PC の依頼元は手順 5〜6 で署名を検証する。

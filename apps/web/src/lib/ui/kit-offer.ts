@@ -1,8 +1,7 @@
-import { devices } from "../account/devices.ts";
+import { cancelEnrollment, devices, registrationClient } from "../account/index.ts";
 import { confirmOfferAnchor, offerAnchor, sealGate } from "../account/offer-anchor.ts";
 import { offerDevice, pairingInvite, reshareOperation, storedSource } from "../account/reshare.ts";
-import { registrationClient } from "../account/writer-client.ts";
-import { ApiFailure } from "../api/index.ts";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   acquireRegistration,
   finishOfferedReshare,
@@ -12,6 +11,26 @@ import {
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
+import { kitProgress } from "./devices.ts";
+import type { BrowserOffer, KitGiveUp } from "./qr-offer.ts";
+import { within } from "./storage-stall.ts";
+
+/** Deleting this attempt's rows never holds the page longer: a main database can stop answering. */
+const CLEANUP_MS = 3000;
+
+/** False when the enrollment is active: the server does not cancel it. A failure without an answer is thrown. */
+async function closeEnrollment(api: ApiClient, id: string): Promise<boolean> {
+  try {
+    await cancelEnrollment(api, id);
+    return true;
+  } catch (error) {
+    if (error instanceof ApiFailure) {
+      if (error.code === "enrollment_closed" || error.code === "not_found") return true;
+      if (error.code === "conflict") return false;
+    }
+    throw error;
+  }
+}
 
 /** The kit keeps its pending enrollment when the donor's page or lease ends. */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Finishing uses the rows observed under the original offer lease.
@@ -20,8 +39,8 @@ export async function addKit(
   inviteUri: string,
   name: string,
   signal?: AbortSignal,
-): Promise<{ finish(): Promise<void>; completed(): Promise<boolean> }> {
-  const invite = pairingInvite(inviteUri, rt.origin);
+): Promise<BrowserOffer> {
+  const { device_key: kitKey } = pairingInvite(inviteUri, rt.origin);
   const lease = await acquireRegistration(rt.db, {
     kind: "offer",
     origin: rt.origin,
@@ -68,37 +87,44 @@ export async function addKit(
         return { id, expected: { enrollment, start, contribution } };
       }),
     );
+    const pairIds = { user: pairs.user.pairId, signer: pairs.signer.pairId };
+    const scope = { account: accountId, key: kitKey, pairs: pairIds };
     const completed = async () => {
       const list = await devices(api);
       if (list.account_id !== accountId) throw new ApiFailure("invalid_response");
-      const kit = list.devices.find((device) => device.device_key === invite.device_key);
-      return (
-        kit?.kind === "recovery_kit" &&
-        (kit.state === "active" || kit.state === "revocation_pending") &&
-        (["user", "signer"] as const).every((purpose) =>
-          kit.pairs.some(
-            (pair) =>
-              pair.state === "active" &&
-              pair.purpose === purpose &&
-              pair.pair_id === pairs[purpose].pairId,
-          ),
-        )
-      );
+      return kitProgress(list, scope, api.now()) === "member";
+    };
+    /**
+     * Ends the lease, after deleting the rows when they are of no use any more. Rows that cannot be deleted in time are
+     * kept, as after an expiry; ending the lease stops their writes.
+     */
+    const release = async (discard: boolean) => {
+      if (discard && !lease.signal.aborted) {
+        const rows = cleanup.map(({ id, expected }) => finishOfferedReshare(writer, id, expected));
+        await within(Promise.all(rows), CLEANUP_MS, []);
+      }
+      await within<unknown>(lease.end(), CLEANUP_MS, null);
     };
     return {
       completed,
+      pairs: pairIds,
+      /**
+       * Closes the two enrollments of this attempt by their ids, never by the kit's key: a cancel cannot reach another
+       * attempt, and the server refuses it for an active enrollment. A kit needs both, so it can no longer become
+       * active once either is closed. Safe to repeat after a lost answer, and after the lease has ended.
+       */
+      async giveUp(): Promise<KitGiveUp> {
+        const request = client.withRequestTimeout(10_000).interruptOnAbort();
+        const user = await closeEnrollment(request, pairs.user.enrollmentId);
+        const signer = await closeEnrollment(request, pairs.signer.enrollmentId);
+        if (!user && !signer) return "active";
+        await release(true);
+        return "given-up";
+      },
       async finish() {
-        try {
-          if (!lease.signal.aborted && (await completed())) {
-            await Promise.all(
-              cleanup.map(({ id, expected }) => finishOfferedReshare(writer, id, expected)),
-            );
-          }
-        } catch {
-          // The publication is already confirmed by the caller. Preserve unmatched rows.
-        } finally {
-          await lease.end();
-        }
+        // The publication is already confirmed by the caller. Preserve unmatched rows.
+        const done = !lease.signal.aborted && (await completed().catch(() => false));
+        await release(done);
       },
     };
   } catch (error) {

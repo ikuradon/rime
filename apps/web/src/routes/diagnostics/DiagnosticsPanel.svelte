@@ -16,6 +16,7 @@
   import {
     buildId,
     failureReason,
+    hiddenPageRows,
     isKept,
     isStorageStalled,
     loadWriteMarks,
@@ -36,6 +37,7 @@
   let holderLines = $state<string[]>([]);
   let workerLines = $state<string[]>([]);
   let journal = $state<string[]>([]);
+  let hiddenPages = $state<string[]>([]);
   let failures = $state<string[]>([]);
   let records = $state<string[]>([]);
   let keptRecords = $state<string[]>([]);
@@ -46,6 +48,7 @@
       ...workerLines,
       ...failures,
       ...journal,
+      ...section("記録へまだ写していない、前の画面（UTC）", hiddenPages),
       ...section("失敗と停止の記録（UTC）", keptRecords),
       ...section("記録（UTC）", records),
     ].join("\n"),
@@ -93,6 +96,7 @@
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- one entry per stored field
   function line(row: Awaited<ReturnType<WorkerDiagnostics["read"]>>[number]): string {
     const { at, event, attempt, job, count } = row;
     const variant =
@@ -129,6 +133,8 @@
       ["abortMs", row.abortMs],
       // B1: a SW event's start and end, and the transactions it left open in the main database.
       ["swEvent", row.swEvent],
+      // t534: 隠れた・置き換えられた画面（page-hidden）が、戻る/進むのキャッシュに残りうるか。
+      ["persisted", row.persisted],
       ["pending", row.pending],
       // t480: those transactions by mode, store names and age in ms, oldest first.
       ["txs", row.txs],
@@ -211,6 +217,9 @@
     const id = ++refreshId;
     const diagnostics = new WorkerDiagnostics(db);
     journal = journalLines();
+    // t534: 診断のデータベースが応答しなくても出す。読む前に控えを取るので、読む間に写された行も抜けない。
+    const uncopied = hiddenPageRows();
+    hiddenPages = uncopied.map((row) => line(row));
     startLoading(id);
     void (async () => {
       const lines = await workers();
@@ -233,6 +242,8 @@
     if (events.status === "fulfilled") {
       records = events.value.filter((row) => !isKept(row)).map((row) => line(row));
       keptRecords = events.value.filter((row) => isKept(row)).map((row) => line(row));
+      const copied = new Set(events.value.map(({ attempt }) => attempt));
+      hiddenPages = uncopied.filter(({ attempt }) => !copied.has(attempt)).map((row) => line(row));
       total = events.value.length;
       status = events.value.length === 0 ? "この端末に記録はありません。" : "";
     } else {

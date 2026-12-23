@@ -703,3 +703,136 @@ async fn kit_cannot_become_current_with_a_counterpart_revoked_in_local_db() {
   assert_eq!(roster.current_kit_generation, None);
   assert_eq!(member(&roster, &kit).state, DeviceState::Enrolling);
 }
+
+/// Both purposes up to the kit page's last step: the new device holds its shares, and nothing is active yet.
+async fn offer(
+  app: &Router,
+  source: &DeviceKey,
+  new: &DeviceKey,
+  pairs: &(DeviceDkg, DeviceDkg),
+  kind: DeviceKind,
+) -> [(EnrollmentTicket, DeviceDkg); 2] {
+  let roster = list(app, source, NOW).await;
+  let mut offered = Vec::new();
+  for (purpose, pair) in [(KeyPurpose::User, &pairs.0), (KeyPurpose::Signer, &pairs.1)] {
+    let spec = kit_spec(new, pair, purpose, &ledger(&roster, purpose), kind);
+    let row = reshare(start(app, source, spec).await, source, new, pair);
+    let share = contribute(app, source, new, &row).await;
+    offered.push((row.ticket, share));
+  }
+  offered.try_into().ok().unwrap()
+}
+
+async fn cancel(app: &Router, key: &DeviceKey, ticket: &EnrollmentTicket) -> (StatusCode, Vec<u8>) {
+  message(app, key, ticket, &Message::Cancel {}).await
+}
+
+#[tokio::test]
+async fn giving_up_a_kit_ends_only_that_attempt() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let owner = DeviceKey::generate(&mut OsRng);
+  let [kept, lost, other, tab] = std::array::from_fn(|_| DeviceKey::generate(&mut OsRng));
+  let pairs = activate_account(&app, &owner).await;
+  let kit = DeviceKind::RecoveryKit;
+  add(&app, &owner, &kept, &pairs, kit, Some(1)).await;
+  let given_up = offer(&app, &owner, &lost, &pairs, kit).await;
+  let running = offer(&app, &owner, &other, &pairs, kit).await;
+  let joining = offer(&app, &owner, &tab, &pairs, DeviceKind::Browser).await;
+
+  // The lost kit page already prepared its last step.
+  let late = answer(&app, &lost, &given_up[0].0, &given_up[0].1).await;
+  for (ticket, _) in &given_up {
+    assert_eq!(
+      ok::<Reply>(&cancel(&app, &owner, ticket).await),
+      Reply::Cancelled {}
+    );
+    failure(
+      &cancel(&app, &owner, ticket).await,
+      StatusCode::GONE,
+      ErrorCode::EnrollmentClosed,
+    );
+  }
+  failure(
+    &message(&app, &lost, &given_up[0].0, &late).await,
+    StatusCode::GONE,
+    ErrorCode::EnrollmentClosed,
+  );
+  let roster = list(&app, &owner, NOW).await;
+  assert!(
+    roster
+      .devices
+      .iter()
+      .all(|entry| entry.device_key != key_id(&lost))
+  );
+  assert_eq!(member(&roster, &kept).state, DeviceState::Active);
+  assert_eq!(member(&roster, &other).state, DeviceState::Enrolling);
+  assert_eq!(member(&roster, &tab).state, DeviceState::Enrolling);
+
+  // The other kit still finishes, and an active enrollment is not cancelled.
+  for (ticket, share) in &running {
+    activate(&app, &other, ticket, share).await;
+    failure(
+      &cancel(&app, &owner, ticket).await,
+      StatusCode::CONFLICT,
+      ErrorCode::Conflict,
+    );
+  }
+  let roster = list(&app, &owner, NOW).await;
+  assert_eq!(member(&roster, &other).state, DeviceState::Active);
+  assert_eq!(member(&roster, &tab).state, DeviceState::Enrolling);
+  // Additions started from one share list cannot both become active, so the browser shows that it was still open.
+  for (ticket, _) in &joining {
+    assert_eq!(
+      ok::<Reply>(&cancel(&app, &owner, ticket).await),
+      Reply::Cancelled {}
+    );
+  }
+}
+
+#[tokio::test]
+async fn an_unfinished_kit_leaves_the_list_and_a_half_active_one_never_replaces_a_kit() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let owner = DeviceKey::generate(&mut OsRng);
+  let [kept, half, unused] = std::array::from_fn(|_| DeviceKey::generate(&mut OsRng));
+  let pairs = activate_account(&app, &owner).await;
+  let kit = DeviceKind::RecoveryKit;
+  add(&app, &owner, &kept, &pairs, kit, Some(1)).await;
+  let [user, signer] = offer(&app, &owner, &half, &pairs, kit).await;
+  offer(&app, &owner, &unused, &pairs, kit).await;
+
+  // One half became active just before the user gave up.
+  activate(&app, &half, &user.0, &user.1).await;
+  let late = answer(&app, &half, &signer.0, &signer.1).await;
+  assert_eq!(
+    ok::<Reply>(&cancel(&app, &owner, &signer.0).await),
+    Reply::Cancelled {}
+  );
+  failure(
+    &message(&app, &half, &signer.0, &late).await,
+    StatusCode::GONE,
+    ErrorCode::EnrollmentClosed,
+  );
+  let roster = list(&app, &owner, NOW).await;
+  assert_eq!(member(&roster, &half).state, DeviceState::Enrolling);
+  assert_eq!(member(&roster, &unused).state, DeviceState::Enrolling);
+
+  let expired = NOW + 15 * 60;
+  files.clock.set(expired);
+  let roster = list(&app, &owner, expired).await;
+  assert_eq!(member(&roster, &kept).state, DeviceState::Active);
+  // Its pair stays in the share ledger, so the row stays too, without a live pair.
+  assert!(
+    member(&roster, &half)
+      .pairs
+      .iter()
+      .all(|pair| pair.state == PairState::Revoked)
+  );
+  assert!(
+    roster
+      .devices
+      .iter()
+      .all(|entry| entry.device_key != key_id(&unused))
+  );
+}

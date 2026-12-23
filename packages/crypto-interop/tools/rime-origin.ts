@@ -102,6 +102,16 @@ function relayHttp(
   request.pipe(outbound);
 }
 
+function cacheControl(file: string): string {
+  // 名前に中身のハッシュが入る。
+  if (file.includes(`${sep}_app${sep}immutable${sep}`))
+    return "public, max-age=31536000, immutable";
+  // 置き換えたページを WebKit の戻る/進むのキャッシュに残さない。残ったページの開いたままの取引は、端末の保存を止める。
+  if (extname(file) === ".html") return "no-store";
+  // Service Worker などは毎回確かめさせる（更新が古いまま残るのを避ける）。
+  return "no-cache";
+}
+
 async function serveStatic(
   request: IncomingMessage,
   response: ServerResponse,
@@ -130,10 +140,7 @@ async function serveStatic(
   response.writeHead(200, {
     "content-type": TYPES[extname(target)] ?? "application/octet-stream",
     "content-length": info.size,
-    // Service Worker とページは毎回確かめさせる（更新が古いまま残るのを避ける）。
-    "cache-control": target.includes(`${sep}_app${sep}immutable${sep}`)
-      ? "public, max-age=31536000, immutable"
-      : "no-cache",
+    "cache-control": cacheControl(target),
     "x-content-type-options": "nosniff",
     "content-security-policy": "frame-ancestors 'none'",
   });

@@ -27,6 +27,16 @@ pub(super) fn kind(db: &Connection, key: &Id) -> Result<DeviceKind> {
   })
 }
 
+/// Whether the device still has an enrollment that can become active.
+pub(super) fn enrollment_open(db: &Connection, key: &Id, now: u64) -> Result<bool> {
+  Ok(db.query_row(
+    "SELECT EXISTS (SELECT 1 FROM enrollments
+     WHERE recipient = ?1 AND phase IN ('protocol', 'pending') AND expires_at > ?2)",
+    params![key, now],
+    |r| r.get(0),
+  )?)
+}
+
 pub(super) fn admit(db: &Connection, row: &Enrollment, kind: DeviceKind, now: u64) -> Result<()> {
   let kit = kind == DeviceKind::RecoveryKit;
   let mut stmt = db.prepare(

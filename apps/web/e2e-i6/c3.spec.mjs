@@ -51,6 +51,10 @@ async function lifecycle({ world }) {
     unreachableDeviceList(first.page),
   );
 
+  await stage("a controlled page load gets the app's no-store header from the server", () =>
+    cacheHeaders(first.page),
+  );
+
   await stage("revoke the paired device and reject its next Push", async () => {
     await first.page.goto(`${webOrigin}/devices`);
     await first.page.getByRole("button", { name: new RegExp(`^${paired.name}`, "u") }).click();
@@ -111,6 +115,25 @@ async function lifecycle({ world }) {
     ]);
     expect(server.strays()).toEqual([]);
   });
+}
+
+/**
+ * t534: WebKit keeps no page served `no-store` in its back/forward cache. Whether a phone then stays free of the stall is
+ * nothing this browser can show: Playwright's pages never enter that cache in WebKit.
+ */
+async function cacheHeaders(page) {
+  const response = await page.goto(`${webOrigin}/connect`);
+  expect(await page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
+  expect(response.fromServiceWorker()).toBe(false);
+  expect(response.headers()["cache-control"]).toBe("no-store");
+  const [asset] = /\/_app\/immutable\/[^"]+\.js/u.exec(await response.text());
+  const files = await Promise.all(
+    [asset, "/service-worker.js"].map((path) => fetch(webOrigin + path)),
+  );
+  expect(files.map(({ headers }) => headers.get("cache-control"))).toEqual([
+    "public, max-age=31536000, immutable",
+    "no-cache",
+  ]);
 }
 
 test("another device takes over after a stopped service worker loses its lease", async ({

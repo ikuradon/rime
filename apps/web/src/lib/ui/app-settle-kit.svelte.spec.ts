@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vite-plus/test";
-import type { DeviceList } from "@rime/api-types";
+import type { DeviceInfo, DeviceList, KeyPurpose } from "@rime/api-types";
 import { ApiClient } from "../api/index.ts";
 import { WorkerDiagnostics } from "../storage/index.ts";
 import {
@@ -14,6 +14,7 @@ import { AppState } from "./app.svelte.ts";
 const accountId = hex(1);
 const device = hex(2);
 const kitKey = hex(7);
+const pairs = { user: hex(8), signer: hex(9) };
 const roster: DeviceList = {
   account_id: accountId,
   user_key: hex(3),
@@ -30,8 +31,33 @@ const roster: DeviceList = {
   ],
 };
 
+/** The roster with the kit, whose active pairs have these ids. */
+function withKit(state: DeviceInfo["state"], ids: Partial<Record<KeyPurpose, string>>): DeviceList {
+  const kitPairs = (["user", "signer"] as const).flatMap((purpose) => {
+    const id = ids[purpose];
+    return id === undefined
+      ? []
+      : [{ pair_id: id, purpose, state: "active" as const, device_share: hex(2, 33) }];
+  });
+  return {
+    ...roster,
+    devices: [
+      ...roster.devices,
+      {
+        device_key: kitKey,
+        name: "Kit",
+        kind: "recovery_kit",
+        state,
+        created_at: 0,
+        kit_generation: 1,
+        pairs: kitPairs,
+      },
+    ],
+  };
+}
+
 /** The kit's wait over a storage whose next opens fail with `failures` (an exception per attempt), then recover. */
-async function waiting(failures: Error[] = []) {
+async function waiting(failures: Error[] = [], list: DeviceList = roster) {
   const real = tab(freshFactory());
   const db = mockConnection(() => {
     if (failures.length > 0)
@@ -40,10 +66,10 @@ async function waiting(failures: Error[] = []) {
   });
   // The rows the app writes through `db` land in the diagnostics database that the test reads through `real`.
   useDiagnosticsDatabase(db, diagnosticsDatabase(real));
-  const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json(roster)));
+  const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json(list)));
   const app = new AppState();
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only settleKit's dependencies are needed
-  app.account = {
+  const account = {
     accountId,
     key: { publicKey: device },
     rt: { db, origin, wasm: {} },
@@ -54,9 +80,11 @@ async function waiting(failures: Error[] = []) {
       transport,
     ),
   } as Account;
+  app.account = account;
   await seedCurrentAccount(real, device, accountId);
   const finish = vi.fn<() => Promise<void>>(() => Promise.resolve());
-  return { app, db: real, finish, job: { key: kitKey, finish }, transport };
+  const job = { account: accountId, key: kitKey, pairs, finish };
+  return { account, app, db: real, finish, job, transport };
 }
 
 test("a lost storage connection ends the wait with the exception, not a result, and keeps the job", async () => {
@@ -93,6 +121,59 @@ test("a lost storage connection leaves one local diagnostic row with the name an
     });
     expect(JSON.stringify(row)).not.toContain(secret);
   } finally {
+    db.close();
+  }
+});
+
+test("a kit that the server no longer lists ends the wait at once and releases the registration", async () => {
+  const { app, db, finish, job } = await waiting();
+  try {
+    await expect(app.settleKit(job, new AbortController().signal)).resolves.toBe("ended");
+    expect(finish).toHaveBeenCalledTimes(1);
+  } finally {
+    db.close();
+  }
+});
+
+test("a kit that is active with this attempt's pairs is reported as published", async () => {
+  const { app, db, finish, job } = await waiting([], withKit("active", pairs));
+  app.refreshMembership = () => Promise.resolve(new Set([kitKey]));
+  try {
+    await expect(app.settleKit(job, new AbortController().signal)).resolves.toBe("published");
+    expect(finish).toHaveBeenCalledTimes(1);
+  } finally {
+    db.close();
+  }
+});
+
+// The same code can be pasted in a second browser once both enrollments of this attempt have closed: same kit key, fresh
+// pairs. Its success is not this attempt's, and half of it says that this attempt can no longer finish.
+test.each([
+  { name: "active", list: withKit("active", { user: hex(11), signer: hex(12) }) },
+  { name: "half registered", list: withKit("enrolling", { user: hex(11) }) },
+  { name: "active with one pair of each", list: withKit("active", { ...pairs, signer: hex(12) }) },
+])("another attempt's kit ($name) is never reported as this attempt's result", async ({ list }) => {
+  const { app, db, finish, job } = await waiting([], list);
+  app.refreshMembership = () => Promise.resolve(new Set([kitKey]));
+  try {
+    await expect(app.settleKit(job, new AbortController().signal)).resolves.toBe("other");
+    expect(finish).toHaveBeenCalledTimes(1);
+  } finally {
+    db.close();
+  }
+});
+
+test("a page restored from the back/forward cache forgets the waiting kit on any route", async () => {
+  const { account, app, db, job } = await waiting();
+  try {
+    await app.adopt(account, true);
+    app.kitWait = job;
+    globalThis.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+    expect(app.kitWait).toBe(job);
+    globalThis.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    expect(app.kitWait).toBeUndefined();
+  } finally {
+    app.close();
     db.close();
   }
 });

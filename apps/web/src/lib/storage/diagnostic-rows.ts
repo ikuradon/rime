@@ -34,11 +34,15 @@ const KEPT_ENDINGS = ["-failed", "-timeout", "-rejected"] as const;
 export function isKept({
   event,
   result,
+  pending = 0,
 }: {
   event: Diagnostic["event"];
   result?: Diagnostic["result"] | undefined;
+  pending?: number | undefined;
 }): boolean {
   return (
+    // t534: hiding a page is ordinary; only one that left transactions open may have to explain a stall later.
+    (event === "page-hidden" && pending > 0) ||
     result === "failed" ||
     result === "timeout" ||
     KEPT_EVENTS.has(event) ||
@@ -76,7 +80,7 @@ export function trimRows(rows: readonly Diagnostic[]): Diagnostic[] {
 export function addDiagnostic(rows: Diagnostic[], entry: Diagnostic): Diagnostic[] {
   // B1: a journal import keeps the journal entry's ID as `attempt`, so a retried import replaces its row.
   // t450: the SW rewrites its one row of a hold (same `attempt`) while the hold lasts and when it ends.
-  if (entry.event === "storage-stalled" || entry.event === "sw-event-held") {
+  if (["storage-stalled", "page-hidden", "sw-event-held"].includes(entry.event)) {
     const index = rows.findIndex(
       ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
     );

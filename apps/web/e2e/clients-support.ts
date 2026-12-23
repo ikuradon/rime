@@ -101,21 +101,59 @@ export async function idle(page: Page): Promise<void> {
 
 /** 開いているシートのアプリ（短い鍵の表示）。開いていなければ null。 */
 async function sheetKey(page: Page): Promise<string | null> {
-  if (!(await clientSheet(page).isVisible())) return null;
-  return ((await clientSheet(page).locator(".ck").textContent()) ?? "").trim();
+  // 一度に読む（見てから読むと、間に閉じたときに、無い鍵を待ち続ける）。
+  const [key] = await clientSheet(page).locator(".ck").allTextContents();
+  return key?.trim() ?? null;
+}
+
+/** 確かめの窓を出している間に段階が変わり、窓が消えたときの一行（`controller.svelte.ts` の `STAGE_CHANGED`）。 */
+const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
+
+/**
+ * シートの見出しの閉じるボタンを一度押し、押したボタンの名前を返す。名前は、ガードの有無で「閉じる」と「閉じる…」に
+ * 替わる。先に名前を見てから押すと、間に替わったときに無いボタンを待ち続けるので、そのときあるほうを押し、どちら
+ * だったかはクリックそのものから読む。どのボタンも押せなかったら（押す途中に替わった）空。
+ */
+async function pressClose(page: Page): Promise<string> {
+  const press = await page.evaluateHandle(() => {
+    const seen = { name: "" };
+    addEventListener(
+      "click",
+      ({ target }) => {
+        const pressed = target instanceof Element ? target.closest("button") : null;
+        seen.name = (pressed?.ariaLabel ?? pressed?.textContent ?? "").trim();
+      },
+      { capture: true, once: true },
+    );
+    return seen;
+  });
+  await clientSheet(page)
+    .locator(".sheet-head")
+    .getByRole("button", { name: /^閉じる…?$/u })
+    .click();
+  const name = await press.evaluate((seen) => seen.name);
+  await press.dispose();
+  return name;
 }
 
 /**
- * 開いているシートを閉じる（ガードがあれば、確かめの窓の「閉じる」で閉じる。どの場合も操作は止めない）。
+ * 開いているシートを閉じる（ガードがあれば、確かめの窓の「閉じる」で閉じる。どの場合も操作は止めない）。「閉じる…」を
+ * 押したら、確かめの窓が出て、押すまで残ることを求める。窓が出ない・段階が変わって窓が消えるときは失敗する（押し直さ
+ * ない）。押す前にガードが外れていたことは、ここでは分からない。自分でガードを外す試験は、「閉じる」に替わるのを
+ * 待ってから呼ぶ。
  */
 export async function closeClientSheet(page: Page): Promise<void> {
   const sheet = clientSheet(page);
   if (!(await sheet.isVisible())) return;
-  const plain = sheet.getByRole("button", { name: "閉じる", exact: true });
-  if (await plain.isVisible()) await plain.click();
-  else {
-    await button(sheet, "閉じる…").click();
-    await button(confirmWindow(page), "閉じる").click();
+  const pressed = await pressClose(page);
+  expect(pressed, "押した閉じるボタン").toMatch(/^閉じる…?$/u);
+  if (pressed === "閉じる…") {
+    // 前の一行は窓を出すときに消えるので、ここで見えるのは、今の窓が消されたときの一行だけ。
+    const changed = sheet.getByText(STAGE_CHANGED, { exact: true });
+    const leave = button(confirmWindow(page), "閉じる");
+    await expect(leave.or(changed)).toBeVisible();
+    await expect(changed).toHaveCount(0);
+    await leave.click();
   }
   await expect(sheet).toBeHidden();
   await expect(page).not.toHaveURL(/[?&]sheet=/u);

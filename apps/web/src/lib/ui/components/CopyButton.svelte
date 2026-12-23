@@ -1,5 +1,5 @@
 <script lang="ts">
-  let { value }: { value: string } = $props();
+  let { value, label = "コピーする" }: { value: string; label?: string } = $props();
   let copied = $state(false);
 
   async function copy(): Promise<void> {
@@ -13,6 +13,6 @@
 </script>
 
 <div class="actions">
-  <button type="button" class="secondary" onclick={copy}>コピーする</button>
+  <button type="button" class="secondary" onclick={copy}>{label}</button>
   {#if copied}<span role="status" class="muted">コピーしました。</span>{/if}
 </div>
