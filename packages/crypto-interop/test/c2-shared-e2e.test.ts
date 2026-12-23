@@ -2075,7 +2075,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     ["block", "blocked", 0],
   ] as const)(
     "t520: a %s between the first and the second judgement is obeyed: %s, within seconds",
-    async (restriction, expected, asked) => {
+    async (restriction, expected, questions) => {
       const key = clientKey();
       const client = await bunker(key);
       // The device records the finished connection after its answer. That append is not the one to disturb.
@@ -2096,7 +2096,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         expect(answer).toBe(expected);
         expect(ms).toBeLessThan(AT_ONCE_MS);
         const job = required(newJobs(seen)[0]);
-        expect(approvals.filter((entry) => entry.job === job)).toHaveLength(asked);
+        expect(approvals.filter((entry) => entry.job === job)).toHaveLength(questions);
         expect(jobPosts(job).filter(({ step }) => step === "sign_user_event")).toEqual([]);
       } finally {
         approver = approveOnce;
