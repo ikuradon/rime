@@ -87,6 +87,38 @@ async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
   return { mailbox, open, screen: open(), db };
 }
 
+// The first wait of the request, and the one that is open now, at these places of the log.
+const waitAt = (approvalFence: number, originSeq: number) => ({
+  record: {
+    kind: "approval_pending",
+    jobId: job,
+    approvalFence,
+    client: hex(4),
+    validUntilMax: 5000,
+  },
+  originSeq,
+  createdAt: 990,
+});
+
+test.each([
+  ["a new connection came between the two waits", 5, true],
+  ["the last connection is older than both waits", 2, false],
+] as const)("t542: a request asked again says so if %s", async (_, connection, told) => {
+  const snapshot = {
+    pending: new Map(),
+    connectionSeq: () => connection,
+    shared: { pendingApprovals: new Map([waitAt(0, 3), waitAt(1, 7)].entries()) },
+  };
+  mocks.outcome.mockResolvedValue(wait);
+  const { screen: view } = await setup(() =>
+    Promise.resolve({ result: "current", snapshot } as unknown as CatchUpResult),
+  );
+  await waitFor(() => {
+    expect(view.getByTestId("request-age").textContent).toContain("届いてから");
+  });
+  expect(view.queryByText(/つなぎ直しで、聞き直して/u) !== null).toBe(told);
+});
+
 test.each([
   [27235, 2, requestExpiredNotice, "manual", "denied"],
   [24242, 2, requestExpiredNotice, "manual", "denied"],

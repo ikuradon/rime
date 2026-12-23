@@ -3,6 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { createRawSnippet, flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { confirmUrl } from "../lib/ui/confirm-contract.ts";
+import type { NewerVersionOptions } from "../lib/ui/newer-version.ts";
 
 const register = vi.hoisted(() =>
   vi.fn<(url: string, options: unknown) => Promise<void>>(() => Promise.resolve()),
@@ -34,6 +35,13 @@ vi.mock("../lib/ui/shared-navigation.ts", () => ({
     return { stop() {}, recheck() {} };
   },
 }));
+const newer = vi.hoisted(() => ({ options: undefined as NewerVersionOptions | undefined }));
+vi.mock("../lib/ui/newer-version.ts", () => ({
+  followNewerVersion: (options: NewerVersionOptions) => {
+    newer.options = options;
+    return { look() {}, stop() {} };
+  },
+}));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto }));
 const surfaces = vi.hoisted(() => vi.fn<(surface: string, head: unknown) => void>());
 vi.mock("../lib/ui/approval-diagnostics.ts", async (actual) => ({
@@ -46,8 +54,9 @@ import Layout from "./+layout.svelte";
 import { page as routePage } from "./test-page-state.svelte.ts";
 import { INSTALL_TITLE, SAFARI_TAB_ROUTES } from "../lib/platform/requirements.ts";
 import { pageDocument } from "../lib/ui/approval-diagnostics.ts";
-import { holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+import { approvals, holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+import { READ_STALLED_NOTICE } from "../lib/ui/storage-stall.ts";
 import { TAKE_OVER } from "../lib/ui/worker-update.ts";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 
@@ -231,6 +240,37 @@ test.each(["/", "/devices", "/clients", "/connect", "/history", "/settings"])(
     );
   },
 );
+
+test("t542: while the storage does not answer, the line 承認待ち says so instead of a number", async () => {
+  renderReady("/");
+  approvals.stalled = true;
+  try {
+    await Promise.resolve();
+    expect(screen.getByRole("alert").textContent).toContain(READ_STALLED_NOTICE);
+    expect(screen.queryByRole("link", { name: /承認待ち/u })).toBeNull();
+  } finally {
+    approvals.stalled = false;
+  }
+});
+
+const keptAsIs = () => ({
+  busy: newer.options?.busy(),
+  underWay: newer.options?.underWay(),
+});
+
+test("t542: while the storage does not answer, a request may wait, so an old page is not replaced", () => {
+  const url = new URL(confirmUrl("a".repeat(64), "b".repeat(64), 2000), "https://rime.example");
+  renderReady(`${url.pathname}${url.search}`);
+  expect(approvals.pending).toBeUndefined();
+  const before = keptAsIs();
+  approvals.stalled = true;
+  const during = keptAsIs();
+  approvals.stalled = false;
+  expect([before, during]).toEqual([
+    { busy: false, underWay: false },
+    { busy: true, underWay: true },
+  ]);
+});
 
 const tabs = [
   ["ホーム", "/"],

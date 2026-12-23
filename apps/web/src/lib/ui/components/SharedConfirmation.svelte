@@ -18,7 +18,7 @@
     type EndResult,
     listenForSharedChanges,
     matchesApproval,
-    requestArrivedAt,
+    requestRecord,
     wakeApproval,
   } from "../shared-navigation.ts";
   import { isApiError } from "../../signer/jobs.ts";
@@ -68,6 +68,7 @@
   let result = $state<EndResult>();
   let ended: JobOutcome | undefined;
   let arrivedAt = $state<number>();
+  let reconnected = $state(false);
   let settling = $state(untrack(() => takeOpened(job)));
   let peerWarningAccepted = $state(false);
   // 接続のテンプレート。既定は基本（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
@@ -134,12 +135,17 @@
 
   // 経過時間の起点。ログの読みは判断の入口を待たせない。読みは一つだけにし、本当に終わるまで次を始めない
   // （ログの読みは書くこともあり、止まっている保存の後ろに書込みを積まない）。
+  // 聞き直し（fence が変わる）ごとに一度読む。
   let asking = false;
-  async function learnArrival(): Promise<void> {
-    if (arrivedAt !== undefined || asking) return;
+  let learned: number | undefined;
+  async function learnRecord(fence: number): Promise<void> {
+    if (learned === fence || asking) return;
     asking = true;
     try {
-      arrivedAt = await requestArrivedAt(account, job);
+      const record = await requestRecord(account, job, fence);
+      arrivedAt = record.arrivedAt ?? arrivedAt;
+      reconnected = record.reconnected ?? false;
+      if (record.reconnected !== undefined) learned = fence;
     } catch {
       // 経過時間を出さないだけ。次の読みでもう一度試す。
     } finally {
@@ -241,7 +247,7 @@
         now = account.api.now();
         row = current;
         lastDeadline = current?.deadline ?? lastDeadline;
-        if (current !== undefined) untrack(() => void learnArrival());
+        if (current !== undefined) untrack(() => void learnRecord(current.fence));
         // A late commit of a stalled save shows as submitted: the notice is answered.
         if (current !== undefined && current.phase !== "ready") saveStalled = false;
         decisions.confirmed(token);
@@ -438,7 +444,12 @@
     </p>
   {/if}
   {#if row.phase === "ready" && remaining > 0}
-    <p class="muted small" data-testid="buttons-below">操作のボタンは、内容の下にあります。</p>
+    <!-- どちらも幅 320px で一行に収まる長さ。後から替わっても、ボタンは動かない。 -->
+    <p class="muted small" data-testid="buttons-below">
+      {reconnected
+        ? "アプリのつなぎ直しで、聞き直しています。"
+        : "操作のボタンは、内容の下にあります。"}
+    </p>
   {/if}
   {#if view.lead !== ""}<p class="lead">{view.lead}</p>{/if}
   <section class="card flat" aria-label="依頼したアプリ">

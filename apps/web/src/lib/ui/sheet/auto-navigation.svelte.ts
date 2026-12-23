@@ -8,7 +8,8 @@
  *   見張りが動いている間（版 2）は `approvals.watching` が真で、シートは帯の枠を先に確保する（R1d-2。帯の出し入れで
  *   本文とボタンを動かさない）。
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
- * - 前面に戻ったときの着地（t541）は、離れると何かを失うページ（`keepPage`・入れかけの欄・`KEPT_PAGES`）では行わない。
+ * - 前面に戻ったときの着地（t541）と、古い画面の読み込み直し（t548）は、離れると何かを失うページ（`keepPage`・
+ *   入れかけの欄・`KEPT_PAGES`）では行わない。
  */
 import { hasUnsentInput } from "../unsent-input.ts";
 import type { WaitingApproval } from "../shared-navigation.ts";
@@ -31,10 +32,13 @@ export const approvals = $state<{
   watching: boolean;
   /** この端末の判断を待つ依頼の全部（新しい順）。確認ページの「ほかに」の行が読む。 */
   waiting: readonly WaitingApproval[];
+  /** 承認待ちの箱が応答しない。件数も依頼も出さず、保存の文を出す（t542）。 */
+  stalled: boolean;
 }>({
   pending: undefined,
   watching: false,
   waiting: [],
+  stalled: false,
 });
 /** 登録・端末の追加・復旧の途中のページ。 */
 const KEPT_PAGES: ReadonlySet<string> = new Set(["/register", "/join", "/recover"]);
@@ -72,6 +76,11 @@ export function setPendingApprovals(pending: PendingApprovals | undefined): void
   approvals.pending = pending;
 }
 
+/** 判断を待つ依頼がありうる。箱が応答しない間は、件数を下げていても、無いとは言えない（t542）。 */
+export function approvalMayWait(): boolean {
+  return approvals.pending !== undefined || approvals.stalled;
+}
+
 /** 見張りが動き始めた（版 2）。返した関数で終わりを知らせる（何度呼んでもよい）。 */
 export function startWatchingApprovals(): () => void {
   watchers += 1;
@@ -105,11 +114,13 @@ export function keepPage(probe: () => boolean): () => void {
   };
 }
 
+/** 登録・端末の追加・復旧の途中のページにいる。 */
+export function enrolling(): boolean {
+  return KEPT_PAGES.has(location.pathname);
+}
+
 export function pageKept(): boolean {
   return (
-    landing() ||
-    KEPT_PAGES.has(location.pathname) ||
-    [...keepers].some((probe) => probe()) ||
-    hasUnsentInput(document)
+    landing() || enrolling() || [...keepers].some((probe) => probe()) || hasUnsentInput(document)
   );
 }

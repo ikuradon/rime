@@ -65,6 +65,16 @@ function installPushStub(subscriptionAddress) {
   });
 }
 
+/** Headless Chromium keeps every page in front, so the page is told what a phone tells it. */
+export const front = (page, visible) =>
+  page.evaluate(
+    (state) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    },
+    visible ? "visible" : "hidden",
+  );
+
 function updateWorker(page) {
   return page.evaluate(async () => {
     await (await navigator.serviceWorker.ready).update();

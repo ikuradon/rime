@@ -1,6 +1,7 @@
 import type { JobOutcome } from "@rime/api-types";
 import type { ApprovalDisplay, ConfirmedHistory, SharedState } from "../sync/shared-types.ts";
 import { openOutcome } from "../sync/reconcile.ts";
+import { isDecryption } from "../sync/shared-wire.ts";
 import { historyFromOutcome, historyRetention } from "../sync/shared-state.ts";
 import { sanitizeName } from "./client-meta.ts";
 import { kindName } from "./kinds.ts";
@@ -147,6 +148,16 @@ function pendingRows(shared: SharedState, now: number, outcomes: Outcomes): Pend
   return pending.toSorted((a, b) => a.deadline - b.deadline);
 }
 
+/** 期限が切れた依頼で、何をしていないか。復号や暗号化を署名と呼ばない。 */
+function undone(method: string, chosen: boolean): string {
+  if (isDecryption(method))
+    return chosen ? "復号した内容は届けていません。" : "復号はしていません。";
+  if (method.endsWith("_encrypt"))
+    return chosen ? "暗号化した内容は届けていません。" : "暗号化はしていません。";
+  if (method === "sign_event") return chosen ? "署名は届けていません。" : "署名はしていません。";
+  return chosen ? "結果は届けていません。" : "要求は実行していません。";
+}
+
 function rowOf(id: string, confirmed: ConfirmedHistory, chosen: boolean): HistoryRow {
   const { record, occurredAt } = confirmed;
   const { what, note } = whatText(record.display);
@@ -157,9 +168,7 @@ function rowOf(id: string, confirmed: ConfirmedHistory, chosen: boolean): Histor
       at: occurredAt,
       app,
       what,
-      note: chosen
-        ? "判断を処理し終える前に期限が切れました。署名は届けていません。"
-        : "確認されないまま期限が切れました。署名はしていません。",
+      note: `${chosen ? "判断を処理し終える前に" : "確認されないまま"}期限が切れました。${undone(record.display.method, chosen)}`,
       kind: "expired",
     };
   }

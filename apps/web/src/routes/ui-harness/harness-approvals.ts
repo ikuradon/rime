@@ -27,7 +27,7 @@ const shared = emptySharedState();
 
 export function harnessApprovalLog(): PermissionLog {
   return {
-    catchUp: () => Promise.resolve({ result: "current", snapshot: { shared } }),
+    catchUp: () => Promise.resolve({ result: "current", snapshot: { shared, pending: new Map() } }),
   } as unknown as PermissionLog;
 }
 
