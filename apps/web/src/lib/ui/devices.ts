@@ -79,8 +79,32 @@ export function stateLabel(
 ): string {
   if (stale && pending && unchecked)
     return `最後に読めたときは「${STATE_LABELS[device.state]}」（権限ログの公開は未確認）`;
-  const label = pending ? "権限ログの公開待ち" : STATE_LABELS[device.state];
+  const label = pending
+    ? "権限ログの公開待ち"
+    : kitUnfinished(device)
+      ? "未完了（使えません）"
+      : STATE_LABELS[device.state];
   return stale && device.state !== "revoked" ? `最後に読めたときは「${label}」` : label;
+}
+
+/**
+ * 登録が終わらないまま閉じた復旧キット。閉じたキットをサーバは一覧に出さないが、片方の組だけが確定していたものは、組が
+ * 失効した後も（既知の検証点のため）`enrolling` のまま一覧に残る。
+ */
+export function kitUnfinished(device: DeviceInfo): boolean {
+  return (
+    device.kind === "recovery_kit" &&
+    device.state === "enrolling" &&
+    device.pairs.length > 0 &&
+    device.pairs.every((pair) => pair.state === "revoked")
+  );
+}
+
+/** 作成中（登録が開いている）の復旧キットか。 */
+export function kitInProgress(device: DeviceInfo): boolean {
+  return (
+    device.kind === "recovery_kit" && device.state === "enrolling" && !kitUnfinished(device)
+  );
 }
 
 export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {

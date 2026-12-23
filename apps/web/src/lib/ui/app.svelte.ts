@@ -12,6 +12,8 @@ import { storageBlockedMessage } from "../account/recovery-runtime.ts";
 import { observeCurrentDevice } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
+import { kitUnfinished } from "./devices.ts";
+import type { KitGiveUp } from "./kit-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { recordStorageLost } from "./storage-lost.ts";
@@ -25,7 +27,12 @@ import { ignore, sleep } from "./time.ts";
 import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
-export type KitJob = { key: string; finish: () => Promise<void> };
+export type KitJob = {
+  key: string;
+  finish: () => Promise<void>;
+  /** この試みだけを終える（`addKit`）。 */
+  giveUp?: () => Promise<KitGiveUp>;
+};
 const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
@@ -47,6 +54,8 @@ export class AppState {
   /** persist() の結果。まだ分からなければ null。 */
   persistent = $state<boolean | null>(null);
   push = $state<PushStatus>();
+  /** 作成中の復旧キット。端末のページを離れても、開き直したときに続きとやめる手段を出せるよう、ここに置く。 */
+  kitWait = $state.raw<KitJob>();
   readonly server = new ServerStatus();
   rt: Runtime | undefined;
   private channel: BroadcastChannel | undefined;
@@ -156,6 +165,7 @@ export class AppState {
   markRevoked(): void {
     this.account = undefined;
     this.list = undefined;
+    this.kitWait = undefined;
     this.boot = { kind: "revoked" };
     this.phase = "revoked";
   }
@@ -199,7 +209,10 @@ export class AppState {
       await this.refreshMembership(periodic ? roster : undefined);
   }
 
-  async settleKit(job: KitJob, signal: AbortSignal): Promise<"published" | "closed" | "expired"> {
+  async settleKit(
+    job: KitJob,
+    signal: AbortSignal,
+  ): Promise<"published" | "closed" | "expired" | "ended"> {
     const account = this.account;
     if (account === undefined) return "closed";
     const deadline = performance.now() + 15 * 60_000;
@@ -211,6 +224,11 @@ export class AppState {
         if (signal.aborted || this.account !== account) return "closed";
         const entry = list?.devices.find((device) => device.device_key === job.key);
         const current = account.api.now();
+        // 登録が閉じたキットを、サーバは一覧に出さない。登録のロックを放し、すぐ新しいコードを追加できるようにする。
+        if (list !== undefined && (entry === undefined || kitUnfinished(entry))) {
+          await job.finish().catch(ignore);
+          return "ended";
+        }
         if (
           entry?.state === "revoked" ||
           (entry?.revocation_at !== undefined && entry.revocation_at <= current)
@@ -232,7 +250,9 @@ export class AppState {
       throw error;
     }
     /* oxlint-enable eslint/no-await-in-loop */
-    return signal.aborted ? "closed" : "expired";
+    if (signal.aborted) return "closed";
+    await job.finish().catch(ignore);
+    return "expired";
   }
 
   /** 登録・追加が終わった端末を ready にする。 */

@@ -24,6 +24,7 @@ import {
   type QrScope,
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
+import type { KitGiveUp } from "./kit-offer.ts";
 import { withCleanupKey } from "./qr-cleanup-key.ts";
 import { snapshotOf } from "./client-settings.ts";
 
@@ -45,6 +46,8 @@ export interface BrowserOffer {
   finish(): Promise<void>;
   completed(): Promise<boolean>;
   retryingSigner?: true;
+  /** Recovery kits only: ends exactly this attempt (`addKit`). */
+  giveUp?: () => Promise<KitGiveUp>;
   /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for checking after the lease ends. */
   readonly pairs?: { readonly user: string; readonly signer: string };
 }

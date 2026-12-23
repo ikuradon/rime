@@ -14,7 +14,7 @@
   import DeviceRevoked from "../lib/ui/components/DeviceRevoked.svelte";
   import RecoveryReminder from "../lib/ui/components/RecoveryReminder.svelte";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
-  import { countKits, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
+  import { countKits, kitInProgress, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
   import { SERVER_TROUBLE } from "../lib/ui/server-status.svelte.ts";
   import { createSheetController, type SheetGuard } from "../lib/ui/sheet/controller.svelte.ts";
@@ -216,7 +216,11 @@
 </main>
 
 {#if sheets.sheet?.kind === "kit"}
-  <RecoveryKitSheet controller={sheets} count={kits} />
+  <RecoveryKitSheet
+    controller={sheets}
+    count={kits}
+    making={app.list?.devices.some(kitInProgress) === true}
+  />
 {:else if sheets.sheet?.kind === "connect"}
   <ConnectPanel controller={sheets} flow={connect} />
 {/if}

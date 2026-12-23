@@ -167,10 +167,10 @@
       status = "";
     } finally {
       busy = false;
+      // ブラウザのバーの後ろに隠れない位置に、照合の結果を出す（ファイルの大きさや診断で先に終わったときも）。
+      await tick();
+      results?.scrollIntoView({ block: "center" });
     }
-    // ブラウザのバーの後ろに隠れない位置に、照合の結果を出す。
-    await tick();
-    results?.scrollIntoView({ block: "center" });
   }
 
   /**

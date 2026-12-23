@@ -57,7 +57,7 @@ export interface DeviceList {
   signer_key: Hex32;
   /** The only kit generation valid for recovery; absent if there is none. */
   current_kit_generation?: number;
-  /** Revoked devices included. */
+  /** Revoked devices included. A recovery kit whose enrollments all closed before it became active is not. */
   devices: DeviceInfo[];
 }
 
