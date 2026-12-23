@@ -104,4 +104,16 @@ test.each([
   });
   expect(screen.getByRole("alert").textContent).toBe(FAILURE);
   expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("button", { name: "もう一度確認する" })).toBeDefined();
 });
+
+test.each(["rules_mismatch", "protocol_mismatch"])(
+  "a page of another version than the server (%s) offers the reload, not another check",
+  async (reason) => {
+    app.account.rt.db = await enrolled();
+    app.permissionDiagnostic.reason = reason;
+    render(PermissionNotice);
+    expect(await screen.findByRole("button", { name: "読み込み直す" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "もう一度確認する" })).toBeNull();
+  },
+);

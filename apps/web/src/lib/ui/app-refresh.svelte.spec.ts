@@ -1,7 +1,9 @@
+// oxlint-disable import/max-dependencies -- the page state is checked with its real API client and log wrapper
 import { expect, test, vi } from "vite-plus/test";
-import type { DeviceList } from "@rime/api-types";
+import { currentSyncRules, type DeviceList } from "@rime/api-types";
 import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiClient } from "../api/index.ts";
+import { serverInfo } from "../api/test-support.ts";
 import {
   approvalFixtureOrigin as origin,
   seedCurrentAccount,
@@ -16,6 +18,7 @@ import {
 import type { Account } from "./account-flow.ts";
 import { AppState } from "./app.svelte.ts";
 import * as membership from "./membership.ts";
+import { namingNewerRules, type PermissionLog } from "../sync/index.ts";
 
 const accountId = hex(1);
 const device = hex(2);
@@ -146,10 +149,49 @@ test("a membership refresh displays confirmed rules mismatch even when the old l
   try {
     await expect(app.refreshMembership(roster)).rejects.toBe(failure);
     expect(app.permissionFailure).toBe(
-      "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+      "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。",
     );
     expect(reread).not.toHaveBeenCalled();
   } finally {
     publish.mockRestore();
   }
 });
+
+test.each([
+  {
+    rules: hex(9),
+    reason: "rules_mismatch",
+    text: "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。",
+  },
+  {
+    rules: currentSyncRules().rules_id,
+    reason: "verification",
+    text: "アプリの許可を確認できなかったため、署名と設定の変更を止めています。接続を確認して、もう一度お試しください。",
+  },
+])(
+  "a page that cannot verify the log reports $reason when the server announces $rules",
+  async ({ rules, reason, text }) => {
+    const app = new AppState();
+    const api = new ApiClient(origin, 2, undefined, () =>
+      Promise.resolve(Response.json({ ...serverInfo(2), rules_id: rules })),
+    );
+    const unreadable: Pick<PermissionLog, "catchUp" | "diagnostic"> = {
+      diagnostic: () => ({ origin, accountId, protocol: 2, reason: "verification", at: 0 }),
+      catchUp: () => Promise.resolve({ result: "unavailable", reason: "verification" }),
+    };
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only refreshMembership's dependencies are needed
+    const log = namingNewerRules(unreadable as PermissionLog, api);
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only refreshMembership's dependencies are needed
+    app.account = { accountId, key: { publicKey: device }, api, log } as unknown as Account;
+    app.list = roster;
+    const failure = new Error("unreadable");
+    const publish = vi.spyOn(membership, "syncMembership").mockRejectedValueOnce(failure);
+    try {
+      await expect(app.refreshMembership(roster)).rejects.toBe(failure);
+      expect(app.permissionDiagnostic?.reason).toBe(reason);
+      expect(app.permissionFailure).toBe(text);
+    } finally {
+      publish.mockRestore();
+    }
+  },
+);

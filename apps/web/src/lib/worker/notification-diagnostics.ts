@@ -7,7 +7,7 @@ export function noticeKind(data: unknown, tag: unknown, nativeApproval: boolean)
     if (data.reason === "automatic") return "automatic";
     if (data.reason === "general") return "general";
     if (data.reason === "legacy") return tag === "rime-update" ? "update" : "general";
-    if (data.reason === "update") return "update";
+    if (data.reason === "update" || data.reason === "new-version") return "update";
     if (
       data.reason === "common" ||
       data.reason === "storage-unavailable" ||

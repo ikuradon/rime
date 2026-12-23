@@ -104,7 +104,7 @@ test("an enabled v2 connection with confirmed different rules asks the user to u
   });
   await fireEvent.click(approve);
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+    "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。",
   );
 });
 
