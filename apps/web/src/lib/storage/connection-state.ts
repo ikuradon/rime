@@ -89,8 +89,9 @@ export function connect(
     open,
     lifetime: () => lifetime.signal,
     replace(db) {
-      replaced.add(db);
+      // If its owner has closed it, nobody waits for another one.
       if (held === db) {
+        replaced.add(db);
         opened = undefined;
         held = undefined;
       }

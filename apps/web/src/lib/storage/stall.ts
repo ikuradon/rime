@@ -1,13 +1,14 @@
 /**
  * B1: an IndexedDB transaction that never settles (no `complete`, `error` or `abort`, even after
- * `tx.abort()`), as in the installed iOS PWA. `runTransaction` settles only on those events, so a timeout
- * signal there only asks for `tx.abort()`.
+ * `tx.abort()`), as in the installed iOS PWA. `runTransaction` settles on those events, or at once when a signal
+ * stops a transaction that had no answer yet (t544). One that had, or that is committing, still waits for its event.
  *
  * `settleOnStall` races one interactive storage call of the page against its timeout: the call gets the signal
  * (so the transaction is still asked to abort, as before), and the returned promise rejects at once with
  * `StorageStalledError` when the timeout fires, whether or not the engine ever answers. It is used only at the
  * page's interactive call sites (the confirmation's mailbox submit and read, the approval watcher's reads, the
- * connect sheet's mailbox reads, the page's diagnostics, the probe of the main database). Writer-owned writes and everything else keep settling only on their transaction's events.
+ * connect sheet's mailbox reads, the page's diagnostics, the probe of the main database). Everything else settles as
+ * `runTransaction` does.
  *
  * This module and its callers stay outside the sync-rules validation closure (the storage files reachable from
  * `lib/sync`): the transaction layer itself is unchanged.

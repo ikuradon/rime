@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines-per-function -- transaction, cancellation and completion must share one lifetime
+// oxlint-disable eslint/max-lines, eslint/max-lines-per-function -- transaction, cancellation and completion must share one lifetime
 import type { Connection } from "./connection.ts";
 import { connectionState } from "./connection-state.ts";
 import type { StoreName } from "./schema.ts";
@@ -94,7 +94,8 @@ function asError(error: unknown, fallback: string): Error {
  *
  * t544: WebKit can end a transaction by itself, and that connection then never serves another one (nor does any other
  * connection to the database, while this one is open). So the connection is closed in the abort event itself, before
- * any other code can start something on it, and what was open on it is stopped. With `repeats` the whole `body` (its
+ * any other code can start something on it, and what was open on it is stopped. The same happens when `signal` stops a
+ * transaction that had no answer yet, because the browser may have ended it unheard. The caller is then told at once. With `repeats` the whole `body` (its
  * reads and checks too) then runs again on a new connection, a few times. The browser's word is no proof that nothing
  * was stored, so a repeated `body` must also be right when its own earlier values are already there.
  *
@@ -172,6 +173,7 @@ function runOnce<T>(
     let failure: Error | undefined;
     let reported: DOMException | null | undefined;
     let stopped = false;
+    let answered = false;
     /** Whether Rime ended the transaction. If not, it had ended or was committing already, and its own event tells. */
     const cancel = (): boolean => {
       try {
@@ -186,8 +188,19 @@ function runOnce<T>(
       failure ??= asError(error, "storage failure");
       cancel();
     };
+    /**
+     * The connection has to go, now. What is open on it is stopped first: a transaction that is stopped after the close
+     * can keep the connection open in WebKit, and with it every later one waiting.
+     */
+    const replace = (): void => {
+      for (const stopEach of others) stopEach();
+      connectionState(backingConnection(source)).replace(db);
+    };
     const abort = (): void => {
       fail(signal?.reason);
+      // The browser may have ended a transaction without an answer already, and this realm has not heard of it yet. Its
+      // event would look like Rime's own abort, and the connection would never serve anything again.
+      if (stopped && !answered) replace();
     };
     const end = (): void => {
       signal?.removeEventListener("abort", abort);
@@ -198,10 +211,18 @@ function runOnce<T>(
       if (!cancel()) return;
       end();
       giveUp(tx);
+      if (signal?.aborted === true) failure ??= asError(signal.reason, "storage failure");
       reject(failure ?? browserEnd(new DOMException("aborted", "AbortError")));
     }
     others.add(stop);
     signal?.addEventListener("abort", abort, { once: true });
+    tx.addEventListener(
+      "success",
+      () => {
+        answered = true;
+      },
+      { capture: true },
+    );
     tx.addEventListener("error", ({ target }) => {
       if (target instanceof IDBRequest) reported ??= target.error;
     });
@@ -215,8 +236,7 @@ function runOnce<T>(
       // Not `failure`: a signal may fire between the browser's abort and this event.
       if (!stopped && endedAlone(tx, reported)) {
         if (failure === undefined) browserEnd(error);
-        connectionState(backingConnection(source)).replace(db);
-        for (const stopOther of others) stopOther();
+        replace();
         report({
           ...about,
           event: "aborted",

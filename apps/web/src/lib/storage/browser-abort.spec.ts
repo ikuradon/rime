@@ -5,11 +5,12 @@
 import { IDBDatabase as FakeDatabase } from "fake-indexeddb";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { startAbortRows } from "./abort-rows.ts";
+import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { observeCurrentDevice } from "./current-device.ts";
-import { write } from "./db.ts";
+import { onSuccess, transact, write } from "./db.ts";
 import { fenceJob, withJobWriter } from "./job-writer.ts";
 import { LogStore, type LocalLog } from "./permission-store.ts";
 import { acquireRegistration, recordNewSasStart, saveDeviceKey } from "./index.ts";
@@ -36,7 +37,8 @@ const locks = {
   },
 };
 
-type Ending = "commit" | "not stored" | "stored";
+/** `silent`: the browser ended the write, but this realm does not know it yet (or never hears of it). */
+type Ending = "commit" | "not stored" | "stored" | "silent";
 // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
 const { transaction: start, close } = FakeDatabase.prototype;
 let restore = (): void => {};
@@ -69,18 +71,14 @@ function webkit(
   ending: (stores: string[]) => Ending,
   { turn = () => {}, ended = () => {}, answers = true }: Stub = {},
 ) {
-  /** Connections with a write that the browser ended. They count until they are closed and nothing is open on them. */
+  /** Connections with a write that the browser ended. They count until they are closed with nothing open on them. */
   const broken = new Set<IDBDatabase>();
-  const closed = new Set<IDBDatabase>();
   const running = new Map<IDBTransaction, IDBDatabase>();
   const seen = { writes: 0, startedOnBroken: 0, stuck: 0 };
   const never = { error: null, addEventListener() {}, abort() {}, objectStore: () => silent };
   const silent: object = new Proxy({}, { get: () => () => silent });
-  const settle = (db: IDBDatabase): void => {
-    if (closed.has(db) && ![...running.values()].includes(db)) broken.delete(db);
-  };
   /** What else is open on the connection goes no further, until it is aborted. */
-  const stick = (tx: IDBTransaction, db: IDBDatabase): void => {
+  const stick = (tx: IDBTransaction): void => {
     seen.stuck += 1;
     const abort = tx.abort.bind(tx);
     Object.defineProperty(tx, "_start", { value: () => {} });
@@ -89,18 +87,16 @@ function webkit(
       value: () => {
         abort();
         running.delete(tx);
-        settle(db);
       },
     });
   };
-  const fall = (db: IDBDatabase, own: IDBTransaction): void => {
+  const fall = (db: IDBDatabase, own?: IDBTransaction): void => {
     broken.add(db);
-    running.delete(own);
-    for (const [tx, on] of running) if (on === db) stick(tx, db);
+    if (own !== undefined) running.delete(own);
+    for (const [tx, on] of running) if (on === db) stick(tx);
   };
   define("close", function patched(this: IDBDatabase) {
-    closed.add(this);
-    settle(this);
+    if (![...running.values()].includes(this)) broken.delete(this);
     close.call(this);
   });
   define(
@@ -121,6 +117,10 @@ function webkit(
       seen.writes += 1;
       const end = ending(stores);
       if (end === "commit") return tx;
+      if (end === "silent") {
+        fall(this);
+        return tx;
+      }
       if (end === "not stored") {
         tx.addEventListener("abort", () => {
           turn();
@@ -155,6 +155,13 @@ function webkit(
     restore = () => {};
   };
   return seen;
+}
+
+/** Right after the `count`th write was started: no request has an answer yet. */
+async function started(seen: { writes: number }, count: number): Promise<void> {
+  // oxlint-disable-next-line eslint/no-await-in-loop -- one microtask at a time
+  for (let tick = 0; tick < 50 && seen.writes < count; tick += 1) await Promise.resolve();
+  expect(seen.writes).toBe(count);
 }
 
 /** The first write on exactly these conditions ends as `end`, every other one commits. */
@@ -322,6 +329,22 @@ test("the repeats end, and a SAS start is never written twice", async () => {
   const spend = recordNewSasStart(sas.writer, () => ({ sid: "1".repeat(32) }));
   await expect(spend).rejects.toMatchObject({ name: "AbortError" });
   expect(await rawGet(fresh, STORES.meta, `sas:${origin}:starts`)).toHaveLength(1);
+  restore();
+
+  // Another step's signal takes the connection away: the start fails, and none is spent.
+  const again = webkit(() => "commit");
+  const control = new AbortController();
+  const beside = look(fresh, control.signal);
+  const start2 = recordNewSasStart(sas.writer, () => ({ sid: "2".repeat(32) }));
+  const both = Promise.allSettled([beside, start2]);
+  await started(again, 1);
+  control.abort(new Error("left"));
+  expect(await both).toMatchObject([
+    { reason: { message: "left" } },
+    { reason: { name: "AbortError" } },
+  ]);
+  expect(again.writes).toBe(1);
+  expect(await rawGet(fresh, STORES.meta, `sas:${origin}:starts`)).toHaveLength(1);
   await sas.end();
 });
 
@@ -336,10 +359,16 @@ const remove = (db: Connection, stop?: AbortSignal) =>
     stop,
   );
 
+async function onFactory() {
+  const factory = freshFactory();
+  const db = tab(factory);
+  await seedCurrentAccount(db, device, account);
+  return { db, opens: vi.spyOn(factory, "open") };
+}
+
 test("a signal ends a write for good: before it starts nothing is written, and later it is not repeated", async () => {
-  const db = await signedIn();
+  const { db, opens } = await onFactory();
   await rawPut(db, STORES.approvalMailbox, "x", "kept");
-  const before = await rawDb(db);
   const rows = vi.fn<(event: string) => void>();
   startAbortRows({ local: rows }, { holder: "sw" });
   const seen = webkit(() => "commit");
@@ -355,9 +384,77 @@ test("a signal ends a write for good: before it starts nothing is written, and l
   }
   expect(seen.writes).toBeGreaterThan(0);
   expect(seen.writes).toBeLessThan(12);
+  // A write that never started leaves the connection alone.
+  expect(opens.mock.calls.length).toBeLessThanOrEqual(seen.writes);
   expect(await rawGet(db, STORES.approvalMailbox, "x")).toBe("kept");
-  expect(await rawDb(db)).toBe(before);
   expect(rows).not.toHaveBeenCalled();
+});
+
+const look = (db: Connection, stop?: AbortSignal) =>
+  transact<unknown>(
+    db,
+    [STORES.approvalMailbox],
+    "readonly",
+    undefined,
+    (tx, done) => {
+      onSuccess<unknown>(tx.objectStore(STORES.approvalMailbox).get("x"), done);
+    },
+    stop,
+  );
+
+test.each(["write", "read"])(
+  "a %s stopped by a signal before this realm knows of the browser's abort does not leave the connection stuck",
+  async (stopped) => {
+    const db = await signedIn();
+    await rawPut(db, STORES.approvalMailbox, "x", "kept");
+    const rows = vi.fn<(event: string, details?: object) => void>();
+    startAbortRows({ local: rows }, { holder: "sw" });
+    const seen = webkit(first("silent"), { answers: false });
+    const control = new AbortController();
+    const own = stopped === "write" ? control.signal : signal();
+    const reading = look(db, stopped === "read" ? control.signal : signal());
+    const writing = write(
+      db,
+      "approval",
+      undefined,
+      (tx) => {
+        tx.objectStore(STORES.approvalMailbox).put("new", "x");
+      },
+      own,
+    );
+    const [ended, other] = stopped === "write" ? [writing, reading] : [reading, writing];
+    await started(seen, 1);
+    control.abort(new Error("stop"));
+    // The caller is told at once. What was open beside it runs again, on a new connection.
+    await expect(ended).rejects.toThrow("stop");
+    await other;
+    expect(await look(db)).toBe(stopped === "write" ? "kept" : "new");
+    expect(seen).toMatchObject({ writes: stopped === "write" ? 1 : 2, startedOnBroken: 0 });
+    // Nobody said that the browser ended anything, so no row does.
+    expect(rows.mock.calls.map(([event]) => event)).toEqual(["storage-resumed"]);
+  },
+);
+
+test("an ordinary cancel opens no connection by itself, and the next step opens one", async () => {
+  const { db, opens } = await onFactory();
+  const control = new AbortController();
+  const seen = webkit(() => "commit");
+  const steps = [1, 2, 3].flatMap(() => [remove(db, control.signal), look(db, control.signal)]);
+  await started(seen, 3);
+  control.abort(new Error("left"));
+  // Each step ends with the reason of its own signal, also those the first one took along.
+  expect(await Promise.allSettled(steps)).toEqual(
+    steps.map(() => ({ status: "rejected", reason: new Error("left") })),
+  );
+  expect(opens).not.toHaveBeenCalled();
+  await Promise.all([look(db), remove(db), look(db)]);
+  expect(opens).toHaveBeenCalledTimes(1);
+  // A signal that ends after its step changes nothing.
+  const late = new AbortController();
+  await remove(db, late.signal);
+  late.abort();
+  await look(db);
+  expect(opens).toHaveBeenCalledTimes(1);
 });
 
 test("a signal between the browser's abort and its event does not hide it: the connection is replaced", async () => {
@@ -378,16 +475,29 @@ test("a signal between the browser's abort and its event does not hide it: the c
 });
 
 test("a connection closed by its owner is not opened again by a write that was to be repeated", async () => {
-  const factory = freshFactory();
-  const db = tab(factory);
-  await seedCurrentAccount(db, device, account);
-  const opens = vi.spyOn(factory, "open");
+  const { db, opens } = await onFactory();
   webkit(first("not stored"), {
     turn: () => {
       db.close();
     },
   });
   await expect(remove(db)).rejects.toMatchObject({ name: "AbortError" });
+  expect(opens).not.toHaveBeenCalled();
+});
+
+test("a connection closed by its owner stays closed for a step that was just about to use it", async () => {
+  const { db, opens } = await onFactory();
+  const seen = webkit(() => "commit");
+  // Its signal is the connection's own lifetime, so the close stops it.
+  const writing = remove(db, connectionState(db).lifetime());
+  await started(seen, 1);
+  const reading = look(db);
+  await Promise.resolve();
+  db.close();
+  expect((await Promise.allSettled([writing, reading])).map(({ status }) => status)).toEqual([
+    "rejected",
+    "rejected",
+  ]);
   expect(opens).not.toHaveBeenCalled();
 });
 

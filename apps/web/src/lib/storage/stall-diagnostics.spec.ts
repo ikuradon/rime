@@ -67,12 +67,27 @@ test("a failed ring write keeps its first and last time, the event and the error
   expect(await logger.readFailures()).toBe(2);
 });
 
-test("a ring write that never settles is held as unconfirmed, not as a failure", async () => {
+test("a ring write that was stopped for sure is one failure", async () => {
   const db = tab(freshFactory());
   const logger = new WorkerDiagnostics(db);
   const start = await logger.readFailureDetails();
   await rawDb(db);
   stall = stallTransactions("never");
+  logger.local("approval-found", { fence: 1 });
+  await logger.flush();
+  // The write of the count is stopped after its own 2 s: it is not stored either, and nothing is left open.
+  await expect
+    .poll(async () => (await logger.readFailureDetails()).unpersisted.count, { timeout: 5000 })
+    .toBe(start.unpersisted.count + 1);
+  expect((await logger.readFailureDetails()).unconfirmed.count).toBe(start.unconfirmed.count);
+}, 10_000);
+
+test("a ring write that never settles is held as unconfirmed, not as a failure", async () => {
+  const db = tab(freshFactory());
+  const logger = new WorkerDiagnostics(db);
+  const start = await logger.readFailureDetails();
+  await rawDb(db);
+  stall = stallTransactions("committing");
   logger.local("approval-found", { fence: 1 });
   // The ring write settles on its 2 s timeout; nothing is counted as failed.
   await logger.flush();
