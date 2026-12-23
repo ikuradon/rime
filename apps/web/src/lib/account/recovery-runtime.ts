@@ -1,5 +1,5 @@
 import type { KitWasm } from "./recovery-kit.ts";
-import { ApiFailure } from "../api/index.ts";
+import { ApiFailure, separateApiOrigin } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
 import { InvalidLog, permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
@@ -17,8 +17,12 @@ import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis
 declare const RIME_WEB_ORIGIN: string;
 declare const RIME_KIT_ORIGIN: string;
 
+/** アプリのページの origin。画面を開く・窓の相手を確かめるときに使う。 */
 export const webOrigin = RIME_WEB_ORIGIN;
+/** キットのページの origin。 */
 export const kitOrigin = RIME_KIT_ORIGIN;
+/** API の origin。署名・保存の見出し・キットのファイルに使う。分けないビルドではアプリの origin と同じ。 */
+export const apiOrigin = separateApiOrigin ?? webOrigin;
 export const storageBlockedMessage = "更新を続けるため、このサイトの古いタブを閉じてください。";
 
 const bindings = import.meta.glob("../../../../../crates/rime-wasm/pkg/rime_wasm.js");

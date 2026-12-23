@@ -20,6 +20,7 @@ vi.mock("./recovery-runtime.ts", () => ({
     return window.location.origin;
   },
   webOrigin: "https://web.example",
+  apiOrigin: "https://api.example",
   loadKitWasm: () =>
     Promise.resolve({ DeviceKey: { generate: () => ({ publicKey: "kit", free: mocks.freeKey }) } }),
   recoveryError: () => "復旧エラー",

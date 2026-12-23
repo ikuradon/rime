@@ -10,7 +10,7 @@ export interface ObservabilityBuild {
   readonly origin: Origin | undefined;
 }
 
-/** CSP のホスト指定（SvelteKit の型）に合う HTTPS の origin。 */
+/** CSP のホスト指定（SvelteKit の型）に合う origin。 */
 export type Origin = `https://${string}.${string}`;
 
 const DISABLED: ObservabilityBuild = { enabled: false, dsn: "", origin: undefined };
@@ -60,7 +60,14 @@ export function observabilityBuild(
   return { enabled: true, dsn: value, origin: dsnOrigin(value) };
 }
 
-/** connect-src の値。無効のビルドは `["self"]` のまま（CSP は変わらない）。 */
-export function connectSrc(build: ObservabilityBuild): ("self" | Origin)[] {
-  return build.origin === undefined ? ["self"] : ["self", build.origin];
+/** connect-src の値。API を分けず、観測も無効のビルドは `["self"]` のまま（CSP は変わらない）。 */
+export function connectSrc(
+  build: ObservabilityBuild,
+  api: Origin | null = null,
+): ("self" | Origin)[] {
+  return [
+    "self",
+    ...(api === null ? [] : [api]),
+    ...(build.origin === undefined ? [] : [build.origin]),
+  ];
 }

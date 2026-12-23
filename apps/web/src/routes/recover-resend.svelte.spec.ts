@@ -43,6 +43,9 @@ vi.mock("../lib/account/recovery-runtime.ts", () => ({
   get webOrigin() {
     return location.origin;
   },
+  get apiOrigin() {
+    return location.origin;
+  },
   kitOrigin: "https://kit.example",
   storageBlockedMessage: "blocked",
   loadKitWasm: () => Promise.resolve({}),
