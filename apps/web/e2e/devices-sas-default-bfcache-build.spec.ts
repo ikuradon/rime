@@ -49,7 +49,7 @@ test("照合の途中で文書を離れて戻ると、復元でも通常の読�
   // どちらでも、シートは開いていて、前の照合の欄も打った値も残らない。
   await expect(sheet).toBeVisible();
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toHaveCount(0);
-  await expect(sheet.getByLabel("照合コード（32 桁の英数字）")).toHaveValue("");
+  await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
   // 前の試行のことは、止めている間も、終わった後も、シートにも一覧の上にも言わない。
   await expect(sheet.getByText(TEXT.waitStopping)).toHaveCount(0);
   await expect(sheet.getByText(TEXT.waitAdding)).toHaveCount(0);
@@ -63,6 +63,6 @@ test("照合の途中で文書を離れて戻ると、復元でも通常の読�
   ])
     await expect(page.getByRole("main").getByText(text, { exact: true })).toHaveCount(0);
   // 新しい照合コードで始められる。
-  await sheet.getByLabel("照合コード（32 桁の英数字）").fill("cd".repeat(16));
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill("12345678");
   await expect(sheet.getByRole("button", { name: "絵文字で照合する" })).toBeEnabled();
 });

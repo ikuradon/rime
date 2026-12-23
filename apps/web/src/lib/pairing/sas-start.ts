@@ -10,6 +10,7 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   checkRegistration,
   isSid,
+  recordNewSasStart,
   recordSasPublishing,
   recordSasStart,
   type RegistrationLease,
@@ -17,6 +18,7 @@ import {
 import { COMPARISON_MS, Deadline } from "./deadline.ts";
 import { ClockFailure } from "./clock-failure.ts";
 import { PairingRelay } from "./relay.ts";
+import { generateSasCode } from "./sas-code.ts";
 import { POLL_MS, SasDriver, waitForSasPoll, type SasView } from "./sas-driver.ts";
 
 const REQUEST_MS = 8000;
@@ -29,6 +31,15 @@ export class SasFirstFailure extends Error {
     super("SAS first retrieval ended");
   }
 }
+
+/**
+ * The generated module's entry that takes the sid of D2's own code (crates/rime-wasm/tests/check-api.mjs
+ * holds its shape). It is declared here because account/wasm.ts belongs to the sync rules, which this
+ * does not touch.
+ */
+export type RecipientStart = AccountWasm["SasAttempt"] & {
+  startRecipient(key: DeviceKey, origin: string, sid: string): [SasAttempt, SasMessage];
+};
 
 export interface SasStartContext {
   wasm: AccountWasm;
@@ -48,7 +59,7 @@ export interface SasStartContext {
 function driver(
   ctx: SasStartContext,
   role: "d1" | "d2",
-  sid: string,
+  { sid, code }: { sid: string; code?: string },
   attempt: SasAttempt,
   first: SasMessage,
   api: ApiClient,
@@ -60,6 +71,7 @@ function driver(
   return new SasDriver({
     role,
     sid,
+    ...(code === undefined ? {} : { code }),
     attempt,
     first,
     relay: new PairingRelay(
@@ -85,48 +97,40 @@ function driver(
 }
 
 /**
- * D2: generate the sid, record it and spend one start in the same transaction, and only then
- * make secrets and the commitment (architecture 4.5.2). Nothing is sent until `start()`.
+ * D2: make the code, record its sid and spend one start in the same transaction, and only then
+ * make secrets and the commitment (docs/sas-code.md 8.1). Nothing is sent until `start()`.
  */
 export async function startRecipientSas(ctx: SasStartContext): Promise<SasDriver> {
+  // Core checks the origin only when it makes the secrets, after a start is spent.
+  checkSasOrigin(ctx.api.origin);
   const deadline = new Deadline(COMPARISON_MS);
   const api = comparisonApi(ctx.api, deadline);
-  let failure: { error: unknown } | undefined;
-  let pin: PairingPin | undefined;
-  let attempt: SasAttempt;
-  let commit2: SasMessage;
-  try {
-    [attempt, commit2] = await ctx.wasm.SasAttempt.startRecipientRecorded(
-      ctx.key,
-      ctx.api.origin,
-      async (sid) => {
-        try {
-          await recordSasStart(ctx.lease.writer, sid);
-          pin = await ctx.afterRecord?.(api);
-          await checkRegistration(ctx.lease.writer);
-          if (deadline.expired()) throw new ApiFailure("enrollment_closed");
-        } catch (error) {
-          failure = { error };
-          throw error;
-        }
-      },
-    );
-  } catch {
-    pin?.free();
-    if (failure !== undefined) throw failure.error;
-    throw new ApiFailure("invalid_request");
-  }
-  const sid = commit2.sid;
-  try {
+  const checkOpen = async (): Promise<void> => {
     await checkRegistration(ctx.lease.writer);
     if (deadline.expired()) throw new ApiFailure("enrollment_closed");
+  };
+  const code = await recordNewSasStart(ctx.lease.writer, generateSasCode);
+  const pin = await ctx.afterRecord?.(api);
+  let attempt: SasAttempt | undefined;
+  try {
+    await checkOpen();
+    let commit2: SasMessage;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wasm-pack generated export
+    const sas = ctx.wasm.SasAttempt as RecipientStart;
+    [attempt, commit2] = wasmCall(() => sas.startRecipient(ctx.key, ctx.api.origin, code.sid));
+    try {
+      await checkOpen();
+    } catch (error) {
+      commit2.free();
+      throw error;
+    }
+    // The driver frees commit2 once it has copied it.
+    return driver(ctx, "d2", code, attempt, commit2, api, deadline, pin);
   } catch (error) {
     pin?.free();
-    commit2.free();
-    attempt.free();
+    attempt?.free();
     throw error;
   }
-  return driver(ctx, "d2", sid, attempt, commit2, api, deadline, pin);
 }
 
 /**
@@ -151,9 +155,9 @@ export async function joinSourceSas(
       if (!(failure instanceof SasFirstFailure)) throw failure;
       // Leaving readFirst fixes its result. Only this path can return the slot, while the
       // caller still owns the lease. No response from the old read can enter acceptSource.
-      const returned = await returnSlot?.().catch(() => false);
+      const returned = await returnSlot().catch(() => false);
       ctx.lease.signal.throwIfAborted();
-      throw new SasFirstFailure(failure.reason, returned === true);
+      throw new SasFirstFailure(failure.reason, returned);
     },
   );
   deadline.shorten(view.receivedRemaining);
@@ -166,7 +170,7 @@ export async function joinSourceSas(
     () => ctx.wasm.SasAttempt.acceptSource(ctx.key, ctx.api.origin, sid, accountId, commit2.value),
     "invalid_response",
   );
-  return driver(ctx, "d1", sid, attempt, commit1, api, deadline);
+  return driver(ctx, "d1", { sid }, attempt, commit1, api, deadline);
 }
 
 function comparisonApi(api: ApiClient, deadline: Deadline): ApiClient {

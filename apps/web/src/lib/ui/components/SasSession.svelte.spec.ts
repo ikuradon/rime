@@ -14,7 +14,7 @@ test("SAS renders the seven numbered emoji and destroys the attempt with the scr
   const emoji = shownEmoji(Uint8Array.of(3, 4, 3, 9, 21, 34, 2));
   const run = (ui: SasUi, signal: AbortSignal) => {
     ui.onControls({ confirm, reject, remainingMs: () => 9000 });
-    ui.onView({ phase: "comparing", sid: "01".repeat(16), emoji, reason: undefined });
+    ui.onView({ phase: "comparing", code: undefined, emoji, reason: undefined });
     return new Promise<void>((done) => {
       signal.addEventListener(
         "abort",
@@ -56,7 +56,7 @@ test("explicit cancellation during comparison asks the driver to notify the rela
   });
   const run = (ui: SasUi, signal: AbortSignal) => {
     ui.onControls({ confirm: () => Promise.resolve(), reject, remainingMs: () => 9000 });
-    ui.onView({ phase: "waiting", sid: "01".repeat(16), emoji: undefined, reason: undefined });
+    ui.onView({ phase: "waiting", code: undefined, emoji: undefined, reason: undefined });
     expect(signal.aborted).toBe(false);
     return stopped.promise;
   };
@@ -90,7 +90,7 @@ test("a relay publication rejection identifies the source of the limit", async (
     run(ui: SasUi) {
       ui.onView({
         phase: "aborted",
-        sid: "01".repeat(16),
+        code: undefined,
         emoji: undefined,
         reason: "publish-rate-limited",
       });
@@ -103,4 +103,48 @@ test("a relay publication rejection identifies the source of the limit", async (
   expect(alert.textContent).toContain("時間をおいて照合コードを作る");
   expect(alert.textContent).toContain("QR の招待コードで追加");
   expect(await screen.findByRole("button", { name: "照合画面を閉じる" })).toBeTruthy();
+});
+
+test("D2 shows its eight digits in the boxes, reads them one by one and copies them without a space", async () => {
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const shown = Promise.withResolvers<SasUi>();
+  const page = new AbortController();
+  try {
+    render(SasSession, {
+      role: "d2",
+      page: page.signal,
+      run(ui: SasUi, signal: AbortSignal) {
+        ui.onView({ phase: "waiting", code: "01412096", emoji: undefined, reason: undefined });
+        shown.resolve(ui);
+        return new Promise<void>((done) => {
+          signal.addEventListener("abort", () => {
+            done();
+          });
+        });
+      },
+      close: vi.fn<() => void>(),
+    });
+    const code = await screen.findByRole("group", { name: "照合コード" });
+    const boxes = code.querySelectorAll('[aria-hidden="true"] .group');
+    expect([...boxes].map((box) => box.textContent?.replaceAll(/\s/gu, ""))).toEqual([
+      "0141",
+      "2096",
+    ]);
+    expect(within(code).getByText("0、1、4、1、2、0、9、6")).toBeTruthy();
+    await fireEvent.click(within(code).getByRole("button", { name: "コピーする" }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("01412096");
+
+    const emoji = shownEmoji(Uint8Array.of(3, 4, 3, 9, 21, 34, 2));
+    (await shown.promise).onView({ phase: "comparing", code: undefined, emoji, reason: undefined });
+    expect(
+      await screen.findByText(
+        /相手の端末に同じ 7 個の絵文字が出ていないときは「違う・中止」を押してください。/u,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "照合コード" })).toBeNull();
+  } finally {
+    page.abort();
+    vi.unstubAllGlobals();
+  }
 });

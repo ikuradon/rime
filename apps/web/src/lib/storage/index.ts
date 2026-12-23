@@ -118,6 +118,7 @@ export {
   beginSasEnrollment,
   isSid,
   recordSasPublishing,
+  recordNewSasStart,
   recordSasStart,
   SasStartRejected,
 } from "./sas-trials.ts";

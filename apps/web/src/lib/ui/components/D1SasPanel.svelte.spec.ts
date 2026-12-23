@@ -43,7 +43,7 @@ function make() {
     flushSync(() => {
       ui?.onView({
         phase,
-        sid: "ab".repeat(16),
+        code: undefined,
         emoji: phase === "waiting" ? undefined : emoji,
         reason,
       });
@@ -92,7 +92,7 @@ test("each stage's button goes through the sheet's confirm window; verified says
 test("D2 keeps 中止する on the verified screen (the default)", () => {
   render(SasComparison, {
     role: "d2",
-    view: { phase: "verified", sid: "ab".repeat(16), emoji, reason: undefined },
+    view: { phase: "verified", code: undefined, emoji, reason: undefined },
     remainingSeconds: 0,
     onMatch: vi.fn<() => void>(),
     onDifferent: vi.fn<() => void>(),

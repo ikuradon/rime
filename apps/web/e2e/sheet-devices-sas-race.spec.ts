@@ -114,7 +114,7 @@ test("前の試行の遅れた読み直しは、新しい試行の表示に出�
   // 前の試行の `run` は返った（読み直しだけが保留）。新しい試行を始めると、前の文は一覧から消える。
   await expect.poll(async () => (await devicesLog(page)).readCalls).toBe(1);
   await openAdd(page);
-  await begin(page, "12".repeat(16));
+  await begin(page, "12121212");
   await devicesHook(page, "sasRecheck", "added");
   await devicesHook(page, "sasReleaseRecheck");
   await addSheet(page).getByRole("button", { name: "中止する" }).click();
@@ -199,11 +199,11 @@ test("R3: 失敗の終端の後、後片付けの保留中は「照合画面を�
   ).toHaveCount(0);
   const again = await openAdd(page);
   await expect(again.getByText(TEXT.waitStopping)).toBeVisible();
-  await again.getByLabel("照合コード（32 桁の英数字）").fill("34".repeat(16));
+  await again.getByLabel("照合コード（8 桁の数字）").fill("34343434");
   await expect(again.getByRole("button", { name: "絵文字で照合する" })).toBeDisabled();
   await expect(again.getByRole("button", { name: "追加する", exact: true })).toBeDisabled();
   // 開始の関数の入口でも抑止する（ボタンの無効だけに頼らない）。
-  await again.getByLabel("照合コード（32 桁の英数字）").evaluate((input: HTMLInputElement) => {
+  await again.getByLabel("照合コード（8 桁の数字）").evaluate((input: HTMLInputElement) => {
     input.form?.requestSubmit();
   });
   expect(await devicesLog(page)).toMatchObject({ sasCalls: 1 });
@@ -376,7 +376,7 @@ test("直し 1 F2: 前の試行の読み直し（副作用の無い取得）の�
   await expect.poll(async () => (await devicesLog(page)).readCalls).toBe(1);
   const before = (await devicesLog(page)).refreshCalls;
   await openAdd(page);
-  await begin(page, "13".repeat(16));
+  await begin(page, "13131313");
   await devicesHook(page, "sasReleaseRecheck");
   await page.waitForTimeout(500);
   expect(await devicesLog(page)).toMatchObject({ displayApplied: 0, displayStale: 0 });
@@ -399,7 +399,7 @@ test("直し 1 F2: 前の試行の表示のための取り直しが始まった�
   await closeStopped(page);
   await expect.poll(async () => (await devicesLog(page)).refreshCalls).toBe(before + 1);
   await openAdd(page);
-  await begin(page, "24".repeat(16));
+  await begin(page, "24242424");
   await devicesHook(page, "releaseRefresh");
   await expect.poll(async () => (await devicesLog(page)).displayStale).toBe(1);
   expect(await devicesLog(page)).toMatchObject({ displayApplied: 0 });

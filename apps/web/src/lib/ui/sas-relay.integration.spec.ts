@@ -8,6 +8,7 @@ import { currentDevicePublicKey } from "../storage/index.ts";
 import { rawGet } from "../storage/test-support.ts";
 import type { Runtime } from "./runtime.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
+import { shownSid } from "./sas-integration/integration-support.ts";
 import { joinSas, offerSas, type SasControls, type SasUi } from "./sas-flow.ts";
 import { sleep } from "./time.ts";
 
@@ -35,7 +36,7 @@ function comparison() {
     },
     onView(view) {
       phases.push(view.phase);
-      if (view.phase === "waiting") code.resolve(view.sid);
+      if (view.code !== undefined) code.resolve(shownSid(view.code));
       if (view.phase === "comparing") ready.resolve();
     },
     sleep: (_ms, signal) => sleep(100, signal),

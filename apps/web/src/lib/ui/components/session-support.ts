@@ -11,7 +11,6 @@ import { SasEnded, type SasUi } from "../sas-flow.ts";
 import SasSession from "./SasSession.svelte";
 
 /** D2's SAS session over an injected transport, with the WASM attempt replaced. */
-export const sid = "01".repeat(16);
 export const origin = "https://rime.example";
 export const key: DeviceKey = {
   publicKey: "ab".repeat(32),
@@ -26,12 +25,7 @@ export const attemptOverrides: { current: Partial<SasAttempt> } = { current: {} 
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only the SAS start runs in this fixture.
 export const wasm = {
   SasAttempt: {
-    async startRecipientRecorded(
-      _key: DeviceKey,
-      _origin: string,
-      record: (id: string) => Promise<void>,
-    ): Promise<[SasAttempt, SasMessage]> {
-      await record(sid);
+    startRecipient(_key: DeviceKey, _origin: string, sid: string): [SasAttempt, SasMessage] {
       const attempt: SasAttempt = {
         receive: vi.fn<SasAttempt["receive"]>(),
         emojiIndices: vi.fn<SasAttempt["emojiIndices"]>(),
@@ -44,7 +38,7 @@ export const wasm = {
       return [attempt, { sid, kind: "commit2", value: new Uint8Array(32), free() {} }];
     },
   },
-} as AccountWasm;
+} as unknown as AccountWasm;
 
 export interface RunOptions {
   signer?: DeviceKey;

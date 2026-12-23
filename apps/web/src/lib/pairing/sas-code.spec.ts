@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { ApiClient } from "../api/client.ts";
-import { deriveSasSid, generateSasCode, groupSasCode, normalizeSasCode } from "./sas-code.ts";
+import { deriveSasSid, generateSasCode, normalizeSasCode } from "./sas-code.ts";
 
 vi.mock("@noble/hashes/sha2.js", { spy: true });
 
@@ -57,10 +57,6 @@ test("accepts eight zero digits and redraws when the truncated sid is zero", () 
   expect(redraw).toHaveBeenCalledTimes(2);
 });
 
-test("groups the digits for display without losing a leading zero", () => {
-  expect(groupSasCode("01234567")).toEqual(["0123", "4567"]);
-});
-
 test.each([" ", "\u3000", "\t", "\n", "\r\n", "-", "‐", "−", "－", "ー"])(
   "accepts the separator %j and both digit ranges",
   (separator) => {
@@ -71,7 +67,7 @@ test.each([" ", "\u3000", "\t", "\n", "\r\n", "-", "‐", "−", "－", "ー"])(
   },
 );
 
-test.each(["/", ".", "\u00A0", "\u2009", "\u200B", "–", "—", "①", "Ⅳ", "Ｇ", "g", "🙂"])(
+test.each(["/", ".", "\u00A0", "\u2009", "\u200B", "–", "—", "①", "Ⅳ", "Ｇ", "g", "a", "Ｆ", "🙂"])(
   "rejects %j without returning a replacement for the field",
   (outside) => {
     expect(normalizeSasCode(`1234${outside}5678`)).toEqual({
@@ -87,20 +83,10 @@ test("returns partial digits and keeps all-zero short codes valid", () => {
   expect(normalizeSasCode("00000000")).toEqual({ kind: "code", digits: "00000000" });
 });
 
-test("classifies old codes before applying the eight-digit limit", () => {
-  const numeric = "0123456789".repeat(3) + "01";
-  expect(normalizeSasCode(numeric)).toEqual({ kind: "legacy", sid: numeric });
-  expect(normalizeSasCode("ＡＦａｆAFaf-".repeat(4))).toEqual({
-    kind: "legacy",
-    sid: "afafafaf".repeat(4),
-  });
-  expect(normalizeSasCode("0".repeat(32))).toEqual({ kind: "invalid", reason: "zero_sid" });
-});
-
-test("rejects extra digits and mixtures outside the legacy format", () => {
+test("rejects more than eight digits, the old 32-character form included", () => {
   expect(normalizeSasCode("1234-56789")).toEqual({ kind: "invalid", reason: "too_many_digits" });
-  expect(normalizeSasCode("1".repeat(33))).toEqual({ kind: "invalid", reason: "too_many_digits" });
-  expect(normalizeSasCode("1234-Ａ678")).toEqual({ kind: "invalid", reason: "digits_only" });
+  expect(normalizeSasCode("1".repeat(32))).toEqual({ kind: "invalid", reason: "too_many_digits" });
+  expect(normalizeSasCode("0a".repeat(16))).toEqual({ kind: "invalid", reason: "digits_only" });
 });
 
 test("the API client reads the relay's JSON body-timeout error", async () => {

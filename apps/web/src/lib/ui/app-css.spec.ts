@@ -52,7 +52,7 @@ test("every text control is at least 16px, and no later rule lowers it", () => {
   }
   const combined = controls.find(({ selector }) => selector.includes("select"));
   expect(floor(combined?.body ?? "")).toContain("max(16px, 1em)");
-  // type を書かない <input>（SasCodeEntry の古い形）も 16px 以上の下限を持つ。
+  // type を書かない <input>（SasCodeEntry）も 16px 以上の下限を持つ。
   const untyped = controls.find(({ selector }) => selector === "input:not([type])");
   expect(floor(untyped?.body ?? "")).toContain("max(16px, 1em)");
   const area = controls.find(({ selector }) => selector === "textarea");
