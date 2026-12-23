@@ -18,7 +18,7 @@
 import { beforeNavigate, goto, type BeforeNavigate } from "$app/navigation";
 import { page } from "$app/state";
 import { onDestroy, tick, untrack } from "svelte";
-import { holdAutoNavigation, landingInProgress } from "./auto-navigation.svelte.ts";
+import { holdAutoNavigation, keepPage, landingInProgress } from "./auto-navigation.svelte.ts";
 import { shouldBlockLeave } from "./leave-guard.ts";
 import {
   sameTarget,
@@ -131,6 +131,11 @@ export interface SheetControllerOptions {
    * シートのガードの `protectLeave` との論理和を、一度だけ `shouldBlockLeave` に通す。出荷のビルドでは効かない。
    */
   leave?: () => boolean;
+  /**
+   * シートの開閉に依らない、ページの進行中の操作と編集。真の間は、前面に戻ったときの着地（t541、3.4）で離れない。
+   * 開いているシートのガードは、制御が自分で読む。
+   */
+  working?: () => boolean;
 }
 
 export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
@@ -229,7 +234,15 @@ export class SheetController {
       if (event.persisted) this.#leaving = false;
     };
     addEventListener("pageshow", restored);
+    const release = keepPage(
+      () =>
+        options.working?.() === true ||
+        this.busy !== "idle" ||
+        this.#pendingBack !== undefined ||
+        (this.sheet !== null && this.#guard() !== null),
+    );
     onDestroy(() => {
+      release();
       removeEventListener("pageshow", restored);
       this.#destroyed = true;
       if (this.#pendingBack !== undefined) clearTimeout(this.#pendingBack.timer);

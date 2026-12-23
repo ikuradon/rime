@@ -10,7 +10,12 @@ import {
 import { confirmUrl } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 import { pageDocument, type SurfaceHead } from "./approval-diagnostics.ts";
-import { listenForSharedChanges, wakeApproval, watchSharedApprovals } from "./shared-navigation.ts";
+import {
+  listenForSharedChanges,
+  RETURN_WAIT_MS,
+  wakeApproval,
+  watchSharedApprovals,
+} from "./shared-navigation.ts";
 
 const account = "a".repeat(64);
 const device = "b".repeat(64);
@@ -131,21 +136,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("visible checks offer the earliest ready deadline without replacing an open confirmation", async () => {
+test("the return to the front offers the newest waiting request without replacing an open confirmation", async () => {
   const r = setup();
-  const early = row("f".repeat(64), 1100);
-  r.setRows([row(), early, { ...row("1".repeat(64), 1050), phase: "submitted" }]);
+  const newest = row("f".repeat(64), 2100);
+  r.setRows([row(), newest, { ...row("1".repeat(64), 1050), phase: "submitted" }]);
   r.doc.visibilityState = "hidden";
   const { stop } = r.start();
   await r.check();
   expect(r.list).not.toHaveBeenCalled();
   r.doc.visibilityState = "visible";
   r.doc.dispatchEvent(new Event("visibilitychange"));
-  await vi.advanceTimersByTimeAsync(0);
-  const url = confirmUrl(account, early.job, early.deadline);
-  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(url);
-  expect(r.banner).toHaveBeenLastCalledWith(2, url, { count: 2, job: early.job, fence: 1 });
-  expect(r.request).toHaveBeenCalledExactlyOnceWith("GET", `/v1/jobs/${early.job}/outcome`);
+  await vi.advanceTimersByTimeAsync(RETURN_WAIT_MS);
+  const url = confirmUrl(account, newest.job, newest.deadline);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(url, "return");
+  expect(r.banner).toHaveBeenLastCalledWith(2, url, { count: 2, job: newest.job, fence: 1 });
+  expect(r.request).toHaveBeenCalledWith("GET", `/v1/jobs/${newest.job}/outcome`);
   await r.check();
   expect(r.navigate).toHaveBeenCalledOnce();
   stop();
@@ -627,7 +632,7 @@ test("R1d-2 body: a read that started before the page was hidden is neither show
   r.setRows([row()]);
   r.doc.visibilityState = "visible";
   r.doc.dispatchEvent(new Event("visibilitychange"));
-  await vi.advanceTimersByTimeAsync(0);
+  await vi.advanceTimersByTimeAsync(RETURN_WAIT_MS);
   expect(r.navigate).toHaveBeenCalledOnce();
   expect(local.mock.calls.find(([event]) => event === "approval-found")?.[1]).toMatchObject({
     trigger: "visible",

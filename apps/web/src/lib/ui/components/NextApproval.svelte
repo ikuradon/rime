@@ -1,14 +1,5 @@
 <script module lang="ts">
-  /** The request a result page opened. Its form holds the decision buttons for a moment. */
-  let opened: string | undefined;
   export const NEXT_OPEN_MS = 3000;
-
-  /** True once for the form of a request that was opened from a result page. */
-  export function takeOpened(job: string): boolean {
-    if (opened !== job) return false;
-    opened = undefined;
-    return true;
-  }
 </script>
 
 <script lang="ts">
@@ -18,6 +9,7 @@
   import { untrack } from "svelte";
   import { listenForSharedChanges, nextApproval } from "../shared-navigation.ts";
   import { parseConfirmQuery } from "../confirm-contract.ts";
+  import { settleForm } from "../settle-form.ts";
   import type { Account } from "../account-flow.ts";
 
   let { account, job }: { account: Account; job: string } = $props();
@@ -26,7 +18,7 @@
 
   function move(url: string): void {
     const { search, searchParams } = new URL(url, location.origin);
-    opened = parseConfirmQuery(searchParams)?.jobId;
+    settleForm(parseConfirmQuery(searchParams)?.jobId);
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- resolve() したパスに、確認した検索語を足している
     void goto(`${resolve("/confirm")}${search}`, { replace: true });
   }
@@ -63,10 +55,20 @@
   $effect(() => {
     const url = next;
     if (url === undefined) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") move(url);
-    }, NEXT_OPEN_MS);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    // 前面に出ていた間だけを数える。戻った直後は、離れている間に知らせた依頼の着地（t541）が先。
+    const count = (): void => {
+      clearInterval(timer);
+      timer = setInterval(() => {
+        if (document.visibilityState === "visible") move(url);
+      }, NEXT_OPEN_MS);
+    };
+    count();
+    document.addEventListener("visibilitychange", count);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", count);
+    };
   });
 </script>
 
