@@ -1,8 +1,11 @@
 /* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions -- apps/web に Node の型がないビルド後の検査スクリプト */
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const out = new URL("../build/", import.meta.url).pathname;
+const out = resolve(
+  new URL("..", import.meta.url).pathname,
+  process.env.RIME_WEB_BUILD_DIR ?? "build",
+);
 const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
 const target = "/diagnostics?tap=1";
 const declarativeFallback = "probe-declarative-fallback";

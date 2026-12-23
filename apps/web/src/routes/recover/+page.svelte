@@ -7,6 +7,7 @@
   import { RecoveryChannel, recoveryNonce } from "../../lib/account/recovery-channel.ts";
   import { withRecoveryLock } from "../../lib/account/recovery-lock.ts";
   import {
+    apiOrigin,
     kitOrigin,
     loadKitWasm,
     recoveryError,
@@ -204,7 +205,7 @@
       recipient = await RecoveryBrowser.open(
         wasm,
         db,
-        webOrigin,
+        apiOrigin,
         true,
         undefined,
         AbortSignal.any([pageLifetime.signal, lifetime.signal]),
@@ -278,7 +279,7 @@
       recipient = await RecoveryBrowser.open(
         wasm,
         db,
-        webOrigin,
+        apiOrigin,
         peer !== undefined && !replacement,
         undefined,
         peer === undefined
@@ -330,7 +331,7 @@
       },
     });
     try {
-      const found = await recoveryFollowup(db, webOrigin);
+      const found = await recoveryFollowup(db, apiOrigin);
       if (!disposed && !busy) recovered = found !== undefined;
     } catch {
       // 復旧の再開は、この読み取りが無くても選べる。

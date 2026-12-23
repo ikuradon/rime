@@ -25,6 +25,7 @@ vi.mock("../lib/ui/runtime.ts", async (original) => ({
 vi.mock("../lib/account/recovery-runtime.ts", async (original) => ({
   ...(await original<typeof recoveryRuntime>()),
   webOrigin: location.origin,
+  apiOrigin: location.origin,
   kitOrigin: location.origin,
   loadKitWasm: () =>
     Promise.resolve({

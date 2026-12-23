@@ -39,6 +39,7 @@ import { createWorkerObserver } from "../lib/observability/worker.ts";
 import { jobProtocol } from "../lib/ui/runtime.ts";
 import { TAKE_OVER } from "../lib/ui/worker-update.ts";
 import { webOrigin } from "../lib/account/recovery-runtime.ts";
+import { apiEndpoint } from "../lib/api/api-origin.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
 import { SharedWorker } from "../lib/worker/shared-worker.ts";
 import { openSharedSession } from "../lib/worker/shared-session.ts";
@@ -197,7 +198,7 @@ export function start(): void {
     jobProtocol === 2
       ? new SharedWorker({
           db,
-          origin: self.location.origin.startsWith("http:") ? webOrigin : self.location.origin,
+          origin: apiEndpoint(self.location.origin, webOrigin).origin,
           now: () => clock.now(),
           locks: navigator.locks,
           notifier,

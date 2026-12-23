@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
   extract::{Request, State},
   http::{HeaderValue, Method, StatusCode, header},
@@ -5,8 +7,10 @@ use axum::{
   response::{IntoResponse as _, Response},
 };
 
-pub(super) async fn kit(
-  State(origin): State<HeaderValue>,
+/// Lets pages of the configured origins call `/v1`. An `Origin` is compared in full, and the answer names the
+/// configured value. Every other origin, `null` included, gets no permission.
+pub(super) async fn pages(
+  State(origins): State<Arc<[HeaderValue]>>,
   request: Request,
   next: Next,
 ) -> Response {
@@ -15,8 +19,11 @@ pub(super) async fn kit(
     return next.run(request).await;
   }
   let headers = request.headers();
-  let allowed_origin = headers.get(header::ORIGIN) == Some(&origin)
-    && headers.get_all(header::ORIGIN).iter().count() == 1;
+  let mut sent = headers.get_all(header::ORIGIN).iter();
+  let allowed_origin = match (sent.next(), sent.next()) {
+    (Some(origin), None) => origins.iter().find(|allowed| *allowed == origin).cloned(),
+    _ => None,
+  };
   if request.method() == Method::OPTIONS {
     let method = headers
       .get(header::ACCESS_CONTROL_REQUEST_METHOD)
@@ -34,7 +41,7 @@ pub(super) async fn kit(
           })
         })
       });
-    let mut response = if allowed_origin
+    let mut response = if let Some(origin) = allowed_origin
       && matches!(method, Some("GET" | "POST" | "PUT" | "DELETE"))
       && allowed_headers
     {
@@ -68,7 +75,7 @@ pub(super) async fn kit(
   let mut response = next.run(request).await;
   let headers = response.headers_mut();
   headers.append(header::VARY, HeaderValue::from_static("Origin"));
-  if allowed_origin {
+  if let Some(origin) = allowed_origin {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
   }
   response

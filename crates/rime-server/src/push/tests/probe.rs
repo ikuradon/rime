@@ -213,7 +213,7 @@ async fn probe_survives_restart_and_posts_only_the_selected_wire_shape() {
         "web_push": 8030,
         "notification": {
           "title": format!("Rime 試験通知 / v7 / {id}"),
-          "navigate": format!("{ORIGIN}/diagnostics?tap=1&variant=v7&probe={id}"),
+          "navigate": format!("https://app.rime.example/diagnostics?tap=1&variant=v7&probe={id}"),
           "mutable": true,
         },
         "mutable": true,

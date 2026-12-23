@@ -5,7 +5,7 @@ import { ApiFailure } from "../api/index.ts";
 import type { RepairPublished } from "../sync/repair-publish.ts";
 import { Connection } from "../storage/index.ts";
 import { RecoveryBrowser } from "./recovery.ts";
-import { loadKitWasm, webOrigin } from "./recovery-runtime.ts";
+import { apiOrigin, loadKitWasm } from "./recovery-runtime.ts";
 
 /** H+1 を保存できたら true。まだ確かめられない（H+1 が無い、503・通信の途絶）なら false。 */
 export async function recheckRepair(
@@ -17,7 +17,7 @@ export async function recheckRepair(
   let recipient: RecoveryBrowser | undefined;
   try {
     const wasm = await loadKitWasm();
-    recipient = await RecoveryBrowser.open(wasm, db, webOrigin, false, undefined, signal);
+    recipient = await RecoveryBrowser.open(wasm, db, apiOrigin, false, undefined, signal);
     return (await recipient.resumeRepair(published)) === "saved";
   } catch (cause) {
     if (cause instanceof ApiFailure && (cause.code === "unavailable" || cause.code === "network"))

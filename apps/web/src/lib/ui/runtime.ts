@@ -1,7 +1,7 @@
 import { jobProtocol } from "../api/protocol.ts";
 import type { AccountWasm, DeviceKey } from "../account/index.ts";
 import { webOrigin } from "../account/recovery-runtime.ts";
-import { ApiClient } from "../api/index.ts";
+import { ApiClient, apiEndpoint } from "../api/index.ts";
 import type { SignerWasm } from "../signer/index.ts";
 import { Connection } from "../storage/index.ts";
 import type { SyncWasm } from "../sync/index.ts";
@@ -14,7 +14,7 @@ export { jobProtocol };
 export interface Runtime {
   wasm: AppWasm;
   db: Connection;
-  /** この WebApp のオリジン。API も同じオリジンから配る（専用オリジン、設計書 1 章）。 */
+  /** API の origin。署名と保存の見出しに使う。ページの origin とは限らない（設計書 1 章）。 */
   origin: string;
   /** 開発用: 署名するオリジンと実際の送信先が違うとき（http の localhost から https の公開オリジンへ）。 */
   requestOrigin?: string;
@@ -23,7 +23,7 @@ export interface Runtime {
   protocol?: 1 | 2;
 }
 
-/** 端末鍵で署名する API クライアント。本番では署名するオリジンと送信先は同じ。 */
+/** 端末鍵で署名する API クライアント。本番では署名する origin と送信先は同じ。 */
 export function apiFor(rt: Runtime, key?: DeviceKey): ApiClient {
   return new ApiClient(
     rt.origin,
@@ -59,14 +59,10 @@ let shared: Runtime | undefined;
 /** 画面ごとに一つだけ開く。IndexedDB の接続は閉じずに使い回す。 */
 export async function runtime(onBlocked?: () => void): Promise<Runtime> {
   const wasm = await loadWasm();
-  const here = globalThis.location.origin;
-  // 開発サーバー（http://localhost）だけは、ビルド時に決めた公開オリジンで署名し、here に送る。
-  const dev = here.startsWith("http:") && here !== webOrigin;
   shared ??= {
     wasm,
     db: new Connection(onBlocked === undefined ? {} : { onBlocked }),
-    origin: dev ? webOrigin : here,
-    ...(dev ? { requestOrigin: here } : {}),
+    ...apiEndpoint(globalThis.location.origin, webOrigin),
   };
   return shared;
 }

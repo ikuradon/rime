@@ -3,12 +3,20 @@ import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { recoveryOrigins } from "./src/lib/account/recovery-origin.ts";
 import { validateJobProtocol } from "./src/lib/api/protocol-build.ts";
-import { connectSrc, observabilityBuild } from "./src/lib/observability/build-config.ts";
+import {
+  connectSrc,
+  observabilityBuild,
+  type Origin,
+} from "./src/lib/observability/build-config.ts";
 
-const { webOrigin, kitOrigin } = recoveryOrigins(
+const { webOrigin, kitOrigin, apiOrigin } = recoveryOrigins(
   process.env["PUBLIC_RIME_WEB_ORIGIN"],
   process.env["PUBLIC_RIME_KIT_ORIGIN"],
+  process.env["PUBLIC_RIME_API_ORIGIN"],
 );
+// The canonical origin above is a CSP host source. SvelteKit models a finite hostname grammar.
+// oxlint-disable-next-line typescript/no-unsafe-type-assertion
+const apiSource = apiOrigin as Origin | null;
 
 // 開発・検証用の観測（Sentry）。`PUBLIC_RIME_OBS_BUILD=1` のときだけ SDK をバンドルに入れ、
 // そのときだけ DSN の origin を connect-src に足す。既定（フラグなし）はどちらも変わらない。
@@ -50,8 +58,8 @@ const directives: Directives = {
   "default-src": ["none"],
   "script-src": ["self", "wasm-unsafe-eval"],
   "style-src": ["self"],
-  // API は同じオリジン。Relay への接続は SW・サーバが行い、画面は行わない。
-  "connect-src": connectSrc(observability),
+  // API は同じオリジンか、ビルドで分けた API の origin。Relay への接続はサーバが行い、アプリは行わない。
+  "connect-src": connectSrc(observability, apiSource),
   "img-src": ["self", "data:"],
   "manifest-src": ["self"],
   "worker-src": ["self"],
@@ -88,6 +96,7 @@ export default defineConfig(({ command }) => ({
   define: {
     RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
     RIME_KIT_ORIGIN: JSON.stringify(kitOrigin),
+    RIME_API_ORIGIN: JSON.stringify(apiOrigin),
     RIME_BUILD_ID: JSON.stringify(buildId),
     RIME_OBS_BUILD: JSON.stringify(observability.enabled),
     RIME_OBS_DSN: JSON.stringify(observability.dsn),
@@ -102,7 +111,7 @@ export default defineConfig(({ command }) => ({
   server: {
     port: 5173,
     strictPort: true,
-    // rime-server owns the kit's CORS allowlist, even through the dev proxy.
+    // rime-server owns the CORS allowlist, even through the dev proxy.
     cors: false,
     // 開発サーバーが rime-wasm の生成物（.wasm）を配れるようにする。
     fs: { allow: ["../../crates/rime-wasm/pkg"] },
