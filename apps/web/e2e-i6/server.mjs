@@ -186,9 +186,9 @@ export async function startServer(protocol, separate = false) {
       },
       response() {},
     };
-    const serve = async (port, root, observe, to = upstream) => {
+    const serve = async (at, root, observe, to = upstream) => {
       const server = keep(
-        serveRimeOrigin({ listen: `${host}:${port}`, upstream: to, root }, observe),
+        serveRimeOrigin({ listen: `${host}:${at}`, upstream: to, root }, observe),
       );
       await once(server, "listening");
     };
