@@ -6,9 +6,9 @@
  * looks healthy. A tiny readwrite of a dedicated key (in the main database's diagnostics store, not the ring) tells
  * the page before it offers buttons that cannot save.
  *
- * The probe settles on the interactive bound (`settleOnStall`, 2 s). A stalled probe is still asked to abort, and its
- * late outcome is reported through `settled` (the stall time of the device check). Outside the sync-rules validation
- * closure.
+ * The probe settles on the interactive bound (`settleOnStall`, 2 s). Its transaction ends then too, or goes on waiting
+ * until the caller's `until` fires: a waiting one runs as soon as the holder releases. Its own outcome is reported
+ * through `settled`. Outside the sync-rules validation closure.
  */
 import type { Connection } from "./connection.ts";
 import { write } from "./db.ts";
@@ -24,7 +24,8 @@ export interface MainDbProbe {
   settled: Promise<{ result: "ok" | "failed"; durationMs: number }>;
 }
 
-export async function probeMainDatabase(db: Connection): Promise<MainDbProbe> {
+/** `until` ends the transaction instead of the 2 s bound. The caller must fire it: a stuck connection goes with it. */
+export async function probeMainDatabase(db: Connection, until?: AbortSignal): Promise<MainDbProbe> {
   const started = Date.now();
   const elapsed = (): number => Math.max(0, Date.now() - started);
   const underlying = Promise.withResolvers<void>();
@@ -42,7 +43,7 @@ export async function probeMainDatabase(db: Connection): Promise<MainDbProbe> {
           (tx) => {
             tx.objectStore(STORES.workerDiagnostics).put(started, MAIN_DB_PROBE_KEY);
           },
-          signal,
+          until ?? signal,
         );
       })();
       work.then(underlying.resolve, underlying.reject);
@@ -50,7 +51,7 @@ export async function probeMainDatabase(db: Connection): Promise<MainDbProbe> {
     });
     return { result: "ok", durationMs: elapsed(), settled };
   } catch (error) {
-    // A timeout leaves the transaction running: `settled` follows it.
+    // After a timeout the transaction may still be waiting or committing: `settled` follows it.
     return {
       result: isStorageStalled(error) ? "timeout" : "failed",
       durationMs: elapsed(),

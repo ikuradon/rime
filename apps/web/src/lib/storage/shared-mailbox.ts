@@ -16,6 +16,7 @@ import { jobDevice, jobSignal, sameJob, type JobWriter } from "./job-writer.ts";
 const storeName = STORES.approvalMailbox;
 const prefix = "shared";
 const intentOnly = Symbol("notification cleanup only");
+const alreadyStored = Symbol("the same choice is stored");
 export const SHARED_APPROVAL_CHANNEL = "rime-shared-approval";
 
 export interface SharedApprovalRow {
@@ -121,6 +122,10 @@ function selectionFrom(value: unknown): SharedSelection | undefined {
       ...(value["peerWarningAccepted"] === true ? { peerWarningAccepted: true } : {}),
     };
   return undefined;
+}
+
+function sameSelection(left: SharedSelection | undefined, right: SharedSelection): boolean {
+  return JSON.stringify(left) === JSON.stringify(selectionFrom(right));
 }
 
 /** Diagnostics only (R1d-2): a missing or failing callback never changes what is saved. */
@@ -309,6 +314,10 @@ export class SharedMailbox {
     );
   }
 
+  /**
+   * True once `selection` is the stored choice of this form: saved now, or already there (t544: an earlier press whose
+   * save had an unknown end). False when the form is no longer current or another choice was saved.
+   */
   async submit(
     form: SharedApprovalRow,
     selection: SharedSelection,
@@ -327,7 +336,8 @@ export class SharedMailbox {
       form,
       (old) => {
         if (
-          old?.phase !== "ready" ||
+          old === undefined ||
+          old.phase === "accepted" ||
           old.revision !== form.revision ||
           old.origin !== form.origin ||
           old.fence !== form.fence ||
@@ -336,6 +346,8 @@ export class SharedMailbox {
           !validSelection(old.display, selection)
         )
           return false;
+        if (old.phase === "submitted")
+          return sameSelection(old.selection, selection) ? alreadyStored : false;
         return { ...old, phase: "submitted", selection };
       },
       signal,
@@ -347,12 +359,14 @@ export class SharedMailbox {
     ids: Pick<SharedApprovalRow, "account" | "device" | "job">,
     change: (
       old: SharedApprovalRow | undefined,
-    ) => SharedApprovalRow | undefined | false | typeof intentOnly,
+    ) => SharedApprovalRow | undefined | false | typeof intentOnly | typeof alreadyStored,
     signal?: AbortSignal,
     ref?: CurrentDeviceRef,
     writer?: JobWriter,
     cleanup?: { fence: number | undefined },
   ): Promise<boolean> {
+    /** The row an earlier run asked for. That run may have been stored although the browser said it was not. */
+    let asked: { row: string | undefined } | undefined;
     return write(
       this.db,
       "approval-with-revocation-check",
@@ -362,10 +376,20 @@ export class SharedMailbox {
         const id = key(ids);
         const update = () => {
           onSuccess<unknown>(store.get(id), (value) => {
-            const next = change(rowFrom(value));
+            const old = rowFrom(value);
+            if (asked !== undefined && JSON.stringify(old) === asked.row) {
+              done(true);
+              return;
+            }
+            const next = change(old);
             if (next === false) return;
+            if (next === alreadyStored) {
+              done(true);
+              return;
+            }
             if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence, ref);
             if (next === intentOnly) return;
+            asked = { row: JSON.stringify(rowFrom(next)) };
             if (next === undefined) store.delete(id);
             else store.put(next, id);
             done(true);

@@ -2985,33 +2985,41 @@ describe("B1: SW event lifetime and the job lock (t442 options 2 and 6)", () => 
     await holder;
   });
 
-  test("a fence release that never settles is waited for at most 2.5 s, and the job's failure still counts", async () => {
-    const r = await rig();
-    const diagnostic = vi.fn<Diagnostic>();
-    const { scopes } = eventRig();
-    let stall: ReturnType<typeof stallTransactions> | undefined;
-    r.inspect.mockImplementation(() => {
-      // From here on every readwrite (the fence release included) never settles, as behind a frozen holder.
-      stall = stallTransactions("never");
-      return Promise.reject(new Error("outcome failed"));
-    });
-    const sw = r.make(undefined, undefined, diagnostic, undefined, { adopt: scopes.adopt });
-    try {
-      const started = Date.now();
-      const settled = await Promise.race([
-        sw.resume(account, job).then(() => true),
-        sleep(5_000).then(() => false),
-      ]);
-      expect(settled).toBe(true);
-      expect(Date.now() - started).toBeLessThan(4_000);
-      const events = diagnostic.mock.calls.map(([event]) => event);
-      expect(events).toContain("job-release-pending");
-      expect(events).toContain("job-failed");
-      expect(scopes.outstanding()).toBe(1);
-    } finally {
-      stall?.restore();
-    }
-  }, 10_000);
+  test.each([
+    ["never", false],
+    ["committing", true],
+  ] as const)(
+    "a fence release that never settles by itself (%s) is waited for at most 2.5 s, and the job's failure still counts",
+    async (kind, kept) => {
+      const r = await rig();
+      const diagnostic = vi.fn<Diagnostic>();
+      const { scopes } = eventRig();
+      let stall: ReturnType<typeof stallTransactions> | undefined;
+      r.inspect.mockImplementation(() => {
+        // From here on every readwrite (the fence release included) never settles, as behind a frozen holder.
+        stall = stallTransactions(kind);
+        return Promise.reject(new Error("outcome failed"));
+      });
+      const sw = r.make(undefined, undefined, diagnostic, undefined, { adopt: scopes.adopt });
+      try {
+        const started = Date.now();
+        const settled = await Promise.race([
+          sw.resume(account, job).then(() => true),
+          sleep(5_000).then(() => false),
+        ]);
+        expect(settled).toBe(true);
+        expect(Date.now() - started).toBeLessThan(4_000);
+        const events = diagnostic.mock.calls.map(([event]) => event);
+        // Its own 2 s end it, unless its commit is on the way: then the event keeps it.
+        expect(events.includes("job-release-pending")).toBe(kept);
+        expect(events).toContain("job-failed");
+        expect(scopes.outstanding()).toBe(kept ? 1 : 0);
+      } finally {
+        stall?.restore();
+      }
+    },
+    10_000,
+  );
 });
 
 function sleep(ms: number): Promise<void> {

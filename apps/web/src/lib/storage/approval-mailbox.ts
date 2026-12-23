@@ -249,10 +249,11 @@ export class ApprovalMailbox {
         request,
         undefined,
         (mail, save) => {
+          // t544: a run that follows one with an unknown end may find a decision on this very ask. It stands.
+          if (JSON.stringify(mail.reply) !== JSON.stringify(reply)) delete mail.decision;
           mail.expiresAt = Date.now() + KEEP_MS;
           mail.reply = reply;
           mail.answered = mail.requested;
-          delete mail.decision;
           delete mail.acceptedPending;
           save();
         },
