@@ -2761,7 +2761,7 @@ function refusingRulesWrite(rules: string): ApiClient {
 test.each([
   {
     rules: "ab".repeat(32),
-    message: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+    message: "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。",
     code: "protocol_mismatch",
   },
   { rules: currentSyncRules().rules_id, message: undefined, code: "conflict" },
@@ -2800,7 +2800,7 @@ test("the SW shows the update when resuming a submitted approval against newer r
     expect((await r.mailbox.read(row))?.phase).toBe("submitted");
     expect(r.run).not.toHaveBeenCalled();
     expect(r.show.mock.calls[0]?.[0].options).toMatchObject({
-      body: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+      body: "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。",
       renotify: false,
     });
   } finally {

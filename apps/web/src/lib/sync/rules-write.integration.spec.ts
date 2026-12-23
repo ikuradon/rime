@@ -20,7 +20,8 @@ import {
 import { publishMembership } from "./membership.ts";
 import { wasmForSync } from "./signed-record-support.ts";
 
-const update = "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。";
+const update =
+  "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。";
 const conflict = "ほかの操作と重なりました。一覧を更新して、もう一度試してください。";
 const nextRules = "ab".repeat(32);
 

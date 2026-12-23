@@ -53,6 +53,10 @@ for page in web-separate kit-separate; do
   fi
 done
 build_products default "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
+export RIME_C3_PREVIOUS_WEB="$RIME_WEB_BUILD_DIR-previous"
+export RIME_C3_PREVIOUS_SERVER="$PWD/target/i6-c3/rime-server-previous"
+node scripts/c3-previous-rules.mjs "$RIME_WEB_BUILD_DIR" "$RIME_C3_PREVIOUS_WEB" \
+  "$CARGO_TARGET_DIR/debug/rime-server" "$RIME_C3_PREVIOUS_SERVER"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"
 export RIME_C3_TLS

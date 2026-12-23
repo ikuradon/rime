@@ -10,7 +10,7 @@ import type { PermissionLog } from "../sync/index.ts";
 import type { Pairing, PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
-import { isRecord, protocolMismatchMessage, SyncRulesMismatch } from "../api/error.ts";
+import { isRecord, SyncRulesMismatch } from "../api/error.ts";
 import { clientUrl } from "../ui/client-link.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
@@ -27,6 +27,8 @@ import {
   jobNotice,
   jobTag,
   type KnownJob,
+  NEW_VERSION_TAG,
+  newVersionNotice,
   NOTICE_SHARED_JOB,
   type NoticeSpec,
   UPDATE_TAG,
@@ -58,6 +60,8 @@ const PUSH_NOTICE_DEADLINE_MS = PUSH_NOTICE_BUDGET_MS + 1_000;
 const FALLBACK_QUEUE_MS = 350;
 const COMMON_ATTEMPT_MS = 200;
 const COMMON_ATTEMPTS = 3;
+/** Reading the mark, the display and writing the mark. The push shows its neutral notice after that. */
+const NEW_VERSION_MS = 2 * NOTIFICATION_STORAGE_MS + COMMON_ATTEMPT_MS;
 const commonDisplaySuperseded = new Error("common_display_superseded");
 /** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
 const TURN_MS = 5_000;
@@ -903,7 +907,7 @@ export class SharedWorker {
         const mismatch = error instanceof SyncRulesMismatch;
         this.options.diagnostic?.(mismatch ? "rules-mismatch" : "job-failed", job);
         this.options.report?.("approval.job", error);
-        if (mismatch) await this.showRulesUpdate(job, delivery);
+        if (mismatch) await this.showNewVersion(account, job, delivery);
       }
     }
   }
@@ -953,20 +957,26 @@ export class SharedWorker {
     return true;
   }
 
-  private async showRulesUpdate(job: string, delivery?: Delivery): Promise<void> {
-    const spec = updateNotice();
-    spec.options.body = protocolMismatchMessage;
-    spec.options.tag = "rime-rules-update";
-    spec.options.renotify = false;
-    spec.options.silent = true;
-    const shown = await this.within(
-      this.show(spec, job, "general", crypto.randomUUID(), {
+  /**
+   * The server follows newer rules, so this version can sign nothing until the user opens Rime (t533). That is said
+   * once: every later push of this version shows the neutral notice, without a sound, which the next one replaces.
+   */
+  private async showNewVersion(account: string, job: string, delivery?: Delivery): Promise<void> {
+    const { notifier } = this.options;
+    const told = this.present(NEW_VERSION_TAG, async () => {
+      // An unreadable mark means that the text is shown again, never that it is left out.
+      if ((await this.withNotificationCache(() => notifier.toldNewVersion())) === true) return;
+      const shown = await this.show(newVersionNotice(), job, "general", crypto.randomUUID(), {
         ...(delivery === undefined ? {} : { attempt: delivery.instance }),
-        reason: "update",
-      }),
-      COMMON_ATTEMPT_MS,
-    );
-    if (shown === true && delivery !== undefined) delivery.shown ??= "quiet";
+        reason: "new-version",
+      });
+      if (!shown) return;
+      if (delivery !== undefined) delivery.shown ??= "quiet";
+      await this.withNotificationCache(() => notifier.markNewVersionTold());
+    });
+    await this.within(told, NEW_VERSION_MS);
+    if (delivery !== undefined && delivery.shown === undefined)
+      await this.showCommon(account, job, delivery, true);
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- one verified outcome governs the projection and claim

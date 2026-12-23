@@ -31,6 +31,70 @@ function wakeDuringSwap(page) {
   });
 }
 
+/** The instances of the notices with this text that the device shows, without those in `earlier`. */
+async function notices(phone, text, earlier = []) {
+  const worker = phone.context.serviceWorkers().at(-1);
+  const shown = await worker.evaluate(async () =>
+    (await globalThis.registration.getNotifications()).map(({ body, data }) => ({
+      body,
+      instance: data.instance,
+    })),
+  );
+  return shown
+    .filter(({ body, instance }) => body === text && !earlier.includes(instance))
+    .map(({ instance }) => instance);
+}
+
+/**
+ * The first API 2 release: the one before the current sync rules (scripts/c3-previous-rules.mjs). Every stage before
+ * `newRules` serves it. With two releases a phone could swap its worker twice, and lose the push that meets the swap.
+ */
+const PREVIOUS_SERVER = process.env["RIME_C3_PREVIOUS_SERVER"];
+const PREVIOUS_WEB = process.env["RIME_C3_PREVIOUS_WEB"];
+const NEW_VERSION = "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
+const NEUTRAL = "要求を受け取りました。開くと状況を確認できます";
+
+/** t533: the server has newer sync rules than both installed apps, as after a deployment. Rime is closed on both. */
+async function newRules({ server, client, first, second, publicKey }) {
+  // Not a page of this origin: its navigation would fetch the new worker by itself.
+  await Promise.all([first, second].map(({ phone }) => phone.page.goto("about:blank")));
+  await server.restart("default");
+  await server.serveBuilds("default");
+  await client.reconnect();
+  // The server refuses the first phone's write. Once opened, that phone writes under the new rules.
+  await toldOnce({ server, client, ...first, label: "C3 new rules", publicKey });
+  // So the second one already fails when it reads the log.
+  await toldOnce({ server, client, ...second, label: "C3 newer record", publicKey });
+}
+
+/** One request to a closed phone: the new version is told once, and opening Rime signs what waits. */
+async function toldOnce({ server, client, phone, owner, label, publicKey }) {
+  const installed = phone.version();
+  const { request, job } = await requestSignature(server, client, label);
+
+  // Requests before the deployment can have left the same neutral text.
+  const earlier = await notices(phone, NEUTRAL);
+  const neutral = () => notices(phone, NEUTRAL, earlier);
+
+  await phone.deliver(job);
+  await expect.poll(() => notices(phone, NEW_VERSION), { message: label }).toHaveLength(1);
+  const told = await notices(phone, NEW_VERSION);
+  // The server asks again every 15 s while the request waits. Each answer has to be there before the next push:
+  // two pushes of one request at the same moment are not what a phone gets.
+  await phone.deliver(job);
+  await expect.poll(neutral).toHaveLength(1);
+  const [shown] = await neutral();
+  await phone.deliver(job);
+  await expect.poll(neutral).toEqual([expect.not.stringContaining(shown)]);
+  expect(await notices(phone, NEW_VERSION)).toEqual(told);
+  expect(phone.version()).toBe(installed);
+  expect(server.latest(client.key).signed).toBe(0);
+
+  await phone.ready(owner, installed);
+  await phone.deliver(job);
+  await verifySignature(server, client, request, publicKey, owner);
+}
+
 test.describe("cutover", () => {
   test.use({ protocol: "legacy" });
 
@@ -74,14 +138,15 @@ async function migration({ world }) {
     await mismatch.page.goto(webOrigin);
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
     await server.restart("legacy");
-    await server.serveBuilds("default");
+    await server.serveBuilds("default", PREVIOUS_WEB);
     await protocolRefusal(server, 2);
     await mismatch.page.reload();
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
   });
 
   await stage("update both profiles, keep A and B, and verify the existing client", async () => {
-    await server.restart("default");
+    await server.restart("default", PREVIOUS_SERVER);
+    await server.serveBuilds("default", PREVIOUS_WEB);
     await Promise.all([wakeDuringSwap(first.page), wakeDuringSwap(second.page)]);
     await Promise.all([first.ready(owner.key, versions[0]), second.ready(paired.key, versions[1])]);
     await client.reconnect();
@@ -103,6 +168,16 @@ async function migration({ world }) {
     expect(replayed.signed).toBe(0);
     expect(client.count(legacy.request.id)).toBe(1);
   });
+
+  await stage("new sync rules: one notice, and opening Rime signs the waiting request", () =>
+    newRules({
+      server,
+      client,
+      first: { phone: first, owner: owner.key },
+      second: { phone: second, owner: paired.key },
+      publicKey,
+    }),
+  );
 
   await stage("open the existing file in the updated kit and confirm self-revocation", async () => {
     const restored = await world.newDevice();

@@ -1,4 +1,5 @@
 // oxlint-disable eslint/max-lines -- scoped reservations and cleanup share a single Cache
+import { currentSyncRules } from "@rime/api-types";
 import { noticeKind } from "./notification-diagnostics.ts";
 import type { DiagnosticFields } from "./diagnostics.ts";
 import { isRecord } from "../api/error.ts";
@@ -8,6 +9,8 @@ export const CLEANUP_NOTIFICATIONS = "rime.cleanup-notifications";
 const CACHE = "rime-notification-cleanup";
 const KEEP_UNDISPLAYED_MS = 120_000;
 const KEEP_JOB_SNAPSHOT_MS = 48 * 60 * 60 * 1000;
+/** The new version is announced again when a phone still runs the old one after this time. */
+const KEEP_TOLD_MS = 30 * 24 * 60 * 60 * 1000;
 // WebKit の本番の最短表示時間は 30 秒。表示要求とブラウザ内部の作成時刻の差も見込む。
 const MINIMUM_AGE_MS = 31_000;
 const JOB_TAG = /^(rime-job:[0-9a-f]{64}:[0-9a-f]{64})(?::temporary)?$/u;
@@ -29,6 +32,7 @@ export type NoticeReason =
   | "approval"
   | "automatic"
   | "update"
+  | "new-version"
   | "common"
   | "storage-unavailable"
   | "prior-pending"
@@ -85,6 +89,11 @@ export function notificationStamp(notification: Displayed) {
         ? data.approvalFence
         : undefined,
     automatic: "automatic" in data && data.automatic === true,
+    /** The notice of a new version stays until a worker with other rules runs: then the user has opened Rime. */
+    outdated:
+      "rules" in data &&
+      typeof data.rules === "string" &&
+      data.rules !== currentSyncRules().rules_id,
     approvalReplacement: "approvalReplacement" in data && data.approvalReplacement === true,
     temporary:
       "reason" in data &&
@@ -96,6 +105,11 @@ export function notificationStamp(notification: Displayed) {
         data.reason === "prior-pending" ||
         data.reason === "no-slot"),
   };
+}
+
+function passing(notice: Displayed): boolean {
+  const stamp = notificationStamp(notice);
+  return stamp?.temporary === true || stamp?.outdated === true;
 }
 
 /** 片付ける通知の個体を記録する。次の push や画面の表示で、十分古い個体だけを閉じる。 */
@@ -492,7 +506,7 @@ export class NotificationCleanup {
     if (!exists && !this.scheduleCleanup) return;
     const listed = await this.lookup();
     if (listed === null) return;
-    if (!exists && !listed.some((notice) => notificationStamp(notice)?.temporary === true)) return;
+    if (!exists && !listed.some((notice) => passing(notice))) return;
     const cache = await this.storage.open(CACHE);
     const pending = await cache.keys();
     const now = Date.now();
@@ -506,7 +520,7 @@ export class NotificationCleanup {
         displayed.add(key);
         const marker = await cache.match(key);
         if (
-          entry.temporary &&
+          passing(notification) &&
           (marker === undefined || Number(marker.headers.get("x-rime-keep-until")) <= now)
         ) {
           // Its mark is gone because Rime did not run for a while. Waiting again would keep it until an app stays
@@ -549,6 +563,22 @@ export class NotificationCleanup {
     if (account !== undefined && Number.isFinite(through))
       await this.closeAccountNotices(decodeURIComponent(account), through, listed, false);
     await cache.delete(url);
+  }
+
+  /** Whether this version has already told the user that opening Rime ends the update. */
+  async toldNewVersion(): Promise<boolean> {
+    const mark = await (await this.storage.open(CACHE)).match(this.toldKey());
+    return Number(mark?.headers.get("x-rime-keep-until")) > Date.now();
+  }
+
+  async markNewVersionTold(): Promise<void> {
+    const cache = await this.storage.open(CACHE);
+    const headers = { "x-rime-keep-until": String(Date.now() + KEEP_TOLD_MS) };
+    await cache.put(this.toldKey(), new Response(null, { headers }));
+  }
+
+  private toldKey(): string {
+    return `${this.jobKey("")}told/${currentSyncRules().rules_id}`;
   }
 
   private revocationPrefix(): string {

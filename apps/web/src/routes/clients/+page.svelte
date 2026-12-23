@@ -4,7 +4,7 @@
   import { SvelteMap } from "svelte/reactivity";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
-  import { openPermissionLog } from "../../lib/sync/index.ts";
+  import { namingNewerRules, openPermissionLog } from "../../lib/sync/index.ts";
   import { isDecryption } from "../../lib/sync/shared-wire.ts";
   import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
   import { ClientDeferred } from "../../lib/ui/client-settings.ts";
@@ -217,16 +217,19 @@
     const log =
       account.rt?.wasm === undefined
         ? account.log
-        : openPermissionLog({
-            wasm: account.rt.wasm,
-            accountId: account.accountId,
-            key: account.key,
-            db: account.rt.db,
-            anchor: account.identity.anchor,
-            signerKey: account.identity.signer.groupKey,
+        : namingNewerRules(
+            openPermissionLog({
+              wasm: account.rt.wasm,
+              accountId: account.accountId,
+              key: account.key,
+              db: account.rt.db,
+              anchor: account.identity.anchor,
+              signerKey: account.identity.signer.groupKey,
+              api,
+              current: account.current,
+            }),
             api,
-            current: account.current,
-          });
+          );
     return withClientResumes({
       api,
       log,
