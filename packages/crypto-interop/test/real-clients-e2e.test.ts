@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import NDK, {
   NDKEvent,
   NDKNip46Signer,
+  type NDKRelay,
   NDKUser,
   normalizeRelayUrl as ndkRelayUrl,
 } from "@nostr-dev-kit/ndk";
@@ -399,6 +400,48 @@ describe.skipIf(!e2eEnabled)("real client libraries on default settings", () => 
     },
     60_000,
   );
+
+  test("NDK: an app that was idle for two minutes still gets its answers", async () => {
+    const uri = await page.createBunkerUri(expandTemplate("broad", null));
+    const seen: { relay?: NDKRelay } = {};
+    const checked = Promise.withResolvers<void>();
+    const ndk = new NDK({
+      netDebug(message, relay, direction) {
+        seen.relay = relay;
+        // NDK ends its question once it has decided whether the relay is alive.
+        if (direction === "send" && message.startsWith('["CLOSE","probe-')) checked.resolve();
+      },
+    });
+    const signer = NDKNip46Signer.bunker(ndk, uri);
+    await answered("bunker login", signer.blockUntilReady());
+    const session = ndkSession(signer, ndk);
+    try {
+      // The only change to NDK: its limit of two minutes without a message becomes a moment.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- private in NDK's types
+      const idle = seen.relay?.connectivity["keepalive"] as {
+        timeout: number;
+        recordActivity(): void;
+      };
+      expect(idle.timeout).toBe(120_000);
+      idle.timeout = 200;
+      idle.recordActivity();
+      await answered("NDK's question to an idle relay", checked.promise);
+      idle.timeout = 120_000;
+      idle.recordActivity();
+
+      const draft = {
+        kind: 1,
+        created_at: Math.floor(Date.now() / 1000),
+        content: "after a pause",
+        tags: [],
+      };
+      const event = await answered("sign_event after a pause", session.sign(draft));
+      expect(verifyEvent({ ...event })).toBe(true);
+      expect(event).toMatchObject({ ...draft, pubkey: userKey });
+    } finally {
+      await session.close();
+    }
+  }, 60_000);
 
   test.each(libraries)(
     "$name: nostrconnect over an outside relay, then signing and DMs",

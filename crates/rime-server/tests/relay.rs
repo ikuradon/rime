@@ -6,14 +6,19 @@ use axum::{Router, body::Body, http::Request};
 use futures_util::SinkExt as _;
 use nostr_sdk::prelude::{
   Event, EventBuilder, EventSendStatus, Filter, FinalizeEvent, Keys, Kind, Relay, RelayMessage,
-  RelayNotification, RelayUrl, StreamExt, Tag, Timestamp,
+  RelayNotification, RelayUrl, StreamExt, SubscriptionId, Tag, Timestamp,
 };
 use rime_server::{
   relay::{RelayConfig, RelayPolicy},
   router_with_relay,
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{
+  net::{TcpListener, TcpStream},
+  sync::mpsc,
+  task::JoinHandle,
+  time::timeout,
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tower::ServiceExt as _;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -198,6 +203,84 @@ async fn both_spellings_of_the_relay_path_serve_websocket_info_and_preflight() {
       assert_eq!(response.headers()["access-control-allow-origin"], "*");
     }
   }
+  server.abort();
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn next_text(socket: &mut Socket) -> String {
+  let message = timeout(DEADLINE, socket.next()).await.unwrap();
+  message.unwrap().unwrap().into_text().unwrap().to_string()
+}
+
+/// Sends the text of a filter as it is, and returns the relay's answer.
+async fn ask(socket: &mut Socket, id: &str, filter: &str) -> String {
+  let text = format!(r#"["REQ","{id}",{filter}]"#);
+  socket.send(Message::text(text)).await.unwrap();
+  next_text(socket).await
+}
+
+/// NDK asks a relay for kind 99999 after two idle minutes. On any answer but EOSE, EVENT or NOTICE
+/// it drops the connection, and does not subscribe again on the next one.
+#[tokio::test]
+async fn kinds_no_event_can_have_are_valid_and_match_nothing() {
+  let (url, server) = start(rime_server::router()).await;
+  let (mut socket, _) = tokio_tungstenite::connect_async(url.to_string())
+    .await
+    .unwrap();
+  for (filter, reply) in [
+    (r#"{"kinds":[99999],"limit":0}"#, r#"["EOSE","probe"]"#),
+    (r#"{"kinds":[9007199254740991]}"#, r#"["EOSE","probe"]"#),
+    (
+      r#"{"kinds":[9007199254740992]}"#,
+      r#"["CLOSED","probe","invalid: malformed NIP-01 filter"]"#,
+    ),
+    (
+      r#"{"kinds":[-1]}"#,
+      r#"["CLOSED","probe","invalid: malformed NIP-01 filter"]"#,
+    ),
+    (
+      r#"{"kinds":[99999.5]}"#,
+      r#"["CLOSED","probe","invalid: malformed NIP-01 filter"]"#,
+    ),
+    (
+      r#"{"kinds":["99999"]}"#,
+      r#"["CLOSED","probe","invalid: malformed NIP-01 filter"]"#,
+    ),
+    // The subscription that stays open while the event below is published.
+    (r#"{"kinds":[99999],"limit":0}"#, r#"["EOSE","probe"]"#),
+  ] {
+    assert_eq!(ask(&mut socket, "probe", filter).await, reply, "{filter}");
+  }
+  assert_eq!(
+    ask(&mut socket, "both", r#"{"kinds":[99999,24133]}"#).await,
+    r#"["EOSE","both"]"#
+  );
+
+  let event = request(
+    &Keys::generate(),
+    &Keys::generate(),
+    Timestamp::now(),
+    "live",
+  );
+  let publisher = connect(url).await;
+  publisher
+    .send_event(&event)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  // One delivery lists every subscription it matched, so a copy for "probe" would come before the
+  // EOSE of the next REQ.
+  assert_eq!(
+    RelayMessage::from_json(next_text(&mut socket).await).unwrap(),
+    RelayMessage::event(SubscriptionId::new("both"), event)
+  );
+  assert_eq!(
+    ask(&mut socket, "both", r#"{"kinds":[1]}"#).await,
+    r#"["EOSE","both"]"#
+  );
+
+  publisher.disconnect();
   server.abort();
 }
 
