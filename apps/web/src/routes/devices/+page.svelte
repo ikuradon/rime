@@ -47,7 +47,9 @@
     KIT_ENDED_NOTICE,
     KIT_GIVE_UP_UNCONFIRMED,
     KIT_GIVEN_UP_NOTICE,
+    KIT_HALF_NOTE,
     KIT_LOST_NOTE,
+    KIT_OTHER_NOTICE,
     KIT_PREPARING_GUARD,
     KIT_PUBLISHING_GUARD,
     KIT_REGISTERED_NOTICE,
@@ -61,7 +63,9 @@
     KIND_LABELS,
     kitGraceEnded,
     kitGraceMessage,
+    kitHalfRegistered,
     kitInProgress,
+    kitProgress,
     knownShareLoad,
     MAX_BROWSERS_NOTE,
     MAX_KNOWN_SHARES,
@@ -124,8 +128,8 @@
   const waitingForKit = $derived(kitJob !== undefined && kitWaiting?.job === kitJob);
   /** やめる操作を送っている試み。 */
   let kitClosing = $state.raw<KitJob>();
-  /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの端末鍵。 */
-  let noticeKit = $state<string>();
+  /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの試み。 */
+  let noticeKit = $state.raw<KitJob>();
   // D1 の照合の試行（docs/ui-s5-plan.md 2.1・2.7）。`shown` は追加のシートの照合の欄に出している試行（ガードの元）、
   // `settling` はシートを閉じた後に `run` の終わりを待ち、閉じた後の文を一覧の上に出している試行。BFCache から戻った
   // ときは記録を捨て、返っていない旧 `run` の数（`staleRuns`）だけを残して新しい開始を抑止する。
@@ -226,17 +230,21 @@
     const notice = messages.add.notice || (waitingForKit ? KIT_WAITING_NOTICE : "");
     if (![KIT_WAITING_NOTICE, KIT_ACTIVE_NOTICE, KIT_TOO_LATE_NOTICE].includes(notice))
       return notice;
-    const state = list?.devices.find((device) => device.device_key === noticeKit)?.state;
+    const state = list?.devices.find((device) => device.device_key === noticeKit?.key)?.state;
     if (state === "revocation_pending" || state === "revoked") return "";
-    if (notice === KIT_WAITING_NOTICE) return state === "active" ? KIT_REGISTERED_NOTICE : notice;
+    if (notice === KIT_WAITING_NOTICE) {
+      // 同じキットが別の試みの組で登録されていたら、この試みのことは何も言わない（待ちはすぐに終わる）。
+      const progress = noticeKit === undefined ? "waiting" : kitProgress(list, noticeKit, now);
+      if (progress === "other") return "";
+      return progress === "member" ? KIT_REGISTERED_NOTICE : notice;
+    }
     return notice === KIT_TOO_LATE_NOTICE || state === "active" ? notice : "";
   });
   /** 「このキットをやめる」を出す試み。一覧で有効になった後は出さない（失効は、一覧のキットから）。 */
   const abandonable = $derived.by(() => {
     if (kitJob?.giveUp === undefined) return;
-    const { key } = kitJob;
-    const state = list?.devices.find((device) => device.device_key === key)?.state;
-    return state === undefined || state === "enrolling" ? kitJob : undefined;
+    // 追加の直後は、古い一覧にまだ載っていない（`ended`）。
+    return ["waiting", "ended"].includes(kitProgress(list, kitJob, now)) ? kitJob : undefined;
   });
   /** この画面で追加が済んだブラウザの鍵（QR・貼り付け）。 */
   let addedKey = $state<string>();
@@ -687,22 +695,31 @@
           : deviceEnv().pairingInvite(submitted.invite, origin).device_key;
       void settle(job, key);
     } else {
-      const { giveUp } = job;
-      waitForKit({ key: kitKey, finish: job.finish, ...(giveUp !== undefined && { giveUp }) });
+      const { giveUp, pairs } = job;
+      waitForKit({
+        account: app.account?.accountId,
+        key: kitKey,
+        pairs,
+        finish: job.finish,
+        ...(giveUp !== undefined && { giveUp }),
+      });
     }
   }
 
   function waitForKit(job: KitJob): void {
     kitJob = job;
     app.kitWait = job;
-    noticeKit = job.key;
+    noticeKit = job;
     messages.add.notice = KIT_WAITING_NOTICE;
     void settleKit(job);
   }
 
-  /** 前にこのページを離れたときの、作成中のキットの待ちを続ける。 */
+  /** 前にこのページを離れたときの、作成中のキットの待ちを続ける。別のアカウントで始めたものは捨てる。 */
   function resumeKit(): void {
-    if (app.kitWait !== undefined && !addLive()) waitForKit(app.kitWait);
+    const job = app.kitWait;
+    if (job === undefined || addLive()) return;
+    if (job.account === app.account?.accountId) waitForKit(job);
+    else app.kitWait = undefined;
   }
 
   function startScan(): void {
@@ -764,6 +781,8 @@
         if (messages.add.notice !== KIT_TOO_LATE_NOTICE) messages.add.notice = KIT_ACTIVE_NOTICE;
       } else if (result === "ended" && givenUp) {
         messages.add.notice = KIT_GIVEN_UP_NOTICE;
+      } else if (result === "other") {
+        messages.add.notice = KIT_OTHER_NOTICE;
       } else {
         messages.add.notice = "";
         messages.add.error =
@@ -1074,6 +1093,8 @@
             </p>
           {:else if !stale && kitInProgress(device) && device.device_key !== kitJob?.key}
             <p class="muted row-note">{KIT_ROW_NOTE}</p>
+          {:else if !stale && kitHalfRegistered(device) && device.device_key !== kitJob?.key}
+            <p class="muted row-note">{KIT_HALF_NOTE}</p>
           {/if}
         </li>
       {/each}

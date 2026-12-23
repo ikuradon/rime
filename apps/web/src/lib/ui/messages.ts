@@ -14,7 +14,9 @@ import { PermissionLogStopped, PermissionsTooLarge } from "../sync/failure.ts";
 import { BunkerClockMismatch } from "../signer/bunker-clock.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
+import { isStorageStalled } from "../storage/index.ts";
 import { KIT_STORAGE_LOST, storageLost } from "./storage-lost.ts";
+import { READ_STALLED_NOTICE } from "./storage-stall.ts";
 
 const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
@@ -81,6 +83,7 @@ export function describeError(error: unknown): string {
 /** キットの権限ログの公開の待ちが失敗したときの文。保存領域の喪失は、公開できたかを言い切らない別の文にする。 */
 export function describeKitFailure(error: unknown): string {
   if (storageLost(error) !== undefined) return KIT_STORAGE_LOST;
+  if (isStorageStalled(error)) return READ_STALLED_NOTICE;
   return `キットの権限ログを公開できませんでした。${describeError(error)}`;
 }
 

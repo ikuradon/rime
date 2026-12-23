@@ -26,6 +26,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId: "aa".repeat(32),
       api: { now: () => 2_000_000, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
       get rt() {

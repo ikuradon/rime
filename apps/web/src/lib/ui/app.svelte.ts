@@ -9,14 +9,15 @@ import {
   unavailableRevocation,
 } from "../account/index.ts";
 import { storageBlockedMessage } from "../account/recovery-runtime.ts";
-import { observeCurrentDevice } from "../storage/index.ts";
+import { observeCurrentDevice, probeMainDatabase } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
-import { kitProgress } from "./devices.ts";
+import { kitProgress, type KitScope } from "./devices.ts";
 import type { KitGiveUp } from "./qr-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { recordStorageLost } from "./storage-lost.ts";
+import { whileAnswering } from "./storage-stall.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
 import { ServerStatus } from "./server-status.svelte.ts";
@@ -27,12 +28,11 @@ import { ignore, sleep } from "./time.ts";
 import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
-export type KitJob = {
-  key: string;
+export interface KitJob extends KitScope {
   finish: () => Promise<void>;
   /** この試みだけを終える（`addKit`）。 */
   giveUp?: () => Promise<KitGiveUp>;
-};
+}
 const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
@@ -209,27 +209,35 @@ export class AppState {
       await this.refreshMembership(periodic ? roster : undefined);
   }
 
+  /**
+   * この画面で始めたキットの登録と公開を待つ。`other` は、同じキットが別の試みの組で登録されている（この試みは
+   * 有効にならなかった）。メインのデータベースが答えなくなったら `StorageStalledError` を投げる（job はそのまま）。
+   */
   async settleKit(
     job: KitJob,
     signal: AbortSignal,
-  ): Promise<"published" | "closed" | "expired" | "ended"> {
+  ): Promise<"published" | "closed" | "expired" | "ended" | "other"> {
     const account = this.account;
     if (account === undefined) return "closed";
     const deadline = performance.now() + 15 * 60_000;
+    const answers = async () => (await probeMainDatabase(account.rt.db)).result !== "timeout";
     try {
       /* oxlint-disable eslint/no-await-in-loop */
       while (performance.now() < deadline) {
         if (signal.aborted || this.account !== account) return "closed";
-        const list = await this.refresh();
+        const list = await whileAnswering(this.refresh(), answers);
         if (signal.aborted || this.account !== account) return "closed";
-        const progress = kitProgress(list, job.key, account.api.now());
+        const progress = kitProgress(list, job, account.api.now());
         if (progress === "revoked") break;
-        if (progress === "ended") {
-          // 登録のロックを放し、すぐ新しいコードを追加できるようにする。
+        if (progress === "ended" || progress === "other") {
+          // 登録のロックを放し、新しいコードを追加できるようにする。
           await job.finish().catch(ignore);
-          return "ended";
+          return progress;
         }
-        if (progress === "member" && (await this.refreshMembership())?.has(job.key) === true) {
+        if (
+          progress === "member" &&
+          (await whileAnswering(this.refreshMembership(), answers))?.has(job.key) === true
+        ) {
           await job.finish().catch(ignore);
           return "published";
         }
@@ -254,6 +262,7 @@ export class AppState {
       ? ((await syncMembership(account).catch(() => null)) ?? undefined)
       : undefined;
     this.account = account;
+    this.kitWait = undefined;
     this.persistent = persistent;
     this.list = await devices(account.api);
     this.phase = "ready";
@@ -289,8 +298,14 @@ export class AppState {
     if (this.watchingForeground || this.page.signal.aborted) return;
     this.watchingForeground = true;
     document.addEventListener("visibilitychange", this.onVisibility);
-    globalThis.addEventListener?.("pageshow", this.onVisibility);
+    globalThis.addEventListener?.("pageshow", this.onPageShow);
   }
+
+  /** BFCache から戻ったら、どのルートでも、再読み込みと同じく作成中のキットの待ちを捨てる（登録のロックはもう無い）。 */
+  private readonly onPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) this.kitWait = undefined;
+    this.onVisibility();
+  };
 
   private readonly onVisibility = (): void => {
     if (document.visibilityState !== "visible" || this.foregroundCheck !== undefined) return;
@@ -316,7 +331,7 @@ export class AppState {
     this.page.abort();
     if (this.watchingForeground) {
       document.removeEventListener("visibilitychange", this.onVisibility);
-      globalThis.removeEventListener?.("pageshow", this.onVisibility);
+      globalThis.removeEventListener?.("pageshow", this.onPageShow);
     }
     this.channel?.close();
     clearInterval(this.timer);

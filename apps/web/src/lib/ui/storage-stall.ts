@@ -4,6 +4,7 @@
  * new connection behaves the same until the process that holds the stuck transaction ends.
  */
 import { StorageStalledError } from "../storage/index.ts";
+import { sleep } from "./time.ts";
 
 /**
  * The UI watchdog over the confirmation's mailbox submit. The submit is two transactions (the current-device read
@@ -51,6 +52,31 @@ export function storageWatchdog<T>(work: Promise<T>, ms = SUBMIT_WATCHDOG_MS): P
       clearTimeout(timer);
     });
   });
+}
+
+/** How often a wait that includes local writes asks whether the main database still answers. */
+export const WAIT_CHECK_MS = 15_000;
+
+/**
+ * Wait for `work` while the main database answers. It is asked again after every `WAIT_CHECK_MS`, and one that does not
+ * answer ends the wait with `StorageStalledError`; `work` keeps running. The elapsed time alone proves nothing: when an
+ * app returns from the background, its old timers are due at once.
+ */
+export async function whileAnswering<T>(
+  work: Promise<T>,
+  answers: () => Promise<boolean>,
+): Promise<T> {
+  const done = work.then((value) => ({ value }));
+  /* oxlint-disable eslint/no-await-in-loop -- one question at a time */
+  for (;;) {
+    const timer = new AbortController();
+    const outcome = await Promise.race([done, sleep(WAIT_CHECK_MS, timer.signal)]).finally(() => {
+      timer.abort();
+    });
+    if (outcome !== undefined) return outcome.value;
+    if (!(await answers())) throw new StorageStalledError("main-db-probe", "readwrite");
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
 }
 
 /** How long 「URI を作る」 waits for the bunker URI before it asks whether the main database still answers. */

@@ -83,7 +83,9 @@ export function stateLabel(
     ? "権限ログの公開待ち"
     : kitUnfinished(device)
       ? "未完了（使えません）"
-      : STATE_LABELS[device.state];
+      : kitHalfRegistered(device)
+        ? "片方だけ登録（使えません）"
+        : STATE_LABELS[device.state];
   return stale && device.state !== "revoked" ? `最後に読めたときは「${label}」` : label;
 }
 
@@ -101,28 +103,60 @@ export function kitUnfinished(device: DeviceInfo): boolean {
 }
 
 /**
- * 登録と公開を待つキットの、今の一覧での様子。`ended` は、有効にならないまま登録が閉じた（サーバは一覧に出さない）。
- * `member` は権限ログの公開だけを待つ。一覧を読めなければ `waiting`。
+ * 片方の組だけが確定した復旧キット。もう片方の登録が続いているか、閉じたか（やめた後など）は、一覧からは分からない。
+ * 閉じていれば、確定した組が期限で失効して `kitUnfinished` になる。
+ */
+export function kitHalfRegistered(device: DeviceInfo): boolean {
+  return (
+    device.kind === "recovery_kit" &&
+    device.state === "enrolling" &&
+    device.pairs.some((pair) => pair.state === "active")
+  );
+}
+
+/** この画面で始めたキットの試み。同じコード（同じ鍵）を別の画面でも追加できるので、アカウントと組の id まで合わせる。 */
+export interface KitScope {
+  account: string | undefined;
+  key: string;
+  pairs: { readonly user: string; readonly signer: string } | undefined;
+}
+
+/**
+ * 一覧から分かる、この試みの様子。
+ * - `ended`: 有効にならないまま登録が閉じた（サーバは一覧に出さないか、この試みの組が失効している）。
+ * - `member`: この試みの組が両方有効で、権限ログの公開だけを待つ。
+ * - `other`: 一覧は別のアカウントのものか、同じ鍵が別の試みの組で登録されている。この試みの結果とは言わない。
+ * - `waiting`: まだ組が無い（この試みのものか別の試みのものかは分からない）、または一覧を読めない。
  */
 export function kitProgress(
   list: DeviceList | undefined,
-  key: string,
+  { account, key, pairs }: KitScope,
   now: number,
-): "waiting" | "member" | "ended" | "revoked" {
+): "waiting" | "member" | "ended" | "revoked" | "other" {
   if (list === undefined) return "waiting";
+  if (list.account_id !== account) return "other";
   const entry = list.devices.find((device) => device.device_key === key);
-  if (entry === undefined || kitUnfinished(entry)) return "ended";
+  if (entry === undefined) return "ended";
   if (
     entry.state === "revoked" ||
     (entry.revocation_at !== undefined && entry.revocation_at <= now)
   )
     return "revoked";
-  return entry.kind === "recovery_kit" && entry.state !== "enrolling" ? "member" : "waiting";
+  const own = entry.pairs.filter((pair) => pair.pair_id === pairs?.[pair.purpose]);
+  if (entry.state === "enrolling") {
+    if (own.some((pair) => pair.state === "revoked")) return "ended";
+    return entry.pairs.some((pair) => pair.state === "active" && !own.includes(pair))
+      ? "other"
+      : "waiting";
+  }
+  return own.filter((pair) => pair.state === "active").length === 2 ? "member" : "other";
 }
 
-/** 作成中（登録が開いている）の復旧キットか。 */
+/** 作成中（まだどちらの組も確定していない）の復旧キットか。 */
 export function kitInProgress(device: DeviceInfo): boolean {
-  return device.kind === "recovery_kit" && device.state === "enrolling" && !kitUnfinished(device);
+  return (
+    device.kind === "recovery_kit" && device.state === "enrolling" && device.pairs.length === 0
+  );
 }
 
 export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {

@@ -3,8 +3,10 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
+import { StorageStalledError } from "../../lib/storage/index.ts";
 import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
+import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const now = 2_000_000;
 type Offer = { finish: () => Promise<void>; giveUp?: () => Promise<string> };
@@ -38,6 +40,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId: "aa".repeat(32),
       api: { now: () => now, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
       get rt() {
@@ -250,6 +253,101 @@ test.each([
   expect(giveUp).toHaveBeenCalledTimes(1);
   // Nothing is presented as ended: the attempt can still be continued or given up.
   expect(screen.getByRole("button", { name: "このキットをやめる" })).toBeTruthy();
+});
+
+const attempt = { user: "44".repeat(32), signer: "55".repeat(32) };
+/** This page's attempt, kept while the user was on another page. */
+function keepWaiting(account = "aa".repeat(32)): void {
+  app.kitWait = {
+    account,
+    key: "11".repeat(32),
+    pairs: attempt,
+    finish: mocks.finish,
+    giveUp: () => Promise.resolve("given-up"),
+  };
+}
+
+async function giveUpInSheet(): Promise<void> {
+  await openAdd();
+  await fireEvent.click(await screen.findByRole("button", { name: "このキットをやめる" }));
+  const question = await screen.findByRole("alertdialog", { name: "このキットをやめますか？" });
+  await fireEvent.click(within(question).getByRole("button", { name: "このキットをやめる" }));
+  await screen.findByText(/この画面で始めた、このキットの作成をやめました。/u);
+}
+
+// Both offers of this page had closed, and the same code was pasted in a second registered page: the row is that page's
+// attempt, and the file the user has just saved can be its working kit.
+test("ending this page's attempt says nothing against a kit that another page is making", async () => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  keepWaiting();
+  render(Page);
+  await giveUpInSheet();
+  const notice = screen.getByText(/このキットの作成をやめました。/u).textContent;
+  expect(notice).toContain("一覧で「有効」と出るキットのファイルだけ");
+  expect(notice).toContain("一覧で確かめてから削除");
+  expect(notice).not.toMatch(/ファイルは使えない/u);
+  // The other attempt's row stays, with nothing said about whose it is.
+  expect(screen.getByText(/^まだ使えません。キットのページが開いていれば/u)).toBeTruthy();
+});
+
+test("another attempt's success is not reported as this page's", async () => {
+  mocks.list = listWith(kit("active", 0));
+  mocks.settle.mockResolvedValueOnce("other");
+  keepWaiting();
+  render(Page);
+  expect(
+    await screen.findByText(/^この画面で始めたキットの追加の待ちを終えました。/u),
+  ).toBeTruthy();
+  expect(screen.queryByText(/復旧キットが有効になりました|復旧キットを登録しました/u)).toBeNull();
+  expect(app.kitWait).toBeUndefined();
+});
+
+test("a kit that another account was making is not resumed", async () => {
+  mocks.list = listWith(kit("active", 0));
+  keepWaiting("bb".repeat(32));
+  render(Page);
+  await screen.findByRole("button", { name: "端末を追加する" });
+  expect(mocks.settle).not.toHaveBeenCalled();
+  expect(app.kitWait).toBeUndefined();
+});
+
+test.each(["user", "signer"] as const)(
+  "a kit given up after only its %s half was registered is shown as unusable, not as being made",
+  async (purpose) => {
+    const pair = {
+      pair_id: attempt[purpose],
+      purpose,
+      state: "active",
+      device_share: "02".padEnd(66, "1"),
+    };
+    mocks.list = {
+      ...listWith(kit("active", 0)),
+      devices: [{ ...kit("active", 0), state: "enrolling", pairs: [pair] }],
+    };
+    mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+    keepWaiting();
+    render(Page);
+    await giveUpInSheet();
+    expect(screen.getByText(/復旧キット・片方だけ登録（使えません）/u)).toBeTruthy();
+    expect(screen.getByText(/15 分ほどで自動的に「未完了」に変わります/u)).toBeTruthy();
+    expect(screen.queryByText(/追加中|作成中|そこで続けてください/u)).toBeNull();
+  },
+);
+
+test("a wait that ends because the storage stopped answering says so and keeps the attempt", async () => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockRejectedValueOnce(new StorageStalledError("main-db-probe", "readwrite"));
+  keepWaiting();
+  render(Page);
+  expect(await screen.findByText(READ_STALLED_NOTICE)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "作成中のキットを開く" })).toBeTruthy();
 });
 
 test("an activated kit appears as awaiting publication until its key is in a verified checkpoint", async () => {
