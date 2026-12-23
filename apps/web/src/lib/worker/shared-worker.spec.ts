@@ -3180,6 +3180,36 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 
+  test.each(["reply arrives", "reply lost"])(
+    "a request that waits for the user is announced although two notices of it stand there already (%s)",
+    async (reply) => {
+      await onFakeClock(async () => {
+        const p = await phone(0);
+        const tag = jobTag(account, job);
+        for (const instance of ["one", "two"]) {
+          // oxlint-disable-next-line no-await-in-loop -- one notice after the other
+          await p.platform.notifier.show(
+            { title: "Rime", options: { tag, body: NOTICE_SHARED_JOB } },
+            instance,
+          );
+        }
+        p.run.mockImplementation(async (_outcome, asking) => {
+          await sleep(5500);
+          asking?.(asked);
+          if (reply === "reply lost") throw new Error("reply lost");
+          p.outcomes.set(job, wait);
+          return { kind: "deferred" };
+        });
+        await p.send(job);
+        expect(p.platform.optionsShown.slice(2)).toMatchObject([
+          { tag: UPDATE_TAG, body: NOTICE_WORKING },
+          { tag: UPDATE_TAG, body: NOTICE_ASK, data: { url: requestUrl } },
+        ]);
+        expect(p.platform.optionsShown.at(-1)?.silent).toBeUndefined();
+      });
+    },
+  );
+
   test("a request that no device works on, or a server that does not answer, keeps the neutral text", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);

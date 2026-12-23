@@ -123,6 +123,8 @@ interface Delivery {
   shown?: "general" | "quiet" | "final";
   /** The notice of this push was chosen before anything was known, so it does not say that the user is asked. */
   neutral?: boolean;
+  /** The request waits for the user, but there was no room for its own notice, or the list could not be read. */
+  withheld?: boolean;
   /** This push has the request in hand, or has read that another device has it. */
   working?: boolean;
   /** The earlier push of the same request that still has it in hand. What it learns holds for this push too. */
@@ -263,6 +265,8 @@ export class SharedWorker {
       // The neutral notice came first, and the server's reply that shows the approval never arrived.
       if (delivery.neutral === true && delivery.asked !== undefined && delivery.known === undefined)
         await this.showLate(tag, account, job, delivery.asked, delivery);
+      if (delivery.neutral === true && delivery.withheld === true)
+        await this.showWithheld(account, job, delivery);
       if (delivery.shown === undefined)
         this.options.diagnostic?.("notice-push-unshown", job, { attempt: delivery.instance });
     }
@@ -302,6 +306,19 @@ export class SharedWorker {
     ).catch(() => {});
   }
 
+  /** The neutral notice of this push asks for nothing, so the common one follows it and says that the user is needed. */
+  private async showWithheld(account: string, job: string, delivery: Delivery): Promise<void> {
+    const { shown } = delivery;
+    delivery.known ??= "approval";
+    if (delivery.known !== "approval") return;
+    delete delivery.common;
+    delete delivery.shown;
+    delivery.until = Date.now() + COMMON_ATTEMPTS * COMMON_ATTEMPT_MS;
+    await this.showCommon(account, job, delivery);
+    // The push has had its notice, whatever became of this one.
+    if (shown !== undefined) delivery.shown ??= shown;
+  }
+
   /** The approval notice from memory, while the server's reply or the stored form is still missing. */
   private async showAsked(
     account: string,
@@ -334,6 +351,7 @@ export class SharedWorker {
         )) !== undefined
       )
         return;
+      delivery.withheld = true;
     }
     await this.showCommon(account, job, delivery);
   }
@@ -1512,7 +1530,8 @@ export class SharedWorker {
       signal.throwIfAborted();
       if (deadline <= jobs.api.now()) return expire();
       if ("reason" in lookup || replaced === null) {
-        if (delivery !== undefined)
+        if (delivery !== undefined) {
+          delivery.withheld = true;
           await this.showCommon(
             account,
             job,
@@ -1520,6 +1539,7 @@ export class SharedWorker {
             false,
             "reason" in lookup ? lookup.reason : "storage-unavailable",
           );
+        }
         return;
       }
       const shown = lookup.notices;
@@ -1547,6 +1567,8 @@ export class SharedWorker {
             );
           }))
       ) {
+        // Until the approval's own notice is on the screen, the end of the push has to announce it.
+        if (delivery !== undefined) delivery.withheld = true;
         if (
           (await this.clearForDisplay(shown, tag, job, {
             instance: delivery?.instance,
@@ -1564,6 +1586,7 @@ export class SharedWorker {
           delivery,
         );
         if (shownInstance === undefined) return;
+        if (delivery !== undefined) delivery.withheld = false;
       }
       signal.throwIfAborted();
       if (replaced?.instance !== undefined)
