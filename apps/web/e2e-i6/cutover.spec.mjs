@@ -2,7 +2,7 @@
 import { expect } from "@playwright/test";
 import { jobAfter, requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { webOrigin } from "./server.mjs";
-import { createKit, recover, rejectMissingLog } from "./browser.mjs";
+import { button, createKit, front, link, recover, rejectMissingLog } from "./browser.mjs";
 
 async function protocolRefusal(server, protocol) {
   const before = server.state();
@@ -54,21 +54,81 @@ const PREVIOUS_WEB = process.env["RIME_C3_PREVIOUS_WEB"];
 const NEW_VERSION = "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
 const NEUTRAL = "要求を受け取りました。開くと状況を確認できます";
 
-/** t533: the server has newer sync rules than both installed apps, as after a deployment. Rime is closed on both. */
+/**
+ * t533: the server has newer sync rules than both installed apps, as after a deployment. The first phone still holds
+ * its page in memory (t548); on the second one Rime is closed.
+ */
 async function newRules({ server, client, first, second, publicKey }) {
+  const { page } = first.phone;
+  // Not a load, which would look for a new worker by itself.
+  await link(page, "端末").click();
+  await button(page, "端末を追加する").click();
+  const name = page.getByRole("dialog", { name: "端末を追加" }).getByLabel("名前", { exact: true });
+  await name.fill("Unsent name");
+  await front(page, false);
   // Not a page of this origin: its navigation would fetch the new worker by itself.
-  await Promise.all([first, second].map(({ phone }) => phone.page.goto("about:blank")));
+  await second.phone.page.goto("about:blank");
   await server.restart("default");
   await server.serveBuilds("default");
   await client.reconnect();
   // The server refuses the first phone's write. Once opened, that phone writes under the new rules.
-  await toldOnce({ server, client, ...first, label: "C3 new rules", publicKey });
+  await toldOnce({
+    server,
+    client,
+    ...first,
+    label: "C3 new rules",
+    publicKey,
+    open: (installed) => broughtBack(first.phone, installed),
+  });
+  await renewedOnce(page, name);
   // So the second one already fails when it reads the log.
-  await toldOnce({ server, client, ...second, label: "C3 newer record", publicKey });
+  await toldOnce({
+    server,
+    client,
+    ...second,
+    label: "C3 newer record",
+    publicKey,
+    open: (installed) => second.phone.ready(second.owner, installed),
+  });
 }
 
-/** One request to a closed phone: the new version is told once, and opening Rime signs what waits. */
-async function toldOnce({ server, client, phone, owner, label, publicKey }) {
+/** Marks the document, to see whether a later one took its place. */
+const mark = (page) =>
+  page.evaluate(() => {
+    globalThis.sameDocument = true;
+  });
+const marked = (page) => page.evaluate(() => globalThis.sameDocument === true);
+
+/** t548: the page comes to the front as it was, with no load. That alone brings the new worker. */
+async function broughtBack({ page, version }, installed) {
+  await mark(page);
+  await front(page, true);
+  await expect
+    .poll(() => version() !== undefined && version() !== installed, {
+      message: "The old page asked for the new worker",
+    })
+    .toBe(true);
+}
+
+/** t548: the old page stays while it has unsent input. With nothing to lose, its next return loads it anew, once. */
+async function renewedOnce(page, name) {
+  expect(await marked(page)).toBe(true);
+  await expect(name).toHaveValue("Unsent name");
+  await name.fill("");
+  await front(page, false);
+  await front(page, true);
+  await expect.poll(() => marked(page).catch(() => true)).toBe(false);
+  await expect(page.getByRole("heading", { level: 1, name: "端末" })).toBeVisible();
+  await mark(page);
+  await front(page, false);
+  await front(page, true);
+  // Longer than the wait after a return.
+  await page.waitForTimeout(5000);
+  expect(await marked(page)).toBe(true);
+}
+
+/** One request to a phone that is not in use: the new version is told once, and opening Rime signs what waits. */
+async function toldOnce({ server, client, phone, owner, label, publicKey, open }) {
   const installed = phone.version();
   const { request, job } = await requestSignature(server, client, label);
 
@@ -90,7 +150,7 @@ async function toldOnce({ server, client, phone, owner, label, publicKey }) {
   expect(phone.version()).toBe(installed);
   expect(server.latest(client.key).signed).toBe(0);
 
-  await phone.ready(owner, installed);
+  await open(installed);
   await phone.deliver(job);
   await verifySignature(server, client, request, publicKey, owner);
 }
