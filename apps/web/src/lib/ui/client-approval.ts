@@ -3,7 +3,7 @@ import type { ClientSession, SyncHead } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import { Jobs } from "../signer/jobs.ts";
-import { settleConnections } from "../signer/ledger.ts";
+import { settleConnections } from "../signer/settle-connections.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { recordLimit } from "../sync/append-record.ts";
 import { PermissionsTooLarge } from "../sync/failure.ts";

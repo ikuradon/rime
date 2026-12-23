@@ -147,16 +147,6 @@ export class Jobs {
   }
 }
 
-/** The outcome, or undefined when the server knows no such job: a private outbound job is only visible to its device. */
-export async function knownOutcome(jobs: Jobs, id: string): Promise<JobOutcome | undefined> {
-  try {
-    return await jobs.outcome(id);
-  } catch (error) {
-    if (isApiError(error, "not_found")) return undefined;
-    throw error;
-  }
-}
-
 function sharedOutcome(outcome: JobOutcome): boolean {
   const {
     state,

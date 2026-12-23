@@ -10,7 +10,7 @@ import type {
   RequestIdentity,
 } from "../sync/index.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
-import { hex32, knownOutcome, type Jobs } from "./jobs.ts";
+import { hex32, isApiError, type Jobs } from "./jobs.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
 
@@ -192,7 +192,11 @@ async function settleConnect(
   const job =
     matchingChain(snapshot, record)?.currentJobId ?? (version === 2 ? record.jobId : undefined);
   if (job === undefined) return false;
-  const outcome = await knownOutcome(jobs, job);
+  const outcome = await jobs.outcome(job).catch((error: unknown) => {
+    // Private outbound jobs are only visible to the device that started them.
+    if (isApiError(error, "not_found")) return;
+    throw error;
+  });
   if (outcome === undefined || outcome.state === "open" || outcome.state === "awaiting_approval")
     return false;
   let confirmed = outcome.state === "completed" && outcome.session_applied;
@@ -264,22 +268,6 @@ export async function permissionsFor(
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw new ApiFailure("unavailable");
-}
-
-/**
- * Settles the unfinished connections of an app as its next request does. The empty IDs match no request.
- * Throws when the server could not be asked. `reconcileOutbound` does not tell, so its remaining jobs are asked for here.
- */
-export async function settleConnections(log: PermissionLog, jobs: Jobs, client: string) {
-  const asker = { client, requestId: "", requestHash: "", jobId: "" };
-  const { pending } = await permissionsFor(log, jobs, 0, asker, true);
-  await Promise.all(
-    [...pending.values()].flatMap(({ record }) =>
-      record.kind === "decision" && record.client === client && record.outbound !== undefined
-        ? [knownOutcome(jobs, record.jobId)]
-        : [],
-    ),
-  );
 }
 
 export async function finalize(log: PermissionLog, jobs: Jobs, id: string): Promise<void> {
