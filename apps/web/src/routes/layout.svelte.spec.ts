@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines -- 環境の差し替え（fake）と、画面の入口の分岐ごとの試験 */
+/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines, import/max-dependencies -- 環境の差し替え（fake）と、画面の入口の分岐ごとの試験 */
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { createRawSnippet, flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
@@ -48,6 +48,8 @@ import { INSTALL_TITLE, SAFARI_TAB_ROUTES } from "../lib/platform/requirements.t
 import { pageDocument } from "../lib/ui/approval-diagnostics.ts";
 import { holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+import { TAKE_OVER } from "../lib/ui/worker-update.ts";
+import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 
 const children = createRawSnippet(() => ({ render: () => "<p>本体の画面</p>" }));
 
@@ -143,6 +145,38 @@ test("ページの読み込みが終わる前は登録せず、load のあとに
   window.dispatchEvent(new Event("load"));
   expect(register).toHaveBeenCalledOnce();
   state.mockRestore();
+});
+
+test("t521: the old worker gets no clean-up message while a new one waits, and the new one is asked once", async () => {
+  vi.useFakeTimers();
+  try {
+    const old = { postMessage: vi.fn<(message: unknown) => void>() };
+    const next = Object.assign(new EventTarget(), {
+      state: "installed",
+      postMessage: vi.fn<(message: unknown) => void>(),
+    });
+    const registration = Object.assign(new EventTarget(), { installing: null, waiting: next });
+    const worker = Object.assign(new EventTarget(), {
+      controller: old,
+      register: () => Promise.resolve(registration),
+      getRegistration: () => Promise.resolve(registration),
+    });
+    stubFull({}, {}, { serviceWorker: worker });
+    render(Layout, { children, params: {}, data: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    old.postMessage.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(old.postMessage).not.toHaveBeenCalled();
+    expect(next.postMessage).toHaveBeenCalledExactlyOnceWith(TAKE_OVER);
+    Object.assign(registration, { waiting: null });
+    Object.assign(next, { state: "activating" });
+    Object.assign(worker, { controller: next });
+    worker.dispatchEvent(new Event("controllerchange"));
+    expect(next.postMessage).toHaveBeenLastCalledWith(CLEANUP_NOTIFICATIONS);
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
 });
 
 test.each(["toJSON", "unsubscribe"])(
