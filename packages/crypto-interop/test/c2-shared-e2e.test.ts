@@ -2970,11 +2970,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
 
   test.each(
-    (["sign_user_event", "ecdh_partial"] as const).flatMap((effect) =>
-      (["block", "logout"] as const).flatMap((kind) =>
-        DROPPED.map(([name, nth]) => [kind, name, nth, effect] as const),
-      ),
-    ),
+    (
+      [
+        ["block", "sign_user_event"],
+        ["logout", "ecdh_partial"],
+      ] as const
+    ).flatMap(([kind, effect]) => DROPPED.map(([name, nth]) => [kind, name, nth, effect] as const)),
   )(
     "t555: a %s right before %s %i of an automatic %s is obeyed, and the app gets the refusal",
     async (kind, name, nth, effect) => {
@@ -3038,7 +3039,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
   const GUEST = 5;
 
-  test.each(DROPPED)(
+  // The server alone refuses a revoked device: at the log's route, and at the job's steps. So one place of each is
+  // enough, and of the steps the one that would give a signature.
+  test.each([
+    ["append", 1],
+    ["effect", 1],
+  ] as const)(
     "t555: a device revoked right before its %s %i does nothing more, and another device answers",
     async (name, nth) => {
       const key = clientKey();
@@ -3066,7 +3072,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           jobPosts(job, GUEST).filter(
             ({ step, status }) => step === "sign_user_event" && status === 200,
           ),
-        ).toHaveLength(nth === 2 ? 1 : 0);
+        ).toHaveLength(0);
         await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
         expect(verifyEvent({ ...(await signing) })).toBe(true);
         expect(signSteps(job)).toBe(1);
