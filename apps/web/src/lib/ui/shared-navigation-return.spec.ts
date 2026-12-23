@@ -252,6 +252,39 @@ test("t541: a ledger that never answers does not stop the watcher", async () => 
   r.watcher.stop();
 });
 
+test.each(["over", "processed"])(
+  "t541: a waiting row that is %s does not keep the tapped request from landing late",
+  async (state) => {
+    const r = await setup();
+    const [older, tapped] = [row(A, 2000), row(B, 2100)];
+    if (state === "over") r.end(A);
+    else r.process(A);
+    // The server received the tapped request 10 s before the return. A slow push worker saves its row only now.
+    const record = {
+      kind: "approval_pending",
+      jobId: B,
+      approvalFence: 1,
+      validUntilMax: 990 + 3720,
+    };
+    r.catchUp.mockResolvedValue({
+      result: "current",
+      snapshot: { shared: { pendingApprovals: new Map([[B, { record, createdAt: 995 }]]) } },
+    });
+    await r.comeBack([older]);
+    r.request.mockClear();
+    await wait(4000);
+    expect(r.navigate).not.toHaveBeenCalled();
+    r.arrive([older, tapped]);
+    await wait(2000);
+    expect(r.navigate).toHaveBeenCalledExactlyOnceWith(url(tapped), "return");
+    // Each was asked about once after the wait for the address.
+    expect(r.request.mock.calls.map(([, path]) => path)).toEqual(
+      [A, B].map((job) => `/v1/jobs/${job}/outcome`),
+    );
+    r.watcher.stop();
+  },
+);
+
 test("t541: one return asks the server once about requests that are over", async () => {
   const r = await setup();
   const rows = [row(A, 2000), row(B, 2100)];

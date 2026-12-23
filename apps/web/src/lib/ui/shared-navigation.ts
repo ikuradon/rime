@@ -347,8 +347,8 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  */
 export const RETURN_WAIT_MS = 1000;
 /**
- * Until then after the return, a request that shows up late can still open. The first round of questions to the server
- * that gets its answers ends the return earlier.
+ * Until then after the return, a request that shows up late can still open, and one without an answer is asked about
+ * again. One that got a "no" is not.
  */
 export const RETURN_WINDOW_MS = 10_000;
 /** The parts of a check that have no limit of their own (the ledger, the browser's worker) get this one. */
@@ -362,6 +362,10 @@ interface Arrival {
   due: boolean;
   /** The requests that already waited here at the end of that wait. */
   rows: Set<string> | undefined;
+  /** The requests that got a "no": they do not open in this return, and are not asked about again. */
+  refused: Set<string>;
+  /** The server still waits for a decision on one of the requests asked about. */
+  pending: boolean;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -436,6 +440,8 @@ export function watchSharedApprovals(
       at: api.now(),
       due: false,
       rows: undefined,
+      refused: new Set(),
+      pending: false,
       timer: setTimeout(() => {
         started.due = true;
         started.timer = setTimeout(endArrival, RETURN_WINDOW_MS - RETURN_WAIT_MS);
@@ -496,6 +502,7 @@ export function watchSharedApprovals(
   ): Promise<SharedApprovalRow | undefined> {
     const waits = async (row: SharedApprovalRow): Promise<boolean> => {
       if (!undecided(row, await approvalOutcome(account, row.job), api.now())) return false;
+      from.pending = true;
       if (from.rows?.has(visitKey(row)) === true) return true;
       // Found late: only a request from before the return can be what the user tapped. Without an answer from the
       // ledger that is not confirmed, and the line is enough.
@@ -509,6 +516,7 @@ export function watchSharedApprovals(
       // oxlint-disable-next-line eslint/no-await-in-loop -- the requests run already
       const result = await answer;
       if (result === true) return row;
+      if (result === false) from.refused.add(visitKey(row));
       unknown ||= result === "unknown";
     }
     // Unknown is not "over": the next read of this return tries again.
@@ -645,16 +653,17 @@ export function watchSharedApprovals(
       if (from !== undefined && canLand(from)) {
         from.rows ??= new Set(ready.map((row) => visitKey(row)));
         const unopened = ready.filter(
-          (row) => !visited.has(visitKey(row)) && !opening.has(row.job),
+          (row) =>
+            !visited.has(visitKey(row)) &&
+            !opening.has(row.job) &&
+            !from.refused.has(visitKey(row)),
         );
         if (unopened.length > 0) {
           probing = true;
           clearTimeout(timer);
           const target = await landing(from, unopened);
-          pending = target !== undefined || active.length > 1;
+          pending = from.pending || active.length > 1;
           if (target !== undefined && (await open(target, () => canLand(from), "return"))) return;
-          // Every request has its answer: one round for one return.
-          if (arrival === from) endArrival();
           if (!canNavigate()) {
             retry = 5000;
             return;
