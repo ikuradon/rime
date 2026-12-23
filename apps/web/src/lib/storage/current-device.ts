@@ -173,6 +173,31 @@ export function sameCurrentDevice(
   });
 }
 
+/**
+ * Whether the one thing that happened to `ref` since it was observed is its revocation for `account`: the same key and
+ * binding, one revision later. A replacement or anything else that moved the revision is not that.
+ */
+export function revokedSince(
+  tx: IDBTransaction,
+  source: DbSource,
+  ref: CurrentDeviceRef,
+  account: string,
+  visit: () => void,
+): void {
+  const state = issued.get(ref);
+  if (state?.db !== backingConnection(source) || state.lifetime.aborted) return;
+  observe(tx, ref.origin, (actual) => {
+    if (
+      ref.revokedAccount === undefined &&
+      actual.revokedAccount === account &&
+      actual.key === ref.key &&
+      actual.account === ref.account &&
+      actual.revision === ref.revision + 1
+    )
+      visit();
+  });
+}
+
 export function sameActiveDevice(
   tx: IDBTransaction,
   source: DbSource,

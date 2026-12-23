@@ -24,7 +24,7 @@
 import { buildId } from "./build-id.ts";
 import type { Connection } from "./connection.ts";
 import { DB_NAME } from "./schema.ts";
-import { transactionCensus, type TransactionCensus } from "./transaction-census.ts";
+import { onGivenUp, transactionCensus, type TransactionCensus } from "./transaction-census.ts";
 import { markName, WAITING_MS, type WriteMark } from "./write-mark-records.ts";
 import { writeSnapshot, type Stalled } from "./write-snapshot.ts";
 
@@ -80,15 +80,16 @@ function marker(locks: LockManager, context: MarkContext, instance: string, stal
       queued();
       over(true);
     };
-    const end = (event: Event): void => {
+    const end = (event?: Event): void => {
       transaction.removeEventListener("success", start, true);
       release();
-      over(event.type === "complete");
+      over(event?.type === "complete");
     };
     // A request's success reaches its transaction only in the capture phase.
     transaction.addEventListener("success", start, true);
     transaction.addEventListener("complete", end);
     transaction.addEventListener("abort", end);
+    onGivenUp(transaction, end);
   };
 }
 

@@ -69,7 +69,7 @@ const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 /**
  * B1: how long a job waits for its fence release (a readwrite of the main database, `job-writer.ts`) after its work
- * is done. The release has its own 2 s signal, but a queued transaction in WebKit ignores it.
+ * is done. The release has its own 2 s signal, but a release that is committing already does not end by it.
  */
 const FENCE_RELEASE_WAIT_MS = 2_500;
 const releasePending = Symbol("release-pending");

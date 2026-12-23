@@ -14,6 +14,8 @@ export const KEPT_BYTES = 64 * 1024;
 const KEPT_EVENTS: ReadonlySet<Diagnostic["event"]> = new Set([
   "storage-stalled",
   "storage-lost",
+  "storage-aborted",
+  "storage-resumed",
   "sw-event-held",
   "sw-event-released",
   "job-lock-busy",

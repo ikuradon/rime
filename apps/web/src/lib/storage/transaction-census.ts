@@ -115,6 +115,18 @@ export function labelled<T>(label: string | undefined, start: () => T): T {
   }
 }
 
+const givenUp = new WeakMap<IDBTransaction, (() => void)[]>();
+
+/** t544: run `end` when the storage layer stops waiting for this transaction, whose abort may never be answered. */
+export function onGivenUp(transaction: IDBTransaction, end: () => void): void {
+  givenUp.set(transaction, [...(givenUp.get(transaction) ?? []), end]);
+}
+
+/** t544: the transaction was told to abort and its connection is closed: it holds nothing any more. */
+export function giveUp(transaction: IDBTransaction): void {
+  for (const end of givenUp.get(transaction) ?? []) end();
+}
+
 /** The store names a `transaction()` call asked for: one name, or a list of them. */
 function storeNames(argument: unknown): readonly string[] {
   if (typeof argument === "string") return [argument];
@@ -200,6 +212,7 @@ function createState(): State {
       };
       transaction.addEventListener("complete", end);
       transaction.addEventListener("abort", end);
+      onGivenUp(transaction, end);
       // A request's success reaches its transaction only in the capture phase.
       if (transaction.mode === "readonly")
         transaction.addEventListener(
