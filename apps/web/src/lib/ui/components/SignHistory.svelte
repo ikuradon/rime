@@ -98,10 +98,10 @@
     {/each}
   </ul>
 {:else}
-  {#if view.rows.length > 0 && !checking}
-    <p class="muted">この絞り込みに当てはまる記録はありません。</p>
-  {:else if checking || incomplete}
+  {#if checking || incomplete}
     <!-- まだ無いとは言えない。 -->
+  {:else if view.rows.length > 0}
+    <p class="muted">この絞り込みに当てはまる記録はありません。</p>
   {:else if pending.length === 0}
     <section class="card">
       <h2>直近 {HISTORY_HOURS} 時間の記録はありません</h2>

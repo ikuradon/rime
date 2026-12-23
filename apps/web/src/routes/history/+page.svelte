@@ -232,7 +232,7 @@
                 type="button"
                 class="secondary"
                 onclick={() => void checkSign()}
-                disabled={checking}
+                disabled={checking || signBusy}
               >
                 もう一度確かめる
               </button>
@@ -240,7 +240,12 @@
           {/if}
           {#if checked !== undefined && checked.rest > 0}
             <div class="actions">
-              <button type="button" class="secondary" onclick={readOlder} disabled={checking}>
+              <button
+                type="button"
+                class="secondary"
+                onclick={readOlder}
+                disabled={checking || signBusy}
+              >
                 さらに前の要求を読む（残り {checked.rest} 件）
               </button>
             </div>

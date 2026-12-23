@@ -18,45 +18,54 @@ export function replacing(registration: Workers | undefined): boolean {
 }
 
 /**
- * Register the app's worker and see its updates through: a new worker that still waits after a moment is asked to take
- * over, because an event of any origin (a push, another window) can have held it up.
+ * Ask a new worker that still waits a moment after its installation to take over: an event of any origin (a push,
+ * another window) can have held it up.
  */
+function finish(worker: ServiceWorker | null, signal: AbortSignal): void {
+  const installed = (): void => {
+    if (worker?.state !== "installed") return;
+    setTimeout(() => {
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the app's own worker
+      if (!signal.aborted && worker.state === "installed") worker.postMessage(TAKE_OVER);
+    }, SETTLE_MS);
+  };
+  worker?.addEventListener("statechange", installed, { signal });
+  installed();
+}
+
+/** Register the app's worker, see its updates through, and send it the page's own messages. */
 export function workerUpdates(container: ServiceWorkerContainer) {
-  let registration: ServiceWorkerRegistration | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stopped = false;
-  const follow = (worker: ServiceWorker | null): void => {
-    const installed = (): void => {
-      if (stopped || worker?.state !== "installed") return;
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the app's own worker
-        if (worker.state === "installed") worker.postMessage(TAKE_OVER);
-      }, SETTLE_MS);
-    };
-    worker?.addEventListener("statechange", installed);
-    installed();
-  };
-  const found = (): void => {
-    follow(registration?.installing ?? null);
-  };
+  const stopped = new AbortController();
+  const { signal } = stopped;
   return {
     async register(this: void): Promise<void> {
       try {
-        const registered = await container.register("/service-worker.js", { type: "module" });
-        if (stopped) return;
-        registration = registered;
-        registered.addEventListener("updatefound", found);
-        follow(registered.installing ?? registered.waiting);
+        const registration = await container.register("/service-worker.js", { type: "module" });
+        if (signal.aborted) return;
+        const found = (): void => {
+          finish(registration.installing, signal);
+        };
+        registration.addEventListener("updatefound", found, { signal });
+        finish(registration.installing ?? registration.waiting, signal);
       } catch {
         // The next start of the app registers again.
       }
     },
-    replacing: (): boolean => replacing(registration),
+    /**
+     * Send a message of the page's own to the controlling worker, unless a newer one is about to replace it. The browser
+     * is asked each time: at the start of a page a worker can already wait before `register` has answered.
+     */
+    async tell(message: string): Promise<void> {
+      try {
+        if (replacing(await container.getRegistration()) || signal.aborted) return;
+      } catch {
+        // Not known: send as if there were no update.
+      }
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the app's own worker
+      container.controller?.postMessage(message);
+    },
     stop(): void {
-      stopped = true;
-      clearTimeout(timer);
-      registration?.removeEventListener("updatefound", found);
+      stopped.abort();
     },
   };
 }

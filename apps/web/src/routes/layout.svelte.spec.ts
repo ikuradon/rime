@@ -163,8 +163,6 @@ test("t521: the old worker gets no clean-up message while a new one waits, and t
     });
     stubFull({}, {}, { serviceWorker: worker });
     render(Layout, { children, params: {}, data: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    old.postMessage.mockClear();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(old.postMessage).not.toHaveBeenCalled();
     expect(next.postMessage).toHaveBeenCalledExactlyOnceWith(TAKE_OVER);
@@ -172,11 +170,29 @@ test("t521: the old worker gets no clean-up message while a new one waits, and t
     Object.assign(next, { state: "activating" });
     Object.assign(worker, { controller: next });
     worker.dispatchEvent(new Event("controllerchange"));
+    await vi.advanceTimersByTimeAsync(0);
     expect(next.postMessage).toHaveBeenLastCalledWith(CLEANUP_NOTIFICATIONS);
   } finally {
     cleanup();
     vi.useRealTimers();
   }
+});
+
+test("t521: without an update the clean-up is sent at once, also before the page has loaded", async () => {
+  const postMessage = vi.fn<(message: unknown) => void>();
+  const worker = Object.assign(new EventTarget(), {
+    controller: { postMessage },
+    register,
+    getRegistration: () => Promise.resolve({ installing: null, waiting: null }),
+  });
+  stubFull({}, {}, { serviceWorker: worker });
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+  render(Layout, { children, params: {}, data: {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith(CLEANUP_NOTIFICATIONS);
+  expect(register).not.toHaveBeenCalled();
+  state.mockRestore();
 });
 
 test.each(["toJSON", "unsubscribe"])(

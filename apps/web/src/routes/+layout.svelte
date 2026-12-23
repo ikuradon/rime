@@ -267,9 +267,7 @@
     const clean = (): void => {
       if (document.visibilityState === "visible") {
         // t521: 入れ替わる途中の古い SW は起こさない。入れ替わったあとの controllerchange で、新しい SW に頼む。
-        if (!updates.replacing())
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW
-          worker?.controller?.postMessage(CLEANUP_NOTIFICATIONS);
+        void updates.tell(CLEANUP_NOTIFICATIONS);
         if (diagnostics !== undefined) void recordAppState(diagnostics);
       }
     };
