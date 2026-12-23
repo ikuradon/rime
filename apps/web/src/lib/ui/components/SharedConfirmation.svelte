@@ -443,12 +443,12 @@
     </p>
   {/if}
   {#if row.phase === "ready" && remaining > 0}
-    {#if reconnected}
-      <p class="notice" data-testid="asked-again">
-        前にたずねた後で、アプリのつなぎ直しがあったので、もう一度たずねています。
-      </p>
-    {/if}
-    <p class="muted small" data-testid="buttons-below">操作のボタンは、内容の下にあります。</p>
+    <!-- どちらも一行。後から替わっても、ボタンは動かない。 -->
+    <p class="muted small" data-testid="buttons-below">
+      {reconnected
+        ? "アプリのつなぎ直しで、もう一度たずねています。"
+        : "操作のボタンは、内容の下にあります。"}
+    </p>
   {/if}
   {#if view.lead !== ""}<p class="lead">{view.lead}</p>{/if}
   <section class="card flat" aria-label="依頼したアプリ">
