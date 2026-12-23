@@ -496,6 +496,13 @@ impl Database {
     let event = input.event.id.to_bytes();
     self.check_job_signer(job.account, job.signer)?;
     let changed_session = plan_session(job, lease, previous.as_ref(), input.session.as_ref(), now)?;
+    // An accepted `begin` holds even when the client was known already and its row stays as it is: the device settles a
+    // new connection of a connected client by this answer.
+    let session_applied = changed_session.is_some()
+      || input
+        .session
+        .as_ref()
+        .is_some_and(|update| update.begin.is_some());
     if let Some(changed) = &changed_session {
       check_session_capacity(&self.main, &changed.record, previous.as_ref())?;
     }
@@ -526,7 +533,7 @@ impl Database {
         event,
         input.body_hash,
         now,
-        changed_session.is_some(),
+        session_applied,
         job.id,
         job.shared.then_some(job.fence),
       ],

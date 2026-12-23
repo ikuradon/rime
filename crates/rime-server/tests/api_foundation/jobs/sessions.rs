@@ -209,6 +209,30 @@ async fn completing_opaque_replies_does_not_imply_approval_and_late_logout_keeps
   assert_eq!(visible.sessions, vec![block]);
 }
 
+#[tokio::test]
+async fn a_new_connection_of_a_known_client_counts_as_applied_and_keeps_its_row() {
+  let f = Fixture::new().await;
+  let mut rows = Vec::new();
+  for (label, client_generation) in [("first", 0), ("again", 1)] {
+    let id = f.enqueue(label).await;
+    let access = f.access(&f.claim(id).await);
+    let begin = SessionUpdate {
+      begin: Some(SessionBegin { client_generation }),
+      end: None,
+      relays: None,
+    };
+    let (ticket, completion) = f.response(&access, label, Some(begin)).await;
+    f.store
+      .finish_job(access, ticket, completion, f.files.clock.clone())
+      .await
+      .unwrap();
+    assert!(f.outcome_http(id).await.session_applied, "{label}");
+    rows.push(visible(&f).await);
+  }
+  assert_eq!(rows[0][0].generation, 1);
+  assert_eq!(rows[0], rows[1]);
+}
+
 async fn visible(f: &Fixture) -> Vec<ClientSession> {
   let list: ClientSessionList = ok(
     &signed_at(

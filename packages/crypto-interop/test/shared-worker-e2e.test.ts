@@ -642,7 +642,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(await jobs.outcome(mismatch)).toMatchObject({ state: "closed" });
     const retry = await inbound("new-connect-id", "connect", [signerKey]);
     const resumed = await jobs.outcome(retry);
-    expect(resumed).toMatchObject({ state: "completed", session_applied: false });
+    expect(resumed).toMatchObject({ state: "completed", session_applied: true });
     expect(resumed.response_event_id).not.toBe((await jobs.outcome(connectJob)).response_event_id);
     const confirmation = (await current(d1.log)).currentRequest(who, "new-connect-id")?.original;
     expect(confirmation?.decision).toEqual({ kind: "allow" });
