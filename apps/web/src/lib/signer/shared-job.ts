@@ -54,8 +54,11 @@ import { signRule } from "./sign-rules.ts";
 
 /** How often one step is tried against a log that moves. Each failure means that another record was added. */
 const LOG_ATTEMPTS = 8;
-/** How many times one run may call `claim`, the one that replaces a lease it found included. */
-const CLAIM_LIMIT = 3;
+/**
+ * How many times one run may call `claim`: the first one, the one that replaces a lease it found, the one that gives a
+ * refusal its own lease, and one more try.
+ */
+const CLAIM_LIMIT = 4;
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -87,6 +90,7 @@ export async function handleSharedJob(
   }
   const held: { lease?: Lease } = {};
   let claims = 0;
+  let own = false;
   const take = async (request: JobClaimRequest) => {
     if (claims === CLAIM_LIMIT) throw new NoReply();
     claims += 1;
@@ -94,6 +98,7 @@ export async function handleSharedJob(
     // Each claim after the first exists to leave the lease before it behind.
     if (next.lease.lease_id === held.lease?.lease_id) throw new NoReply();
     held.lease = next.lease;
+    own = request.restart !== undefined;
     return next;
   };
   const fresh = wait === undefined ? {} : { approval_fence: wait.fence };
@@ -103,12 +108,14 @@ export async function handleSharedJob(
     // An existing lease could have consumed a nonce before the worker stopped.
     if (outcome.lease_expires_at !== undefined) claim = await take({ restart: claim.lease });
     if (jobs.api.now() >= claim.lease.expires_at) throw new NoReply();
+    let refused: string | undefined;
     /* oxlint-disable eslint/no-await-in-loop -- each claim replaces the one before it */
     for (;;) {
       try {
-        return await inbound(options, context, claim, outcome, asking);
+        return await inbound(options, context, claim, outcome, { own, refused }, asking);
       } catch (error) {
         if (!(error instanceof ClaimSpent)) throw error;
+        refused = error.refusal ?? refused;
         claim = await take(error.ended ? fresh : { restart: claim.lease }).catch(
           (failure: unknown) => {
             // The server ended the lease before it could be replaced.
@@ -156,6 +163,13 @@ interface Inbound {
   display: ApprovalDisplay;
   request?: Nip46Request;
   asking?: OnAsking;
+  /**
+   * Only for a lease that this run made with a restart: up to this position the log holds nothing newer than the lease
+   * but this run's own `job_history`. A plain claim can return a lease that another worker of this device already uses.
+   */
+  madeAt?: number;
+  /** The refusal that this run already decided on. The run stays with it, but the log is still judged each time. */
+  refused?: string;
   /** What the server last authorized this lease for: the position of the log, and the refusal if it is one. */
   authorized?: { seq: number; refusal: string | undefined };
 }
@@ -165,6 +179,7 @@ function inbound(
   context: ConversationContext,
   job: JobClaim,
   outcome: JobOutcome,
+  { own, refused }: { own: boolean; refused: string | undefined },
   asking?: OnAsking,
 ) {
   const event = verifiedRequest(options.wasm, options.signerKey, job);
@@ -189,6 +204,8 @@ function inbound(
       parsed,
       paramsHash,
       display,
+      ...(own ? { madeAt: job.sync_head } : {}),
+      ...(refused === undefined ? {} : { refused }),
       ...(request === undefined ? {} : { request }),
       ...(asking === undefined ? {} : { asking }),
     };
@@ -295,9 +312,17 @@ async function republish(input: Inbound, source: JobOutcome, eventId: string): P
 }
 
 /** A candidate gives no permission, so it may follow any record. The authorization after it reads that log. */
-function appendCandidate(input: Inbound, record: ApprovalRecord): Promise<boolean> {
-  const { log } = input.options;
-  return fromNewestLog(input, async () => appendApproval(log, await current(log), record));
+function appendCandidate(
+  target: Inbound,
+  record: Extract<ApprovalRecord, { kind: "job_history" }>,
+): Promise<void> {
+  const { log } = target.options;
+  return fromNewestLog(target, async () => {
+    const snapshot = await current(log);
+    // The log confirmed that this very record is the one right after `snapshot`.
+    const seq = await appendApproval(log, snapshot, record);
+    if (seq !== undefined && snapshot.head.seq === target.madeAt) target.madeAt = seq;
+  });
 }
 
 /** The server refuses a step with `conflict` for several reasons. Only a newer log is a reason to judge again. */
@@ -665,7 +690,7 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     expiryResponseEventId: wasm.eventId(expiry),
     validUntilMax: outcome.approval === undefined ? job.deadline + 3600 : job.deadline,
   });
-  if (!recorded) throw new NoReply();
+  if (recorded === undefined) throw new NoReply();
   input.asking?.({ fence: job.lease.fence, client: identity.client, display });
   try {
     const { approval } = await context.jobs.step(
@@ -712,6 +737,8 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   notify(input.options, "signing", job.job_id);
   const answer =
     initial.kind === "deny" ? { error: initial.reason } : await performAuthorized(input, record);
+  // An error is a refusal too, so it needs a lease of its own.
+  if ("error" in answer && initial.kind === "allow") throw new ClaimSpent(false, answer.error);
   const response = encryptedResponse(
     context,
     job,
@@ -778,7 +805,10 @@ function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Pro
 
 /** Only a new claim, with new nonces and a new judgement, can go on. `ended`: the server closed the lease itself. */
 class ClaimSpent extends NoReply {
-  constructor(readonly ended: boolean) {
+  constructor(
+    readonly ended: boolean,
+    readonly refusal?: string,
+  ) {
     super();
   }
 }
@@ -861,8 +891,8 @@ async function signatureTime(api: SignerOptions["api"]): Promise<number> {
 /**
  * Judges the decision at the newest log, and only then lets the server authorize it for that head. One lease has one
  * outcome: an effect that was sent for the first one can still be on its way, even after its retry was answered, and
- * the server would carry it out under any later authorization of that lease. A changed outcome writes nothing here. It
- * needs a new claim, where the old effect meets a dead lease.
+ * the server would carry it out under any later authorization of that lease. A changed outcome, or a refusal that may
+ * meet the "allow" of another worker, writes nothing here. It needs a new claim, where the old effect meets a dead lease.
  */
 function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<EffectDecision> {
   const {
@@ -872,10 +902,17 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
   } = input;
   return fromNewestLog(input, async () => {
     const snapshot = await current(log);
-    const decision = await judgeEffect(input, record, snapshot);
+    const judged = await judgeEffect(input, record, snapshot);
+    const decision: EffectDecision =
+      judged.kind === "allow" && input.refused !== undefined
+        ? { kind: "deny", reason: input.refused }
+        : judged;
     const refusal = decision.kind === "deny" ? decision.reason : undefined;
-    if (input.authorized !== undefined && input.authorized.refusal !== refusal)
-      throw new ClaimSpent(false);
+    if (
+      (refusal !== undefined && mayMeetAllow(input, record, snapshot, judged)) ||
+      (input.authorized !== undefined && input.authorized.refusal !== refusal)
+    )
+      throw new ClaimSpent(false, refusal);
     await atHead(log, snapshot, () =>
       authorizeHead(
         jobs,
@@ -888,6 +925,22 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
     input.authorized = { seq: snapshot.head.seq, refusal };
     return decision;
   });
+}
+
+/**
+ * Whether another worker of this device can have an "allow" on its way that a refusal on this lease would let through.
+ * The server's authorization names a head, not an outcome. A plain claim can return a lease that others use, and others
+ * can join a lease that this run made. A joined "allow" is harmless while the log still allows the effect. Once it does
+ * not, the lease must be as new as that log. For a recorded "deny" there is no "allow": the log takes one decision.
+ */
+function mayMeetAllow(
+  { madeAt }: Inbound,
+  record: DecisionRecord,
+  { head }: PermissionSnapshot,
+  judged: EffectDecision,
+): boolean {
+  if (record.decision.kind === "deny") return false;
+  return madeAt === undefined || (judged.kind === "deny" && head.seq !== madeAt);
 }
 
 /** Writes nothing, neither to the log nor to the server's job. */
@@ -926,13 +979,14 @@ async function judgeEffect(
   return authorization;
 }
 
+/** The position of the appended record. Undefined: the log already holds a record of this kind for it. */
 export async function appendApproval(
   log: PermissionLog,
   snapshot: PermissionSnapshot,
   record: ApprovalRecord,
-): Promise<boolean> {
+): Promise<number | undefined> {
   const reply = await log.appendApproval?.(snapshot, record);
-  if (reply?.result === "appended") return true;
-  if (reply?.result === "tag_taken") return false;
+  if (reply?.result === "appended") return reply.seq;
+  if (reply?.result === "tag_taken") return undefined;
   throw reply?.result === "behind" ? new LogMoved() : new NoReply();
 }
