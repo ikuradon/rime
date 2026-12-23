@@ -197,6 +197,15 @@ class DevicePermissionLog implements PermissionLog {
     }
   }
 
+  async holds({ head }: PermissionSnapshot): Promise<boolean> {
+    try {
+      const stored = await this.store.read();
+      return stored !== undefined && sameHead(stored.head, head);
+    } catch {
+      return false;
+    }
+  }
+
   private snapshotOf(row: LocalLog): PermissionSnapshot {
     const { state } = row;
     invariant(state !== undefined);
@@ -435,10 +444,15 @@ class DevicePermissionLog implements PermissionLog {
   }
 
   private async appendRow(row: LocalLog, decision: LogRecord): Promise<AppendResult> {
-    await this.store.assertActive();
+    const { direct, store } = this;
     requireRequest(row.state !== undefined, "snapshot");
-    // SW のジョブ（版 2）は、判断したばかりのログの後へ送る。進んでいればサーバが断るので、送る前には読み直さない。
-    const { direct } = this;
+    if (direct) {
+      // SW のジョブ（版 2）は、判断したばかりのログの後へ送る。サーバで進んでいればサーバが断るので、送る前には読み直さない。
+      // この端末のページや別の SW が確かめて保存した、より新しい行だけは、サーバに頼らずここで見る。
+      const stored = await store.read();
+      if (stored === undefined || !sameHead(stored.head, row.head))
+        return { result: "behind", head: stored?.head.seq ?? row.head.seq };
+    } else await store.assertActive();
     const latest = direct ? row : await this.refresh(row.head.seq);
     if (!this.checkWritable(latest)) throw updateRequired;
     // 送る直前の読み直しで、呼び手の行と別の復旧を確かめた（R-c で H+1 を越えた）: 古い行では送らず、読み直させる。

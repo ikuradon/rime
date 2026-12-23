@@ -7,6 +7,7 @@ import type {
   UnsignedNostrEvent,
 } from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
+import { ApiFailure } from "../api/error.ts";
 import { approvalKey, matchesSource, onceSeconds, sameIdentity } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
 import { bunkerNow } from "../sync/bunker.ts";
@@ -177,8 +178,9 @@ interface Inbound {
   refused?: string;
   /**
    * The log to judge the next step from, without reading it again: as this run's own append left it, or as the server
-   * just authorized it. The server compares its head again at that step. Every use takes it away (`newestLog`), so after
-   * a refusal by the server, or any other failure, the log is always read.
+   * just authorized it. The server compares its head again at that step, and before it this device compares the head
+   * with the newest log that it holds itself. Every judgement and append takes it away (`handedOn`), so after a refusal by
+   * the server, or any other failure, the log is always read.
    */
   known?: PermissionSnapshot | undefined;
   /** What the server last authorized this lease for: the position of the log, and the refusal if it is one. */
@@ -260,10 +262,14 @@ async function fromNewestLog<T>(input: Inbound, judge: (fresh: Inbound) => Promi
   }
 }
 
-function newestLog(input: Inbound): Promise<PermissionSnapshot> {
+function handedOn(input: Inbound): PermissionSnapshot | undefined {
   const { known } = input;
   input.known = undefined;
-  return known === undefined ? current(input.options.log) : Promise.resolve(known);
+  return known;
+}
+
+async function stillHeld(log: PermissionLog, snapshot: PermissionSnapshot): Promise<boolean> {
+  return (await log.holds?.(snapshot)) === true;
 }
 
 function leaseEnded({ context: { jobs }, job }: Inbound): boolean {
@@ -335,7 +341,8 @@ function appendCandidate(
 ): Promise<void> {
   const { log } = target.options;
   return fromNewestLog(target, async () => {
-    const snapshot = await newestLog(target);
+    // The append itself compares the head with the newest log of this device.
+    const snapshot = handedOn(target) ?? (await current(log));
     const appended = await appendApproval(log, snapshot, record);
     if (appended === undefined) return;
     // The log confirmed that this very record is the one right after `snapshot`.
@@ -837,7 +844,8 @@ class ClaimSpent extends NoReply {
 }
 
 /**
- * The server carries out an effect only at the head it authorized. When another record came first, only the same
+ * The server carries out an effect only at the head it authorized, and this device sends one only while that head is
+ * still the newest that it has verified itself. When another record came first, only the same
  * outcome at the newer log sends the effect again. `send` repeats the same bytes, as after a lost reply, so a claim
  * never gives a second signature share. A refusal before the server used its nonce keeps the lease. A later one ends
  * it, and only a new claim goes on.
@@ -850,17 +858,21 @@ async function carryOut<T>(
   /* oxlint-disable eslint/no-await-in-loop -- one authorization, then one attempt */
   for (let attempt = 1; ; attempt += 1) {
     const before = input.authorized?.seq;
-    try {
-      return await send();
-    } catch (error) {
-      if (!isApiError(error, "conflict") || attempt === LOG_ATTEMPTS || leaseEnded(input))
-        throw error;
-      input.known = undefined;
-      await authorizeLatest(input, record).catch((failure: unknown) => {
-        throw isApiError(failure, "lease_lost") ? new ClaimSpent(true) : failure;
-      });
-      if (input.authorized?.seq === before) throw error;
-    }
+    let conflict: ApiFailure | undefined;
+    // The page or another worker of this device may have verified a newer log since. That needs no word of the server.
+    if (input.known !== undefined && (await stillHeld(input.options.log, input.known)))
+      try {
+        return await send();
+      } catch (error) {
+        if (!(error instanceof ApiFailure) || error.code !== "conflict") throw error;
+        conflict = error;
+      }
+    if (attempt === LOG_ATTEMPTS || leaseEnded(input)) throw conflict ?? new NoReply();
+    input.known = undefined;
+    await authorizeLatest(input, record).catch((failure: unknown) => {
+      throw isApiError(failure, "lease_lost") ? new ClaimSpent(true) : failure;
+    });
+    if (conflict !== undefined && input.authorized?.seq === before) throw conflict;
   }
   /* oxlint-enable eslint/no-await-in-loop */
 }
@@ -924,7 +936,14 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
     job,
   } = input;
   return fromNewestLog(input, async () => {
-    const snapshot = await newestLog(input);
+    const known = handedOn(input);
+    // `activeSession` gives up on this delivery when the session has changed, before the server compares the head. So a
+    // confirmation is always judged from a real read: a block or a logout that came first is then in it, and is answered.
+    const reuse =
+      known !== undefined &&
+      !confirmsSession(input.request, record) &&
+      (await stillHeld(log, known));
+    const snapshot = reuse ? known : await current(log);
     const judged = await judgeEffect(input, record, snapshot);
     const decision: EffectDecision =
       judged.kind === "allow" && input.refused !== undefined

@@ -237,6 +237,12 @@ export type RotateResult =
 /** An append must use the exact head at which its decision was made. */
 export interface PermissionLog {
   catchUp(minimumSeq?: number): Promise<CatchUpResult>;
+  /**
+   * Whether this device still holds the log of `snapshot` as its newest verified one, and the job may still write. Asks
+   * only the storage of this device, where the page or another worker may have saved a newer log. False also when that
+   * cannot be told: a `catchUp` then gives the reason. Without this method no snapshot is used again.
+   */
+  holds?(snapshot: PermissionSnapshot): Promise<boolean>;
   diagnostic?(): PermissionLogDiagnostic | undefined;
   reconcileOutbound?(): Promise<void>;
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult>;
