@@ -114,6 +114,7 @@ export async function runTransaction<T>(
   let since: number | undefined;
   let database = "";
   for (let tries = 1; ; tries += 1) {
+    const lifetime = connectionState(backingConnection(source)).lifetime();
     const about = { label, mode, stores, tries };
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop -- each try replaces the one the browser ended
@@ -134,6 +135,8 @@ export async function runTransaction<T>(
       }
       // oxlint-disable-next-line eslint/no-await-in-loop -- as above
       await rest(pause * (0.5 + Math.random()), signal);
+      // Closed by its owner meanwhile: nobody would close a connection opened now.
+      if (lifetime.aborted) throw error;
     }
   }
 }
@@ -149,6 +152,8 @@ function runOnce<T>(
 ): Promise<T> {
   const { label, mode, stores } = about;
   return new Promise<T>((resolve, reject) => {
+    // In the turn that starts the transaction: from here on the listener below sees the signal.
+    signal?.throwIfAborted();
     let tx: IDBTransaction;
     try {
       tx = labelled(label, () =>
@@ -166,15 +171,20 @@ function runOnce<T>(
     let result = initial;
     let failure: Error | undefined;
     let reported: DOMException | null | undefined;
-    let stopping = false;
+    let stopped = false;
+    /** Whether Rime ended the transaction. If not, it had ended or was committing already, and its own event tells. */
+    const cancel = (): boolean => {
+      try {
+        if (!stopped) tx.abort();
+        stopped = true;
+      } catch {
+        // Too late.
+      }
+      return stopped;
+    };
     const fail = (error: unknown): void => {
       failure ??= asError(error, "storage failure");
-      try {
-        tx.abort();
-        stopping = true;
-      } catch {
-        // already finished
-      }
+      cancel();
     };
     const abort = (): void => {
       fail(signal?.reason);
@@ -185,12 +195,7 @@ function runOnce<T>(
     };
     /** The connection has to go. WebKit may never answer this abort, so nothing waits for its event. */
     function stop(): void {
-      try {
-        if (!stopping) tx.abort();
-      } catch {
-        // Already committing or finished: its own event tells.
-        return;
-      }
+      if (!cancel()) return;
       end();
       giveUp(tx);
       reject(failure ?? browserEnd(new DOMException("aborted", "AbortError")));
@@ -207,8 +212,9 @@ function runOnce<T>(
     tx.addEventListener("abort", () => {
       end();
       const error = failure ?? tx.error ?? new DOMException("aborted", "AbortError");
-      if (failure === undefined && endedAlone(tx, reported)) {
-        browserEnd(error);
+      // Not `failure`: a signal may fire between the browser's abort and this event.
+      if (!stopped && endedAlone(tx, reported)) {
+        if (failure === undefined) browserEnd(error);
         connectionState(backingConnection(source)).replace(db);
         for (const stopOther of others) stopOther();
         report({
@@ -244,7 +250,6 @@ async function openLive(
   do {
     // oxlint-disable-next-line eslint/no-await-in-loop -- again only after a replacement in between
     db = await cancellable(state.open, signal);
-    signal?.throwIfAborted();
   } while (state.replaced(db));
   return db;
 }

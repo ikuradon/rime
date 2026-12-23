@@ -15,8 +15,8 @@ export function startAbortRows(
   place: Pick<DiagnosticFields, "holder" | "doc" | "run">,
 ): () => void {
   watchBrowserAborts(({ event, database, label, mode, stores, durationMs, tries }) => {
-    // The rows are written there themselves.
-    if (database === DIAGNOSTICS_DB_NAME) return;
+    // The rows are written there themselves. Without a name no open has succeeded, and it may be that database.
+    if (database === DIAGNOSTICS_DB_NAME || database === "") return;
     diagnostics.local(event === "aborted" ? "storage-aborted" : "storage-resumed", {
       ...place,
       ...(label !== undefined && { label }),
