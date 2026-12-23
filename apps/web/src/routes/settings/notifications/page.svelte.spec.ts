@@ -39,7 +39,7 @@ vi.mock("$app/paths", () => ({
 }));
 
 const { default: Notifications } = await import("./+page.svelte");
-const { JOB_NOTICES, NOTICE_ASK, NOTICE_JOB, NOTICE_SHARED_JOB } =
+const { JOB_NOTICES, NOTICE_ASK, NOTICE_JOB, NOTICE_SHARED_JOB, NOTICE_WORKING } =
   await import("../../../lib/worker/notice.ts");
 
 beforeEach(() => {
@@ -97,7 +97,7 @@ test("version 2: defaults, previews and the general notifications around deliver
   expect(details).toHaveProperty("disabled", false);
   expect(automatic).toHaveProperty("disabled", false);
   const delivery = flat(screen.getByText(/処理の結果がすぐに分からない/u).textContent);
-  expect(delivery).toContain(`「${NOTICE_SHARED_JOB}」`);
+  expect(delivery).toContain(`「${NOTICE_WORKING}」か「${NOTICE_SHARED_JOB}」`);
   expect(delivery).toContain(`「${JOB_NOTICES.approval}」`);
   expect(delivery).toContain(`「${JOB_NOTICES.automatic}」のように結果だけを知らせる`);
   const shown = examples().map((example) => flat(example.textContent));
