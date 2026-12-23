@@ -48,10 +48,13 @@
   import { NO_META } from "../client-meta.ts";
   import { confirmView, templateCards } from "../confirm-view.ts";
   import { alwaysConfirmKinds, kindLabel } from "../kinds.ts";
+  import { takeOpened } from "../settle-form.ts";
+  import { keepPage } from "../sheet/auto-navigation.svelte.ts";
   import type { Account } from "../account-flow.ts";
   import Countdown from "./Countdown.svelte";
   import Icon from "./Icon.svelte";
-  import NextApproval, { takeOpened } from "./NextApproval.svelte";
+  import NextApproval from "./NextApproval.svelte";
+  import OtherApprovals from "./OtherApprovals.svelte";
   import Steps, { type Step } from "./Steps.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
@@ -104,7 +107,15 @@
     return () => clearInterval(timer);
   });
 
-  // 結果の画面から開いた依頼は、フォームを初めて出してから少しの間、判断のボタンを止める。
+  // 判断を送っている間と、選びかけの内容がある間は、前面に戻っても別の依頼へ移らない（t541）。
+  $effect(() =>
+    keepPage(
+      () =>
+        phase === "waiting" && (submitting || peerWarningAccepted || template !== defaultTemplate),
+    ),
+  );
+
+  // 自分では押していないのに開いた依頼は、フォームを初めて出してから少しの間、判断のボタンを止める。
   const formReady = $derived(row?.phase === "ready");
   $effect(() => {
     if (!settling || !formReady) return;
@@ -355,6 +366,9 @@
   }
 </script>
 
+{#if phase === "waiting"}
+  <OtherApprovals {job} />
+{/if}
 <h1>{view?.title ?? "要求の確認"}</h1>
 {#if phase === "completed" && result === "signature_expired"}
   <p class="warning" role="status">{requestExpiredNotice}</p>

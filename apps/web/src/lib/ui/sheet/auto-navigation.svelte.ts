@@ -8,7 +8,10 @@
  *   見張りが動いている間（版 2）は `approvals.watching` が真で、シートは帯の枠を先に確保する（R1d-2。帯の出し入れで
  *   本文とボタンを動かさない）。
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
+ * - 前面に戻ったときの着地（t541）は、離れると何かを失うページ（`keepPage`・入れかけの欄・`KEPT_PAGES`）では行わない。
  */
+import { hasUnsentInput } from "../unsent-input.ts";
+import type { WaitingApproval } from "../shared-navigation.ts";
 import type { SurfaceHead } from "../approval-diagnostics.ts";
 
 export interface PendingApprovals {
@@ -23,10 +26,19 @@ const holders = new Set<symbol>();
 const releaseListeners = new Set<() => void>();
 let landing: () => boolean = () => false;
 
-export const approvals = $state<{ pending: PendingApprovals | undefined; watching: boolean }>({
+export const approvals = $state<{
+  pending: PendingApprovals | undefined;
+  watching: boolean;
+  /** この端末の判断を待つ依頼の全部（新しい順）。確認ページの「ほかに」の行が読む。 */
+  waiting: readonly WaitingApproval[];
+}>({
   pending: undefined,
   watching: false,
+  waiting: [],
 });
+/** 登録・端末の追加・復旧の途中のページ。 */
+const KEPT_PAGES: ReadonlySet<string> = new Set(["/register", "/join", "/recover"]);
+const keepers = new Set<() => boolean>();
 let watchers = 0;
 /** 止めている数（画面と試験の読み取り用。判断は `autoNavigationHeld()`）。 */
 export const autoNavigation = $state({ holds: 0 });
@@ -83,4 +95,21 @@ export function provideLandingProbe(probe: () => boolean): () => void {
 
 export function landingInProgress(): boolean {
   return landing();
+}
+
+/** `probe` が真の間は、前面に戻ってもこのページを離れない（ガード・進行中の操作）。返した関数で外す。 */
+export function keepPage(probe: () => boolean): () => void {
+  keepers.add(probe);
+  return () => {
+    keepers.delete(probe);
+  };
+}
+
+export function pageKept(): boolean {
+  return (
+    landing() ||
+    KEPT_PAGES.has(location.pathname) ||
+    [...keepers].some((probe) => probe()) ||
+    hasUnsentInput(document)
+  );
 }

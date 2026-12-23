@@ -292,6 +292,7 @@
       return null;
     },
     available: availability,
+    working: () => addGuard !== null || revocation.sending,
   });
 
   /** URL から開く対象（3.3）。端末の詳細は、読んだ一覧で先頭 16 桁がちょうど一件に合うときだけ。 */
