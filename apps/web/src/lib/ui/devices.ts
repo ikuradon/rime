@@ -137,11 +137,7 @@ export function kitProgress(
   if (list.account_id !== account) return "other";
   const entry = list.devices.find((device) => device.device_key === key);
   if (entry === undefined) return "ended";
-  if (
-    entry.state === "revoked" ||
-    (entry.revocation_at !== undefined && entry.revocation_at <= now)
-  )
-    return "revoked";
+  if (entry.state === "revoked" || kitGraceEnded(entry, now)) return "revoked";
   const own = entry.pairs.filter((pair) => pair.pair_id === pairs?.[pair.purpose]);
   if (entry.state === "enrolling") {
     if (own.some((pair) => pair.state === "revoked")) return "ended";
