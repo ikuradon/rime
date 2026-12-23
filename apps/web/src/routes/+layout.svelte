@@ -17,7 +17,13 @@
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
-  import { autoNavigation, provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import {
+    approvals,
+    autoNavigation,
+    enrolling,
+    pageKept,
+    provideLandingProbe,
+  } from "../lib/ui/sheet/auto-navigation.svelte.ts";
   import {
     pageDocument,
     reportApprovalSurface,
@@ -35,6 +41,7 @@
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
   import { workerUpdates } from "../lib/ui/worker-update.ts";
+  import { followNewerVersion } from "../lib/ui/newer-version.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
   import PermissionNotice from "../lib/ui/components/PermissionNotice.svelte";
@@ -249,6 +256,14 @@
     const updates = workerUpdates(worker);
     if (document.readyState === "complete") void updates.register();
     else window.addEventListener("load", updates.register, { once: true });
+    // t548: メモリに残っていた画面も、前面に戻れば更新を終える。読み込み直しは、作成中のキットの待ちも失う。
+    const newer = followNewerVersion({
+      ask: updates.ask,
+      stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
+      underWay: () =>
+        focused ? approvals.pending !== undefined : enrolling() || app.kitWait !== undefined,
+      busy: () => pageKept() || approvals.pending !== undefined || app.kitWait !== undefined,
+    });
     const db = new Connection();
     // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
     const recordHolder = startWriteMarks(db, "page", pageDocument);
@@ -286,12 +301,16 @@
     clean();
     document.addEventListener("visibilitychange", clean);
     worker?.addEventListener("controllerchange", clean);
-    const cleanupTimer = setInterval(clean, 30_000);
+    const cleanupTimer = setInterval(() => {
+      clean();
+      newer.look();
+    }, 30_000);
     return () => {
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
       window.removeEventListener("load", updates.register);
+      newer.stop();
       updates.stop();
       stop();
       stopLanding();

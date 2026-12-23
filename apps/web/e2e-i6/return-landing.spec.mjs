@@ -3,19 +3,9 @@
 // The page gets nothing but "visible". The API 2 product against the real server, Relay and service worker.
 import { expect } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
-import { button, register } from "./browser.mjs";
+import { button, front, register } from "./browser.mjs";
 import { jobAfter, makeBunkerUri, stage, test } from "./flow.mjs";
 import { relayUrl, webOrigin } from "./server.mjs";
-
-/** Headless Chromium keeps every page in front, so the page is told what a phone tells it. */
-const front = (page, visible) =>
-  page.evaluate(
-    (state) => {
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
-      document.dispatchEvent(new Event("visibilitychange"));
-    },
-    visible ? "visible" : "hidden",
-  );
 
 /** How the page says it came to the confirmation of `job` (設定 → 診断). */
 const landedBy = (page, job) =>
