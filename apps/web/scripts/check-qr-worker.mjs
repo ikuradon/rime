@@ -3,9 +3,12 @@
 // 同一 origin の静的ファイルであること、インライン・Blob・CDN を使わないこと、CSP が worker を自オリジンに限ること。
 import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const out = new URL("../build/", import.meta.url).pathname;
+const out = resolve(
+  new URL("..", import.meta.url).pathname,
+  process.env.RIME_WEB_BUILD_DIR ?? "build",
+);
 const immutable = join(out, "_app/immutable");
 /** @param {string} message @returns {never} */
 function fail(message) {
@@ -75,5 +78,5 @@ if (/blob:|https?:/u.test(directive("default-src") ?? ""))
 const gz = (text) => gzipSync(text, { level: 9 }).length;
 // oxlint-disable-next-line eslint/no-console -- 検査の結果と転送量を記録する
 console.log(
-  `check-qr-worker: ok ${workerName} raw=${Buffer.byteLength(worker)}B gzip=${gz(worker)}B (referenced from ${owners[0].slice(out.length)}); CSP worker-src ${directive("worker-src")}`,
+  `check-qr-worker: ok ${workerName} raw=${Buffer.byteLength(worker)}B gzip=${gz(worker)}B (referenced from ${owners[0].slice(out.length + 1)}); CSP worker-src ${directive("worker-src")}`,
 );

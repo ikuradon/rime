@@ -181,7 +181,9 @@ claim しなかった push を、同じジョブの別の試行が動いてい�
   既定のビルドでは、すべての出力（JS・HTML・JSON）に `sentry`・`rime-obs.json`・観測のイベント名がなく、CSP の
   `connect-src` が `'self'` だけであることを確かめ、そうでなければビルドが失敗する。有効のビルドでは、SW とページの
   両方に SDK があり、`connect-src` が `'self'` と DSN の origin だけで、DSN が HTML に出ないことを確かめる。
-- **CSP**: `connect-src` は既定で `'self'` のまま。`PUBLIC_RIME_OBS_BUILD=1` のときだけ、DSN の origin（スキーム・
+  API の origin を分けたビルド（`PUBLIC_RIME_API_ORIGIN`）では、どちらも `connect-src` にその origin が一つ加わった形と
+  完全に一致することを確かめる。
+- **CSP**: 観測は、既定では `connect-src` に何も足さない。`PUBLIC_RIME_OBS_BUILD=1` のときだけ、DSN の origin（スキーム・
   ホスト・ポートだけ）が足される（`build-config.ts`、試験は `build-config.spec.ts`）。静的ホストが HTTP ヘッダーでも
   同じ CSP を付ける場合は、ヘッダー側にも同じ origin を足す。SW の通信は SW スクリプトの CSP（ヘッダー）に従う。
 

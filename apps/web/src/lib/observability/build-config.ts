@@ -10,7 +10,7 @@ export interface ObservabilityBuild {
   readonly origin: Origin | undefined;
 }
 
-/** CSP のホスト指定（SvelteKit の型）に合う origin。 */
+/** CSP のホスト指定（SvelteKit の型）に合う origin。vite.config.ts は、検査済みの API の origin もこの型で渡す。 */
 export type Origin = `https://${string}.${string}`;
 
 const DISABLED: ObservabilityBuild = { enabled: false, dsn: "", origin: undefined };

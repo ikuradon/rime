@@ -36,9 +36,22 @@ build_products() {
   node apps/web/scripts/check-client-metadata-gate.mjs "$RIME_WEB_BUILD_DIR" "$RIME_KIT_BUILD_DIR"
 }
 build_products legacy "$RIME_WEB_BUILD_DIR-legacy" "$RIME_KIT_BUILD_DIR-legacy"
-# t528: the same product with the app, the API and the kit page on three origins.
-PUBLIC_RIME_API_ORIGIN="https://127.0.0.1:$((base + 3))" \
-  build_products default "$PWD/target/i6-c3/web-separate" "$PWD/target/i6-c3/kit-separate"
+# t528: the same product with the app, the API and the kit page on three origins, through the normal
+# build command and its checks. Neither page may connect anywhere but to itself and the API.
+unset VITE_RIME_JOB_PROTOCOL
+separate_api="https://127.0.0.1:$((base + 3))"
+PUBLIC_RIME_API_ORIGIN="$separate_api" \
+  RIME_WEB_BUILD_DIR="$PWD/target/i6-c3/web-separate" \
+  RIME_KIT_BUILD_DIR="$PWD/target/i6-c3/kit-separate" \
+  just build-ts
+for page in web-separate kit-separate; do
+  policy="$(grep -o 'http-equiv="content-security-policy" content="[^"]*"' "target/i6-c3/$page/index.html")"
+  echo "$page: $policy"
+  if [[ "$policy" != *"; connect-src 'self' $separate_api; "* ]]; then
+    echo "$page: connect-src must be exactly 'self' $separate_api" >&2
+    exit 1
+  fi
+done
 build_products default "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"
