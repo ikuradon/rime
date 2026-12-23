@@ -82,6 +82,7 @@ test.each([
   });
   // どの範囲でも確認なしで署名する例外（Blossom）を、つなぐ前に書く。
   expect(screen.getByTestId("nostrconnect-file-exception").textContent).toContain("Blossom");
+  expect(screen.getByTestId("nostrconnect-replaces").textContent).toContain("前の許可がこの範囲に");
   expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
   void fireEvent.click(approve);
   void fireEvent.click(approve);

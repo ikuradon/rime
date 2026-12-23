@@ -68,9 +68,13 @@ export async function jobAfter(server, client, previous) {
 }
 
 /** API 2: the scope is chosen before the URI exists, and the app that pastes it needs no approval. */
-export async function makeBunkerUri(page) {
-  // Nothing is chosen: 「基本」 is preselected.
-  await page.getByRole("button", { name: /^bunker URI を作る（基本/u }).click();
+export async function makeBunkerUri(page, scope) {
+  if (scope !== undefined)
+    await page.getByRole("radio", { name: new RegExp(`^${scope}`, "u") }).check();
+  // With nothing chosen, 「基本」 is preselected.
+  await page
+    .getByRole("button", { name: new RegExp(`^bunker URI を作る（${scope ?? "基本"}`, "u") })
+    .click();
   return page.getByLabel("bunker URI", { exact: true });
 }
 

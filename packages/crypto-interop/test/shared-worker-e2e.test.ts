@@ -780,7 +780,6 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       };
       await expect(reload(initialSecret)).resolves.toBe(userKey);
       await expect(reload(null)).resolves.toBe(userKey);
-      await expect(reload(fresh)).resolves.toBe(userKey);
       expect((await sessions()).sessions.find((row) => row.client_key === who)).toEqual(before);
       expect((await current(d1.log)).clients.get(who)).toEqual(grants);
       expect((await current(d1.log)).bunker?.secret).toBe(fresh);

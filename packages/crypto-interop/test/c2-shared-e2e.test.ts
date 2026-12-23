@@ -773,6 +773,23 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   }, 60_000);
 
+  /** A live secret with one second left. The product always gives 600; this writes the same record. */
+  async function expiringSecret(): Promise<string> {
+    const secret = opId();
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the log's own append, without the fixed life
+    const writer = d1.log as unknown as {
+      append(after: PermissionSnapshot, record: LogRecord): Promise<AppendResult>;
+    };
+    const written = await writer.append(await current(d1.log), {
+      kind: "issue_secret",
+      secret,
+      permissionsV2: expandTemplate("basic", null),
+      expiresAt: fixture.server.signed(d1.key).now() + 1,
+    });
+    expect(written.result).toBe("appended");
+    return secret;
+  }
+
   test("t507: a used, replaced, cancelled, expired or unknown secret gives the app an error and asks nothing", async () => {
     const used = await bunkerUri("basic");
     const winner = clientKey();
@@ -793,19 +810,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await refuse(secretOf(replaced));
       await refuse(secretOf(cancelled));
       await refuse("5e".repeat(32));
-      const expired = opId();
-      // The product always gives 600 seconds; this writes the same record with one second left.
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the log's own append, without the fixed life
-      const writer = d1.log as unknown as {
-        append(after: PermissionSnapshot, record: LogRecord): Promise<AppendResult>;
-      };
-      const written = await writer.append(await current(d1.log), {
-        kind: "issue_secret",
-        secret: expired,
-        permissionsV2: expandTemplate("basic", null),
-        expiresAt: fixture.server.signed(d1.key).now() + 1,
-      });
-      expect(written.result).toBe("appended");
+      const expired = await expiringSecret();
       await delay(2500);
       await refuse(expired);
       // The app that is connected keeps its session and its scope.
@@ -976,6 +981,110 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     expect(await grants()).toEqual({ signKinds: [...templates.basic], crypto: [] });
   }, 120_000);
 
+  test("t540: a connected app that uses a new URI gets exactly its scope, and an old URI changes nothing", async () => {
+    await ensureBackup();
+    const key = clientKey();
+    const first = await bunkerUri("basic");
+    let client = await bunker(key, first);
+    const api = fixture.server.signed(d1.key);
+    const sessions = () => api.request<ClientSessionList>("GET", "/v1/sessions");
+    try {
+      // The device confirms the session in the log just after it answers.
+      await expect.poll(() => grantsOf(key), { timeout: 15_000 }).toEqual([...templates.basic]);
+      const before = await sessions();
+      const sign = (event: ReturnType<typeof draft>) =>
+        asked(async () => verifyEvent({ ...(await client.signEvent(event)) }));
+      const profile = { ...draft("{}"), kind: 0 };
+      expect(await sign(draft("in the first scope"))).toEqual({ answer: true, asked: [] });
+      expect(await sign(profile)).toEqual({ answer: true, asked: ["sign_event"] });
+
+      // Every device gets the request, and the app sends it once more under the same ID.
+      const second = await bunkerUri("minimal");
+      const login = { id: opId(), method: "connect", params: [signerKey, secretOf(second)] };
+      const answers = () => repliesTo(key).filter(({ id }) => id === login.id);
+      route = everyDevice;
+      await sendNip46(key, login);
+      await expect.poll(() => answers().length, { timeout: 15_000 }).toBeGreaterThan(0);
+      route = primaryOnly;
+      await sendNip46(key, login);
+      const pairing = async () => (await current(d1.log)).pairing?.({ secret: secretOf(second) });
+      await expect
+        .poll(pairing, { timeout: 15_000 })
+        .toMatchObject({ client: getPublicKey(key), state: "connected" });
+      expect(new Set(answers().map(({ result }) => result))).toEqual(new Set(["ack"]));
+      expect((await current(d1.log)).bunker).toBeUndefined();
+      expect(await grantsOf(key)).toEqual([]);
+      // Neither the earlier scope nor the five minutes for the same operation outlive the new connection.
+      for (const event of [draft("after 最小"), profile])
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one client, one request at a time
+        expect(await sign(event)).toEqual({ answer: true, asked: ["sign_event"] });
+
+      // After a reload the app sends a URI again that it has used before.
+      for (const uri of [first, second]) {
+        /* oxlint-disable eslint/no-await-in-loop -- one client, one request at a time */
+        await client.close();
+        client = await bunker(key, uri);
+        expect(await grantsOf(key)).toEqual([]);
+        /* oxlint-enable eslint/no-await-in-loop */
+      }
+      expect(await sessions()).toEqual(before);
+
+      // The app's own request narrows the new scope, as for a new app.
+      const third = secretOf(await bunkerUri("basic"));
+      expect(
+        await rawRequest(key, { method: "connect", params: [signerKey, third, "sign_event:7"] }),
+      ).toMatchObject({ result: "ack" });
+      await expect.poll(() => grantsOf(key), { timeout: 15_000 }).toEqual([7]);
+    } finally {
+      route = primaryOnly;
+      await client.close();
+    }
+  }, 90_000);
+
+  test("t540: a connected app is refused the current URI once it has expired, and keeps its scope", async () => {
+    const key = clientKey();
+    await (await bunker(key, await bunkerUri("basic"))).close();
+    const secret = await expiringSecret();
+    await delay(2500);
+    expect(await rawRequest(key, { method: "connect", params: [signerKey, secret] })).toMatchObject(
+      { error: "secret_invalid" },
+    );
+    expect(await grantsOf(key)).toEqual([...templates.basic]);
+  }, 60_000);
+
+  test("t540: until a new connection is settled nothing the app was allowed before is signed, and one that failed changes nothing", async () => {
+    const key = clientKey();
+    const client = await bunker(key, await bunkerUri("basic"));
+    try {
+      const sign = (event: ReturnType<typeof draft>) =>
+        asked(async () => verifyEvent({ ...(await client.signEvent(event)) }));
+      const profile = { ...draft("{}"), kind: 0 };
+      expect(await sign(profile)).toEqual({ answer: true, asked: ["sign_event"] });
+      // The same operation again within five minutes needs no second approval.
+      expect(await sign(profile)).toEqual({ answer: true, asked: [] });
+
+      const jobId = opId();
+      await append(d1.log, {
+        kind: "decision",
+        client: getPublicKey(key),
+        requestId: jobId,
+        requestHash: jobId,
+        jobId,
+        decision: { kind: "allow" },
+        effect: { kind: "connect", permissionsV2: expandTemplate("minimal", null) },
+        consumeSecret: secretOf(await bunkerUri("minimal")),
+      });
+      expect(await sign(draft("waiting"))).toEqual({ answer: true, asked: ["sign_event"] });
+      expect(await sign(profile)).toEqual({ answer: true, asked: ["sign_event"] });
+      failedJob = jobId;
+      expect(await sign(draft("the new connection failed"))).toEqual({ answer: true, asked: [] });
+      expect(await grantsOf(key)).toEqual([...templates.basic]);
+    } finally {
+      failedJob = undefined;
+      await client.close();
+    }
+  }, 60_000);
+
   test("t507: two apps use one URI at the same moment on two devices: one connects, the other gets an error, a resend repeats the answer", async () => {
     await ensureBackup();
     route = everyDevice;
@@ -1070,8 +1179,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     const key = clientKey();
     const uri = await bunkerUri();
     await (await bunker(key, uri)).close();
-    const freshUri = await bunkerUri();
-    const unusedSecret = required(new URL(freshUri).searchParams.get("secret"));
+    const unusedSecret = secretOf(await bunkerUri());
     const noSecret = new URL(uri);
     noSecret.searchParams.delete("secret");
     const clientPublic = getPublicKey(key);
@@ -1087,7 +1195,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const client = await bunker(key, noSecret.href);
       try {
         await expect(
-          client.sendRequest("connect", [signerKey, unusedSecret, "sign_event:2222"]),
+          client.sendRequest("connect", [signerKey, secretOf(uri), "sign_event:2222"]),
         ).resolves.toBe("ack");
       } finally {
         await client.close();
