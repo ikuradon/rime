@@ -3,9 +3,12 @@
 // `build/rime-obs-files.json` を作る。ページのスタックに残してよいファイル名は、この一覧にあるものだけ
 // （実行時に集めた URL からは作らない）。既定のビルドでは何も作らず、残っていれば消す。
 import { readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-const out = new URL("../build/", import.meta.url).pathname;
+const out = resolve(
+  new URL("..", import.meta.url).pathname,
+  process.env.RIME_WEB_BUILD_DIR ?? "build",
+);
 const target = join(out, "rime-obs-files.json");
 
 /** @param {string} dir @returns {string[]} */

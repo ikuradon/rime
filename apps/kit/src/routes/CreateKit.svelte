@@ -8,7 +8,7 @@
   import { registrationClient } from "../../../web/src/lib/account/writer-client.ts";
   import { ApiClient, ApiFailure } from "../../../web/src/lib/api/index.ts";
   import { acquireRegistration, Connection } from "../../../web/src/lib/storage/index.ts";
-  import { webOrigin, loadKitWasm } from "../../../web/src/lib/account/recovery-runtime.ts";
+  import { apiOrigin, loadKitWasm } from "../../../web/src/lib/account/recovery-runtime.ts";
 
   export interface KitAttempt {
     key: DeviceKey;
@@ -24,7 +24,7 @@
   ): Promise<KitAttempt> {
     const lease = await acquireRegistration(storage, {
       kind: "kit-receive",
-      origin: webOrigin,
+      origin: apiOrigin,
       expected: null,
       ...(signal === undefined ? {} : { signal }),
     });
@@ -32,7 +32,7 @@
     try {
       key = wasm.DeviceKey.generate();
       const api = registrationClient(
-        new ApiClient(webOrigin, jobProtocol, key, fetcher),
+        new ApiClient(apiOrigin, jobProtocol, key, fetcher),
         lease.writer,
       );
       await api.server();
@@ -176,7 +176,7 @@
       await waitForSavedKit({
         wasm: await loadKitWasm(),
         db: storage,
-        origin: webOrigin,
+        origin: apiOrigin,
         file,
         signal: pairingLifetime.signal,
         fetcher: kitFetch,

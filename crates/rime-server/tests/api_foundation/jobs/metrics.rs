@@ -67,6 +67,7 @@ async fn mock_push(f: &Fixture) -> (WebPush, String, JoinHandle<()>) {
     &f.files.vapid_key(),
     &vapid(),
     ORIGIN,
+    ORIGIN,
     destinations,
   )
   .unwrap();

@@ -2,16 +2,20 @@
 // 観測（Sentry）のビルドの検査。`pnpm build` の最後に走る（設計: 既定のビルドには SDK を入れない）。
 //
 // - 既定（PUBLIC_RIME_OBS_BUILD が 1 でない）: どの出力にも SDK・観測のコード・設定ファイル名がなく、
-//   CSP の connect-src は 'self' だけ。
+//   CSP の connect-src は 'self' と、分けたときの API の origin（PUBLIC_RIME_API_ORIGIN）だけ。
 // - 有効（PUBLIC_RIME_OBS_BUILD=1）: SW とページの両方に SDK があり、connect-src に足されたのは DSN の
 //   origin だけで、DSN は HTML・CSP に出ない。
 // どちらも出力の大きさ（raw と gzip）を表示する。
 import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { recoveryOrigins } from "../src/lib/account/recovery-origin.ts";
 import { dsnOrigin } from "../src/lib/observability/build-config.ts";
 
-const out = new URL("../build/", import.meta.url).pathname;
+const out = resolve(
+  new URL("..", import.meta.url).pathname,
+  process.env.RIME_WEB_BUILD_DIR ?? "build",
+);
 /** @param {string} message @returns {never} */
 function fail(message) {
   // oxlint-disable-next-line eslint/no-console -- ビルドの検査の失敗は標準エラーに出す
@@ -36,6 +40,15 @@ const connect = /connect-src ([^;]*)/u.exec(csp)?.[1] ?? fail("the CSP has no co
 
 const enabled = process.env.PUBLIC_RIME_OBS_BUILD === "1";
 const dsn = process.env.PUBLIC_RIME_OBS_SENTRY_DSN ?? "";
+const { apiOrigin } = recoveryOrigins(
+  process.env.PUBLIC_RIME_WEB_ORIGIN,
+  process.env.PUBLIC_RIME_KIT_ORIGIN,
+  process.env.PUBLIC_RIME_API_ORIGIN,
+);
+const expected = ["'self'", apiOrigin, enabled ? dsnOrigin(dsn) : null]
+  .filter((source) => source !== null)
+  .join(" ");
+if (connect.trim() !== expected) fail(`connect-src is "${connect}", expected ${expected}`);
 const sdk = /__SENTRY__|sentry\.javascript\./u;
 const probes = [
   /sentry/iu,
@@ -47,9 +60,6 @@ const probes = [
 ];
 
 if (enabled) {
-  const origin = dsnOrigin(dsn);
-  if (connect.trim() !== `'self' ${origin}`)
-    fail(`observability build: connect-src is "${connect}", expected 'self' ${origin}`);
   if (!sdk.test(sw)) fail("observability build: the Service Worker has no SDK");
   const pages = [...text].filter(
     ([path]) => path.includes("_app/immutable") && sdk.test(text.get(path)),
@@ -86,8 +96,6 @@ if (enabled) {
       if (probe.test(body)) fail(`default build: ${path} contains ${probe}`);
     }
   }
-  if (connect.trim() !== "'self'")
-    fail(`default build: connect-src is "${connect}", expected 'self'`);
 }
 
 /** @param {string[]} items @returns {number} */

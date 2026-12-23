@@ -9,6 +9,7 @@
   import { RecoveryChannel } from "../../../web/src/lib/account/recovery-channel.ts";
   import { RecoveryPeerFailed } from "../../../web/src/lib/account/recovery-peer-failed.ts";
   import {
+    apiOrigin,
     kitOrigin,
     loadKitWasm,
     recoveryError,
@@ -145,7 +146,7 @@
           opened = await RecoveryKit.open(
             await loadKitWasm(),
             db,
-            webOrigin,
+            apiOrigin,
             bytes,
             undefined,
             basis,
@@ -186,7 +187,7 @@
     if (cause instanceof ApiFailure && cause.code === "unavailable") {
       // ログの読取りが 503（L138 で公開鎖を読める適格なキットの外、公開 intent の後、L129 の照合待ち・保留）。
       // 一覧で照合できた回と件数だけを示す。
-      const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
+      const count = await repairTargetCount(await loadKitWasm(), apiOrigin, bytes).catch(() => {});
       if (count === undefined) return false;
       unconfirmedSince = previousSince ?? performance.now();
       pendingFile?.fill(0);
@@ -202,7 +203,7 @@
       const result = await RepairKit.open(
         await loadKitWasm(),
         storage,
-        webOrigin,
+        apiOrigin,
         bytes,
         undefined,
         undefined,
@@ -353,7 +354,7 @@
     await activateReplacementKit(
       await loadKitWasm(),
       storage,
-      webOrigin,
+      apiOrigin,
       attempt.enrollment,
       (file, generation) => {
         status = "";
@@ -395,7 +396,7 @@
       const result = await RepairKit.open(
         await loadKitWasm(),
         db,
-        webOrigin,
+        apiOrigin,
         bytes,
         undefined,
         undefined,

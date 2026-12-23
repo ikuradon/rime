@@ -17,7 +17,7 @@ use axum::{
   Json, Router,
   body::{HttpBody as _, to_bytes},
   extract::{ConnectInfo, Request, State},
-  http::{Method, StatusCode, request::Parts},
+  http::{HeaderValue, Method, StatusCode, request::Parts},
   middleware::{self, Next},
   response::{IntoResponse as _, Response},
   routing::{any, get},
@@ -50,7 +50,7 @@ pub struct Api {
   origin: String,
   info: ServerInfo,
   limits: CreateLimits,
-  kit_origin: Option<axum::http::HeaderValue>,
+  page_origins: Vec<HeaderValue>,
   push_destinations: PushDestinations,
   push_sender: Option<Arc<dyn PushSender>>,
   notification_probe: bool,
@@ -111,7 +111,7 @@ impl Api {
         relay_url,
         server_time: 0,
       },
-      kit_origin: None,
+      page_origins: Vec::new(),
       push_destinations: PushDestinations::default(),
       push_sender: None,
       notification_probe: false,
@@ -162,15 +162,27 @@ impl Api {
   ///
   /// # Errors
   /// The origin is not a canonical Rime origin.
-  pub fn with_kit_origin(mut self, origin: &str) -> Result<Self> {
-    check_origin(origin).map_err(|_| anyhow::anyhow!("invalid RIME_KIT_ORIGIN"))?;
-    self.kit_origin = Some(origin.parse().context("invalid RIME_KIT_ORIGIN")?);
+  pub fn with_kit_origin(self, origin: &str) -> Result<Self> {
+    self.with_page_origin(origin, "invalid RIME_KIT_ORIGIN")
+  }
+
+  /// Allows API requests from the WebApp when it is served from an origin of its own.
+  ///
+  /// # Errors
+  /// The origin is not a canonical Rime origin.
+  pub fn with_app_origin(self, origin: &str) -> Result<Self> {
+    self.with_page_origin(origin, "invalid RIME_APP_ORIGIN")
+  }
+
+  fn with_page_origin(mut self, origin: &str, invalid: &'static str) -> Result<Self> {
+    check_origin(origin).map_err(|_| anyhow::Error::msg(invalid))?;
+    self.page_origins.push(origin.parse().context(invalid)?);
     Ok(self)
   }
 
   /// Adds v1 routes and the restore gate to the server router.
   pub fn attach(self, router: Router) -> Router {
-    let kit_origin = self.kit_origin.clone();
+    let page_origins: Arc<[HeaderValue]> = self.page_origins.clone().into();
     let router = router
       .merge(
         Router::new()
@@ -189,10 +201,10 @@ impl Api {
         Arc::new(pairings::Guard::new(self.pairing_sources)),
         pairings::guard,
       ));
-    match kit_origin {
-      Some(origin) => router.layer(middleware::from_fn_with_state(origin, cors::kit)),
-      None => router,
+    if page_origins.is_empty() {
+      return router;
     }
+    router.layer(middleware::from_fn_with_state(page_origins, cors::pages))
   }
 }
 

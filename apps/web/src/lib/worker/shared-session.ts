@@ -11,7 +11,7 @@ import { gatedFetch } from "./transport.ts";
 
 // oxlint-disable eslint/max-lines-per-function -- a scoped signer owns one WASM key and one transport
 export function openSharedSession(
-  origin: string,
+  page: string,
   clock: ServerClock,
   stage?: SignerOptions["stage"],
 ) {
@@ -21,7 +21,7 @@ export function openSharedSession(
     startRelease: () => void,
     writer?: JobWriter,
   ): Promise<SharedSession | null> => {
-    const rt = await runtime(origin);
+    const rt = await runtime(page);
     signal.throwIfAborted();
     const found = await ready(rt);
     if (found === null) return null;

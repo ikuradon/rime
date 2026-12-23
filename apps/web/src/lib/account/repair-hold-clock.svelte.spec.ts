@@ -28,6 +28,7 @@ vi.mock("./recovery-runtime.ts", () => ({
     return globalThis.location.origin;
   },
   webOrigin: "https://web.example",
+  apiOrigin: "https://api.example",
   storageBlockedMessage: "blocked",
   loadKitWasm: () => Promise.resolve({}),
   recoveryError: (cause: unknown) => (cause instanceof ApiFailure ? cause.code : "error"),
