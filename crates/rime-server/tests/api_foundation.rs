@@ -293,6 +293,97 @@ async fn kit_cors_is_exact_and_only_on_v1() {
   }
 }
 
+// The app and the kit page each on their own origin. What a browser page may read is decided by the preflight and by
+// the permission on the response, so both are checked for every origin.
+#[tokio::test]
+async fn cors_allows_exactly_the_app_and_kit_origins() {
+  use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD,
+    ORIGIN as ORIGIN_HEADER, VARY,
+  };
+
+  const APP: &str = "https://app.rime.example";
+  const KIT: &str = "https://kit.rime.example";
+  let files = Files::new();
+  let api = files.api(files.store(), ORIGIN, Registration::Open);
+  for wrong in [
+    "",
+    "*",
+    "null",
+    "https://*.rime.example",
+    "https://app.rime.example/",
+    "https://app.rime.example,https://other.example",
+    "http://app.rime.example",
+  ] {
+    let refused = api.clone().with_app_origin(wrong);
+    assert_eq!(
+      refused.err().unwrap().to_string(),
+      "invalid RIME_APP_ORIGIN"
+    );
+  }
+  let both = api
+    .clone()
+    .with_kit_origin(KIT)
+    .unwrap()
+    .with_app_origin(APP)
+    .unwrap()
+    .attach(router());
+  let kit_only = api.with_kit_origin(KIT).unwrap().attach(router());
+  for (app, origin, allowed) in [
+    (&both, APP, true),
+    (&both, KIT, true),
+    (&kit_only, KIT, true),
+    (&kit_only, APP, false),
+    (&both, "null", false),
+    (&both, "*", false),
+    (&both, "https://other.example", false),
+    (&both, "https://rime.example", false),
+    (&both, "https://evil.app.rime.example", false),
+    (&both, "https://app.rime.example.attacker.test", false),
+    (&both, "https://evilapp.rime.example", false),
+    (&both, "https://app.rime.example:8443", false),
+    (&both, "https://app.rime.example/", false),
+    (&both, "https://APP.rime.example", false),
+    (&both, "http://app.rime.example", false),
+    (
+      &both,
+      "https://app.rime.example, https://kit.rime.example",
+      false,
+    ),
+  ] {
+    for (method, plain) in [("OPTIONS", StatusCode::FORBIDDEN), ("GET", StatusCode::OK)] {
+      let response = app
+        .clone()
+        .oneshot(
+          Request::builder()
+            .method(method)
+            .uri("/v1/server")
+            .header(ORIGIN_HEADER, origin)
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      let expected = if allowed && method == "OPTIONS" {
+        StatusCode::NO_CONTENT
+      } else {
+        plain
+      };
+      assert_eq!(response.status(), expected, "{method} {origin}");
+      let headers = response.headers();
+      let named = headers.get(ACCESS_CONTROL_ALLOW_ORIGIN);
+      assert_eq!(
+        named.map(axum::http::HeaderValue::as_bytes),
+        allowed.then_some(origin.as_bytes()),
+        "{method} {origin}"
+      );
+      assert!(!headers.contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
+      assert!(headers[VARY].to_str().unwrap().starts_with("Origin"));
+    }
+  }
+}
+
 async fn rejects_outside_preflight(app: &Router, origin: &str) {
   use axum::http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD,
@@ -1160,6 +1251,14 @@ fn binary_validates_before_bind_and_excludes_other_server_and_admin_processes() 
   assert!(invite.status.success());
   let code = String::from_utf8(invite.stdout).unwrap().trim().to_owned();
   assert_eq!(code.len(), 64);
+
+  let wide = files
+    .cli(None, address)
+    .env("RIME_APP_ORIGIN", "*")
+    .output()
+    .unwrap();
+  assert!(!wide.status.success());
+  assert!(String::from_utf8_lossy(&wide.stderr).contains("invalid RIME_APP_ORIGIN"));
   let _server = Running(
     files
       .cli(None, address)

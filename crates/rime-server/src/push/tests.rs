@@ -109,6 +109,7 @@ impl Files {
       &self.root.join("vapid.key"),
       &self.public,
       "https://rime.example",
+      "https://app.rime.example",
       policy,
     )
     .unwrap()

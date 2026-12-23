@@ -51,7 +51,7 @@ struct Inner {
   store: Store,
   clock: Arc<dyn Clock>,
   vapid: Vapid,
-  origin: String,
+  app_origin: String,
   destinations: PushDestinations,
   http: Http,
   connections: Semaphore,
@@ -114,7 +114,8 @@ impl From<Delivery> for PushOutcome {
 }
 
 impl WebPush {
-  /// Loads the signing key and builds the HTTP client.
+  /// Loads the signing key and builds the HTTP client. `origin` is the API's public origin (the VAPID `sub`);
+  /// `app_origin` serves the pages that a notification opens.
   ///
   /// # Errors
   /// The origin, key file, public key, or TLS configuration is invalid.
@@ -124,6 +125,7 @@ impl WebPush {
     path: &Path,
     public_key: &str,
     origin: &str,
+    app_origin: &str,
     destinations: PushDestinations,
   ) -> Result<Self> {
     let vapid = Vapid::load(path, public_key, origin)?;
@@ -132,7 +134,7 @@ impl WebPush {
       store,
       clock,
       vapid,
-      origin: origin.into(),
+      app_origin: app_origin.into(),
       destinations,
       http,
       connections: Semaphore::new(32),
@@ -423,7 +425,10 @@ impl Inner {
         "web_push": 8030,
         "notification": {
           "title": format!("Rime 試験通知 / v7 / {reservation_id}"),
-          "navigate": format!("{}/diagnostics?tap=1&variant=v7&probe={reservation_id}", self.origin),
+          "navigate": format!(
+            "{}/diagnostics?tap=1&variant=v7&probe={reservation_id}",
+            self.app_origin
+          ),
             // Older WebKit also requires the flag inside the notification (296770).
             "mutable": true,
         },
