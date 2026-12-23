@@ -16,6 +16,7 @@ import { kitProgress, type KitScope } from "./devices.ts";
 import type { KitGiveUp } from "./qr-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
+import { forgetRulesMismatch, markRulesMismatch } from "./opened-again.ts";
 import { recordStorageLost } from "./storage-lost.ts";
 import { READ_STALLED_NOTICE, tellStall, whileAnswering } from "./storage-stall.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
@@ -51,7 +52,16 @@ async function permissionStop(
   } catch (cause) {
     if (!(cause instanceof SyncRulesMismatch)) throw cause;
     const { origin, protocol } = api;
-    return { origin, accountId, protocol, reason: "rules_mismatch", at: Date.now() };
+    // サーバの言う規則は確かめられない。ログの異常を示す照合情報は、理由が替わっても画面から消さない（t542）。
+    const verifiedHead = log.diagnostic?.()?.verifiedHead;
+    return {
+      origin,
+      accountId,
+      protocol,
+      reason: "rules_mismatch",
+      at: Date.now(),
+      ...(verifiedHead !== undefined && { verifiedHead }),
+    };
   }
 }
 
@@ -214,9 +224,11 @@ export class AppState {
       if (this.account !== account) return undefined;
       this.publishedMembers = members;
       this.permissionDiagnostic = undefined;
+      forgetRulesMismatch();
       return members;
     } catch (error) {
       const stop = await permissionStop(account, error);
+      if (stop?.reason === "rules_mismatch") markRulesMismatch();
       if (this.account === account) this.permissionDiagnostic = stop;
       throw error;
     }
