@@ -31,8 +31,8 @@ function wakeDuringSwap(page) {
   });
 }
 
-/** The bodies of the notices this device shows, with the instance of each. */
-async function notices(phone) {
+/** The instances of the notices with this text that the device shows, without those in `earlier`. */
+async function notices(phone, text, earlier = []) {
   const worker = phone.context.serviceWorkers().at(-1);
   const shown = await worker.evaluate(async () =>
     (await globalThis.registration.getNotifications()).map(({ body, data }) => ({
@@ -40,9 +40,17 @@ async function notices(phone) {
       instance: data.instance,
     })),
   );
-  return (body) => shown.filter((notice) => notice.body === body).map(({ instance }) => instance);
+  return shown
+    .filter(({ body, instance }) => body === text && !earlier.includes(instance))
+    .map(({ instance }) => instance);
 }
 
+/**
+ * The first API 2 release: the one before the current sync rules (scripts/c3-previous-rules.mjs). Every stage before
+ * `newRules` serves it. With two releases a phone could swap its worker twice, and lose the push that meets the swap.
+ */
+const PREVIOUS_SERVER = process.env["RIME_C3_PREVIOUS_SERVER"];
+const PREVIOUS_WEB = process.env["RIME_C3_PREVIOUS_WEB"];
 const NEW_VERSION = "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
 const NEUTRAL = "要求を受け取りました。開くと状況を確認できます";
 
@@ -56,18 +64,21 @@ async function newRules({ server, client, phone, owner, publicKey }) {
   await client.reconnect();
   const { request, job } = await requestSignature(server, client, "C3 new rules");
 
+  // Requests before the deployment can have left the same neutral text.
+  const earlier = await notices(phone, NEUTRAL);
+  const neutral = () => notices(phone, NEUTRAL, earlier);
+
   await phone.deliver(job);
-  await expect.poll(async () => (await notices(phone))(NEW_VERSION)).toHaveLength(1);
-  const [told] = (await notices(phone))(NEW_VERSION);
-  // The server asks again every 15 s while the request waits.
+  await expect.poll(() => notices(phone, NEW_VERSION)).toHaveLength(1);
+  const told = await notices(phone, NEW_VERSION);
+  // The server asks again every 15 s while the request waits. Each answer has to be there before the next push:
+  // two pushes of one request at the same moment are not what a phone gets.
   await phone.deliver(job);
-  await expect.poll(async () => (await notices(phone))(NEUTRAL)).toHaveLength(1);
-  const [neutral] = (await notices(phone))(NEUTRAL);
+  await expect.poll(neutral).toHaveLength(1);
+  const [second] = await neutral();
   await phone.deliver(job);
-  await expect.poll(async () => (await notices(phone))(NEUTRAL)).not.toEqual([neutral]);
-  const shown = await notices(phone);
-  expect(shown(NEUTRAL)).toHaveLength(1);
-  expect(shown(NEW_VERSION)).toEqual([told]);
+  await expect.poll(neutral).toEqual([expect.not.stringContaining(second)]);
+  expect(await notices(phone, NEW_VERSION)).toEqual(told);
   expect(phone.version()).toBe(installed);
   expect(server.latest(client.key).signed).toBe(0);
 
@@ -119,16 +130,15 @@ async function migration({ world }) {
     await mismatch.page.goto(webOrigin);
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
     await server.restart("legacy");
-    await server.serveBuilds("default");
+    await server.serveBuilds("default", PREVIOUS_WEB);
     await protocolRefusal(server, 2);
     await mismatch.page.reload();
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
   });
 
   await stage("update both profiles, keep A and B, and verify the existing client", async () => {
-    // The first API 2 release here is the one before the current sync rules (scripts/c3-previous-rules.mjs).
-    await server.restart("default", process.env["RIME_C3_PREVIOUS_SERVER"]);
-    await server.serveBuilds("default", process.env["RIME_C3_PREVIOUS_WEB"]);
+    await server.restart("default", PREVIOUS_SERVER);
+    await server.serveBuilds("default", PREVIOUS_WEB);
     await Promise.all([wakeDuringSwap(first.page), wakeDuringSwap(second.page)]);
     await Promise.all([first.ready(owner.key, versions[0]), second.ready(paired.key, versions[1])]);
     await client.reconnect();
