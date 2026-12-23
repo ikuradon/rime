@@ -8,6 +8,9 @@ import type { Jobs } from "./jobs.ts";
 import { fromWire, signingParts, type SignerWasm } from "./wasm.ts";
 
 export type Answer = { result: string; session?: SessionUpdate } | { error: string };
+/** Sends one prepared effect. The caller may send the same bytes again; nothing is signed anew. */
+export type Carry = <T>(send: () => Promise<T>) => Promise<T>;
+export const once: Carry = (send) => send();
 type BeforeSign = (event: UnsignedNostrEvent) => Promise<string | null>;
 
 export interface MethodContext {
@@ -15,6 +18,7 @@ export interface MethodContext {
   jobs: Jobs;
   db: DbSource;
   userKey: string;
+  carry?: Carry;
 }
 
 export async function openShare(
@@ -43,7 +47,7 @@ export async function perform(
   relays: () => readonly string[] | Promise<readonly string[]>,
   beforeSign?: BeforeSign,
 ): Promise<Answer> {
-  const { jobs, userKey } = context;
+  const { jobs, userKey, carry = once } = context;
   const { job_id: id, lease } = job;
   switch (request.method) {
     case "connect":
@@ -65,10 +69,8 @@ export async function perform(
       return sign(context, job, request.event, signatures, beforeSign);
     case "switch_relays": {
       const candidates = [...(await relays())];
-      const { ready } = await jobs.step(
-        id,
-        { step: "prepare_relays", lease, relays: candidates },
-        "prepare_relays",
+      const { ready } = await carry(() =>
+        jobs.step(id, { step: "prepare_relays", lease, relays: candidates }, "prepare_relays"),
       );
       return ready.length === 0
         ? { result: "null" }
@@ -91,7 +93,7 @@ async function sign(
   inherited: UserSignature[],
   beforeSign: BeforeSign | undefined,
 ): Promise<Answer> {
-  const { wasm, jobs, userKey } = context;
+  const { wasm, jobs, userKey, carry = once } = context;
   const eventId = wasm.eventId(event);
   const previous = job.progress.user_signature ?? inherited[0];
   if (previous !== undefined) return verify(wasm, event, userKey, eventId, previous);
@@ -102,16 +104,13 @@ async function sign(
       const error = await beforeSign(event);
       if (error !== null) return { error };
     }
-    const reply = await jobs.step(
-      job.job_id,
-      {
-        step: "sign_user_event",
-        lease: job.lease,
-        event_id: eventId,
-        ...signingParts(wasm, share, event, job.user_commitment),
-      },
-      "sign_user_event",
-    );
+    const signed = {
+      step: "sign_user_event",
+      lease: job.lease,
+      event_id: eventId,
+      ...signingParts(wasm, share, event, job.user_commitment),
+    } as const;
+    const reply = await carry(() => jobs.step(job.job_id, signed, "sign_user_event"));
     return verify(wasm, event, userKey, eventId, reply.signature);
   } finally {
     share.free();
@@ -139,17 +138,19 @@ async function crypt(
   job: JobClaim,
   request: Extract<Nip46Request, { peer: string }>,
 ): Promise<Answer> {
-  const { wasm, jobs, userKey } = context;
+  const { wasm, jobs, userKey, carry = once } = context;
   const error = request.method.startsWith("nip04_") ? "nip04_failed" : "nip44_failed";
   if (job.progress.ecdh_peer !== undefined && job.progress.ecdh_peer !== request.peer)
     return { error };
 
   const share = await openShare(context, job.user_pair, "user", userKey);
   try {
-    const reply = await jobs.step(
-      job.job_id,
-      { step: "ecdh_partial", lease: job.lease, peer: request.peer },
-      "ecdh_partial",
+    const reply = await carry(() =>
+      jobs.step(
+        job.job_id,
+        { step: "ecdh_partial", lease: job.lease, peer: request.peer },
+        "ecdh_partial",
+      ),
     );
     try {
       const key = wasm.ecdhComplete(share, request.peer, fromWire(reply.partial));

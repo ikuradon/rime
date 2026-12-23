@@ -59,6 +59,8 @@ const FALLBACK_QUEUE_MS = 350;
 const COMMON_ATTEMPT_MS = 200;
 const COMMON_ATTEMPTS = 3;
 const commonDisplaySuperseded = new Error("common_display_superseded");
+/** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
+const TURN_MS = 5_000;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 /**
@@ -708,6 +710,22 @@ export class SharedWorker {
       });
   }
 
+  /**
+   * Requests of one account take turns, so that they do not spoil each other's place in the permission log. This only
+   * saves retries: the log and the server refuse a stale one, whoever wrote in between. So a slow request passes the
+   * turn on after `TURN_MS`, and another SW global or device needs no lock.
+   */
+  private inTurn(account: string, work: (pass: () => void) => Promise<void>): Promise<void> {
+    return this.present(`log:${account}`, async (pass) => {
+      const timer = setTimeout(pass, TURN_MS);
+      try {
+        await work(pass);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  }
+
   private async currentNotice(
     trace?: (event: "notice-lookup-timeout" | "notice-lookup-failed") => void,
   ) {
@@ -847,26 +865,28 @@ export class SharedWorker {
             setTimeout(resolve, PUSH_LOCK_DELAY_MS);
           });
         const acquired = await this.withJob(account, job, async (writer) => {
-          await this.bounded(async (session, signal) => {
-            if (session.account !== account) return;
-            if (session.writer === undefined) {
-              const ref = session.current;
-              if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
-                throw jobFenceRejected;
-              session.writer = writer;
-            }
-            const outcome = await session.jobs.outcome(job);
-            signal.throwIfAborted();
-            // Test builds only: the condition folds to false in every other build, which drops the hook's call.
-            const scoped =
-              // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
-              typeof RIME_PUSH_DELIVERY_DROP === "boolean" &&
-              RIME_PUSH_DELIVERY_DROP &&
-              delivery !== undefined
-                ? (this.options.pushSignal?.(signal) ?? signal)
-                : signal;
-            await this.process(session, outcome, scoped, delivery, start);
-          }, writer);
+          await this.inTurn(account, (pass) =>
+            this.bounded(async (session, signal) => {
+              if (session.account !== account) return;
+              if (session.writer === undefined) {
+                const ref = session.current;
+                if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
+                  throw jobFenceRejected;
+                session.writer = writer;
+              }
+              const outcome = await session.jobs.outcome(job);
+              signal.throwIfAborted();
+              // Test builds only: the condition folds to false in every other build, which drops the hook's call.
+              const scoped =
+                // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
+                typeof RIME_PUSH_DELIVERY_DROP === "boolean" &&
+                RIME_PUSH_DELIVERY_DROP &&
+                delivery !== undefined
+                  ? (this.options.pushSignal?.(signal) ?? signal)
+                  : signal;
+              await this.process(session, outcome, scoped, delivery, start, pass);
+            }, writer),
+          );
         });
         if (acquired) return;
       }
@@ -956,6 +976,7 @@ export class SharedWorker {
     signal: AbortSignal,
     delivery: Delivery | undefined,
     start: boolean,
+    pass: () => void,
   ): Promise<void> {
     const { account, device, jobs, log } = session;
     const job = outcome.job_id;
@@ -967,6 +988,7 @@ export class SharedWorker {
           if (asked === undefined) delete delivery.asked;
           else delivery.asked = asked;
         });
+        pass();
         await this.after(session, outcome, result, signal, delivery);
       } else if (outcome.state !== "open") {
         if (delivery !== undefined) delivery.known = endedAs(outcome);
@@ -1081,6 +1103,7 @@ export class SharedWorker {
         else delivery.asked = asked;
       });
       this.held.delete(job);
+      pass();
       await this.after(session, outcome, result, signal, delivery);
     } catch (error) {
       if (
