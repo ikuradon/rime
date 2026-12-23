@@ -41,6 +41,7 @@ export {
 } from "./current-device.ts";
 export { answerRecovery, recoveryFollowup, type RecoveryFollowup } from "./recovery-followup.ts";
 export { withJobWriter, fenceJob, type JobWriter } from "./job-writer.ts";
+export { jobTakenOver } from "./job-takeover.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {
   DeviceAccountRecord,
