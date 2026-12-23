@@ -143,9 +143,9 @@
     asking = true;
     try {
       const record = await requestRecord(account, job, fence);
-      if (record === undefined) return;
-      ({ arrivedAt, reconnected } = record);
-      learned = fence;
+      arrivedAt = record.arrivedAt ?? arrivedAt;
+      reconnected = record.reconnected ?? false;
+      if (record.reconnected !== undefined) learned = fence;
     } catch {
       // 経過時間を出さないだけ。次の読みでもう一度試す。
     } finally {

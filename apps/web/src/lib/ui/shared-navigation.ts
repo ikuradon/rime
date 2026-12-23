@@ -258,19 +258,21 @@ function arrivedAt({ shared }: PermissionSnapshot, job: string): number | undefi
 /**
  * What the confirmation page tells about one wait of a request, from a single read of the ledger. `reconnected`: the user
  * was asked before, and a connection of the app was approved between that wait and this one, so the earlier answer does
- * not count (4.4.7). A checkpoint can drop the earlier wait; then the page does not know, and says nothing.
+ * not count (4.4.7). It is absent while the ledger does not have this wait. A checkpoint can drop the earlier wait; then
+ * the page does not know, and says nothing.
  */
 export async function requestRecord(
   account: Account,
   job: string,
   fence: number,
-): Promise<{ arrivedAt: number | undefined; reconnected: boolean } | undefined> {
+): Promise<{ arrivedAt: number | undefined; reconnected?: boolean }> {
   const snapshot = await current(account.log);
   const waits = [...(snapshot.shared?.pendingApprovals.values() ?? [])].filter(
     ({ record }) => record.jobId === job,
   );
   const wait = waits.find(({ record }) => record.approvalFence === fence);
-  if (wait === undefined) return undefined;
+  const arrived = arrivedAt(snapshot, job);
+  if (wait === undefined) return { arrivedAt: arrived };
   const { client } = wait.record;
   const connections = [...snapshot.pending.values()].flatMap(({ originSeq, record }) =>
     record.kind === "decision" && record.client === client && record.effect?.kind === "connect"
@@ -279,7 +281,7 @@ export async function requestRecord(
   );
   connections.push(snapshot.connectionSeq?.(client) ?? 0);
   return {
-    arrivedAt: arrivedAt(snapshot, job),
+    arrivedAt: arrived,
     reconnected: waits.some(
       ({ originSeq, record }) =>
         record.approvalFence < fence &&
