@@ -116,7 +116,7 @@ test.each([
   await waitFor(() => {
     expect(view.getByTestId("request-age").textContent).toContain("届いてから");
   });
-  expect(view.queryByText(/つなぎ直しで、もう一度/u) !== null).toBe(told);
+  expect(view.queryByText(/つなぎ直しで、聞き直して/u) !== null).toBe(told);
 });
 
 test.each([

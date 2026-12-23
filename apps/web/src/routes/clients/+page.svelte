@@ -1468,7 +1468,7 @@
     </div>
 
     {#if stalled}
-      <p class="error" role="alert">{READ_STALLED_NOTICE}{loaded ? OLD_BELOW : ""}</p>
+      <p class="error" role="alert">{READ_STALLED_NOTICE}{rows.length > 0 ? OLD_BELOW : ""}</p>
     {:else if !loaded}
       <p role="status">読み込んでいます…</p>
     {:else if rows.length === 0}

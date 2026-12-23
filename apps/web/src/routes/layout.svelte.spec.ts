@@ -3,6 +3,7 @@ import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { createRawSnippet, flushSync } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { confirmUrl } from "../lib/ui/confirm-contract.ts";
+import type { NewerVersionOptions } from "../lib/ui/newer-version.ts";
 
 const register = vi.hoisted(() =>
   vi.fn<(url: string, options: unknown) => Promise<void>>(() => Promise.resolve()),
@@ -32,6 +33,13 @@ vi.mock("../lib/ui/shared-navigation.ts", () => ({
     fixtures.autoNavigate = navigate;
     banner(2, fixtures.pending);
     return { stop() {}, recheck() {} };
+  },
+}));
+const newer = vi.hoisted(() => ({ options: undefined as NewerVersionOptions | undefined }));
+vi.mock("../lib/ui/newer-version.ts", () => ({
+  followNewerVersion: (options: NewerVersionOptions) => {
+    newer.options = options;
+    return { look() {}, stop() {} };
   },
 }));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto }));
@@ -243,6 +251,21 @@ test("t542: while the storage does not answer, the line 承認待ち says so ins
   } finally {
     approvals.stalled = false;
   }
+});
+
+test("t542: while the storage does not answer, a request may wait, so an old page is not replaced", () => {
+  const url = new URL(confirmUrl("a".repeat(64), "b".repeat(64), 2000), "https://rime.example");
+  renderReady(`${url.pathname}${url.search}`);
+  expect(approvals.pending).toBeUndefined();
+  const state = () => ({ busy: newer.options?.busy(), underWay: newer.options?.underWay() });
+  const before = state();
+  approvals.stalled = true;
+  const during = state();
+  approvals.stalled = false;
+  expect([before, during]).toEqual([
+    { busy: false, underWay: false },
+    { busy: true, underWay: true },
+  ]);
 });
 
 const tabs = [

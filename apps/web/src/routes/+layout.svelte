@@ -18,6 +18,7 @@
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
   import {
+    approvalMayWait,
     approvals,
     autoNavigation,
     enrolling,
@@ -267,8 +268,8 @@
       ask: updates.ask,
       stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
       underWay: () =>
-        focused ? approvals.pending !== undefined : enrolling() || app.kitWait !== undefined,
-      busy: () => pageKept() || approvals.pending !== undefined || app.kitWait !== undefined,
+        focused ? approvalMayWait() : enrolling() || app.kitWait !== undefined,
+      busy: () => pageKept() || approvalMayWait() || app.kitWait !== undefined,
     });
     const db = new Connection();
     // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。

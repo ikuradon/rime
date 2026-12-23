@@ -76,6 +76,11 @@ export function setPendingApprovals(pending: PendingApprovals | undefined): void
   approvals.pending = pending;
 }
 
+/** 判断を待つ依頼がありうる。箱が応答しない間は、件数を下げていても、無いとは言えない（t542）。 */
+export function approvalMayWait(): boolean {
+  return approvals.pending !== undefined || approvals.stalled;
+}
+
 /** 見張りが動き始めた（版 2）。返した関数で終わりを知らせる（何度呼んでもよい）。 */
 export function startWatchingApprovals(): () => void {
   watchers += 1;

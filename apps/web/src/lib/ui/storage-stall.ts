@@ -91,8 +91,10 @@ export const PAGE_READ_MS = 4000;
 /**
  * Settles with `work`, which this never stops. While `work` runs, `show` is told whether the main database answers: a
  * page that stands at 「読み込んでいます…」 then says why. The wait alone proves nothing, because `work` may wait for the
- * server. The question goes through a connection of its own, so that its timeout ends nothing of the page, and only
- * while the page is visible (a hidden or freezing page starts no readwrite).
+ * server. The question goes through a connection of its own, so that ending it ends nothing of the page, and only while
+ * the page is visible (a hidden or freezing page starts no readwrite). One without an answer waits on, as in
+ * `DecisionGuard`, until the storage answers, `work` ends or the page is hidden: ending it at its timeout would close
+ * the connection (t544), and the next one would follow every few seconds.
  */
 export function tellStall<T>(work: Promise<T>, show: (stalled: boolean) => void): Promise<T> {
   const over = new AbortController();
@@ -110,10 +112,18 @@ async function ask(over: AbortSignal, show: (stalled: boolean) => void): Promise
     await sleep(PAGE_READ_MS, over);
     if (over.aborted) break;
     if (document.visibilityState !== "visible") continue;
-    const probe = await probeMainDatabase((db ??= new Connection()));
-    if (over.aborted) break;
-    show(probe.result === "timeout");
+    const until = new AbortController();
+    const withdraw = (): void => {
+      if (over.aborted || document.visibilityState !== "visible") until.abort();
+    };
+    over.addEventListener("abort", withdraw, { once: true });
+    document.addEventListener("visibilitychange", withdraw);
+    const probe = await probeMainDatabase((db ??= new Connection()), until.signal);
+    // A withdrawn question says nothing about the storage.
+    if (!until.signal.aborted) show(probe.result === "timeout");
     await Promise.race([probe.settled, aborted(over)]);
+    over.removeEventListener("abort", withdraw);
+    document.removeEventListener("visibilitychange", withdraw);
   }
   /* oxlint-enable eslint/no-await-in-loop */
   db?.close();

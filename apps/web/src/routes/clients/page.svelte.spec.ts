@@ -447,6 +447,26 @@ test("t542: a list that waits for a storage without an answer says so, and that 
   }
 });
 
+test("t542: an empty list has nothing below that could be old", async () => {
+  mocks.listClients.mockResolvedValue([]);
+  render(Page);
+  await screen.findByText(/まだアプリはありません/u);
+  await waitForListIdle();
+  mocks.listClients.mockReturnValue(new Promise(() => {}));
+  const stall = holdReadwrites("rime");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    screen.getByRole("button", { name: "一覧を更新する" }).click();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screen.getByRole("alert").textContent).toBe(READ_STALLED_NOTICE);
+    });
+  } finally {
+    vi.useRealTimers();
+    stall.restore();
+  }
+});
+
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
   mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
