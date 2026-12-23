@@ -1,7 +1,8 @@
 /* oxlint-disable typescript/no-unsafe-assignment -- The manifest, which CI checks, is read as JSON. */
 // t533: makes the release before the current sync rules out of the C3 products, for the test of a deployment that
 // changes `rules_id`. The newest entry of the manifest is blanked with spaces of the same length in rime-server, the
-// WASM package and the scripts, so that no second Rust build is needed.
+// WASM package and the scripts, so that no second Rust build is needed. The page files also get a version name of their
+// own, as every build has one.
 //
 //   node scripts/c3-previous-rules.mjs <web build> <new web build> <rime-server> <new rime-server>
 import { createHash } from "node:crypto";
@@ -43,6 +44,10 @@ function blank(text, name) {
   return text.slice(0, start) + entry.replaceAll(/[^\n]/gu, " ") + text.slice(start + entry.length);
 }
 
+/** @type {{ version: string }} */
+const { version } = JSON.parse(readFileSync(join(web, "_app", "version.json"), "utf8"));
+const previousVersion = `0${version.slice(1)}`;
+
 /** @param {string} html */
 function inlineHashes(html) {
   return [...html.matchAll(/<script[^>]*>([^]*?)<\/script>/gu)].map(([, script]) =>
@@ -74,7 +79,8 @@ for (const file of readdirSync(previousWeb, { recursive: true, encoding: "utf8" 
   const before = readFileSync(path, "latin1");
   let text = blank(before, file);
   if (text !== before) patched.add(file === "service-worker.js" ? file : kind);
-  if (kind !== ".wasm") text = text.replaceAll("/immutable/", "/immutabl0/");
+  if (kind !== ".wasm")
+    text = text.replaceAll("/immutable/", "/immutabl0/").replaceAll(version, previousVersion);
   if (kind === ".html") text = renewPolicy(before, text);
   if (text !== before) writeFileSync(path, text, "latin1");
 }

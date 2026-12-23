@@ -52,6 +52,18 @@ export function workerUpdates(container: ServiceWorkerContainer) {
       }
     },
     /**
+     * t548: look for a new worker now, as the load of a page does. The browser compares the script and installs a
+     * changed one, and `register` sees it through. Silent without network.
+     */
+    async ask(this: void): Promise<void> {
+      try {
+        const registration = await container.getRegistration();
+        if (!signal.aborted && !replacing(registration)) await registration?.update();
+      } catch {
+        // The next question or the next start of the app.
+      }
+    },
+    /**
      * Send a message of the page's own to the controlling worker, unless a newer one is about to replace it. The browser
      * is asked each time: at the start of a page a worker can already wait before `register` has answered.
      */
