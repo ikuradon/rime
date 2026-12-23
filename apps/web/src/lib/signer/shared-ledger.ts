@@ -224,7 +224,9 @@ async function confirmedOutcome(snapshot: PermissionSnapshot, jobs: Jobs, id: st
   return null;
 }
 
-type EffectDecision = { kind: "allow"; validBefore?: number } | { kind: "deny"; reason: string };
+export type EffectDecision =
+  | { kind: "allow"; validBefore?: number }
+  | { kind: "deny"; reason: string };
 
 /** Revalidate an appended decision from the supplied latest head before any effect. */
 export function sharedEffect(
@@ -264,35 +266,27 @@ export function sharedEffect(
   return { kind: "allow", validBefore };
 }
 
-/** The caller repeats evaluation and authorization whenever its verified head or lease changes. */
-export async function authorizeSharedEffect(
+/** Lets the server carry out effects of this lease at the head that the caller judged, and at no other. */
+export async function authorizeHead(
   jobs: Jobs,
-  request: RequestIdentity,
+  jobId: string,
   lease: LeaseRef,
-  snapshot: PermissionSnapshot,
-  context: BindingContext,
-): Promise<EffectDecision> {
-  if (
-    jobs.api.protocol !== 2 ||
-    snapshot.memberVersion === undefined ||
-    snapshot.members === undefined
-  )
+  { head, memberVersion, members }: PermissionSnapshot,
+  validBefore?: number,
+): Promise<void> {
+  if (jobs.api.protocol !== 2 || memberVersion === undefined || members === undefined)
     throw new ApiFailure("unavailable");
-  const decision = sharedEffect(snapshot, request, context, jobs.api.now());
   await jobs.step(
-    request.jobId,
+    jobId,
     {
       step: "authorize",
       lease,
-      sync_head: snapshot.head,
-      member_version: snapshot.memberVersion,
-      ...(decision.kind === "allow" && decision.validBefore !== undefined
-        ? { valid_before: decision.validBefore }
-        : {}),
+      sync_head: head,
+      member_version: memberVersion,
+      ...(validBefore === undefined ? {} : { valid_before: validBefore }),
     },
     "authorized",
   );
-  return decision;
 }
 
 /** Selected successful replies can be republished only in their original authorization. */
