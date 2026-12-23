@@ -305,7 +305,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
     });
 
     await stage("R-c2: N signs with a new approval and the original user key", async () => {
-      const key = db.devices().find(({ name }) => name === "Recovered browser").key;
+      const key = db.devices().find(({ name }) => name === "復旧したブラウザ").key;
       await signWithNewApproval(world, recovered, key, userKey, "new approval on N");
     });
 
@@ -319,7 +319,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       expect(["active", "revocation_pending"]).toContain(state(other.key));
       expect(
         rows.some(
-          ({ name, state: current }) => name === "Recovered browser" && current === "active",
+          ({ name, state: current }) => name === "復旧したブラウザ" && current === "active",
         ),
       ).toBe(true);
       const seconds = (measured.published - measured.begin) / 1000;
@@ -347,7 +347,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         await expect(stopped).toHaveCount(0, { timeout: 60_000 });
         await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
         await paired.page.goto(`${webOrigin}/devices`);
-        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        await expect(paired.page.getByText("復旧したブラウザ").first()).toBeVisible();
         const pairedKey = db.devices().find(({ name }) => name === "Paired browser").key;
         await paired.ready(pairedKey);
         await oldPermissionStopped(server, existingClient, paired, userKey);
@@ -369,7 +369,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         expect(rows.find((row) => row.key === other.key)?.state).toBe("revoked");
         expect(
           rows.filter(
-            ({ name, state: current }) => name === "Recovered browser" && current === "active",
+            ({ name, state: current }) => name === "復旧したブラウザ" && current === "active",
           ),
         ).toHaveLength(2);
         const recipient = rows.find(({ key, kit }) => kit === null && !before.has(key));
@@ -431,7 +431,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         expect(db.devices().find(({ key }) => key === fixtureWriter.key)?.state).toBe("revoked");
         expect(server.keys()).toEqual(originalKeys);
         await paired.page.goto(`${webOrigin}/devices`);
-        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        await expect(paired.page.getByText("復旧したブラウザ").first()).toBeVisible();
         await expect(stopped).toHaveCount(0);
       } finally {
         fixtureWriter.free();

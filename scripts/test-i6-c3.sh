@@ -51,7 +51,7 @@ RIME_C3_SPKI="$(openssl x509 -in "$RIME_C3_TLS/cert.pem" -pubkey -noout |
   openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)"
 export RIME_C3_SPKI
 
-echo 'Starting the C3 browser tests (300 second budget)'
+echo 'Starting the C3 browser tests (360 second budget)'
 echo 'Starting the C3 browser tests' >> target/i6-c3/diagnostics/stages.log
 status=0
 time pnpm --filter @rime/web exec playwright test --config playwright.i6-c3.config.mjs || status=$?

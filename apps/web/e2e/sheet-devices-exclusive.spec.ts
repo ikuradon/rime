@@ -189,10 +189,10 @@ test("失効の取り消しも同じ排他（同じ端末の失効と取り消�
   const b = dialog(second, KIT);
   await expect(b.getByText(ELSEWHERE)).toBeVisible();
   await expect(b.getByRole("button", { name: "失効を取り消す" })).toBeDisabled();
-  await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
+  await expect(b.getByRole("button", { name: "失効する" })).toHaveCount(0);
   await expect.poll(async () => (await devicesLog(first)).cancelCalls).toBe(1);
   await devicesHook(first, "finishRevoke");
-  await expect(b.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await expect(b.getByRole("button", { name: "失効を取り消す" })).toBeEnabled();
 });
 
 test("送っている間に再読み込みしたら、一覧を照合するまで送れない", async ({ page }) => {
@@ -365,7 +365,7 @@ test("F1b-1: 世代を書けない間は二つの文書を止め、発行直後�
   await expect(a.getByText(UNWRITABLE)).toBeVisible();
   await a.getByRole("button", { name: "確かめる", exact: true }).click();
   await expect(a.getByText(UNWRITABLE)).toBeVisible();
-  await expect(a.getByRole("button", { name: "失効する" })).toBeDisabled();
+  await expect(a.getByRole("button", { name: "失効を取り消す" })).toBeDisabled();
 
   await second.goto("/settings");
   await breakStorage(second, "done");

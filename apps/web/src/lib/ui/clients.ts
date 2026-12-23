@@ -88,7 +88,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       .map((row) => [row.client_key, row] as const),
   );
   const shared = settings.api.protocol === 2;
-  const used = lastUsedOf(snapshot.shared?.history);
+  const used = lastUsedOf(snapshot.shared);
   const rows = new Map<string, ClientRow>();
   for (const [client, state] of snapshot.clients) {
     const logoutOperation = pending.get(client);

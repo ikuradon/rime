@@ -1,20 +1,9 @@
 <script lang="ts">
-  let { label, value }: { label: string; value: string } = $props();
-  let copied = $state(false);
+  import CopyButton from "./CopyButton.svelte";
 
-  async function copy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(value);
-      copied = true;
-    } catch {
-      copied = false;
-    }
-  }
+  let { label, value }: { label: string; value: string } = $props();
 </script>
 
 <label for="copy-{label}">{label}</label>
 <textarea id="copy-{label}" readonly rows="3" spellcheck="false" {value}></textarea>
-<div class="actions">
-  <button type="button" class="secondary" onclick={copy}>コピーする</button>
-  {#if copied}<span role="status" class="muted">コピーしました。</span>{/if}
-</div>
+<CopyButton {value} />

@@ -25,12 +25,16 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
 use crate::{
-  observability::{ErrorType, report},
+  observability::{ErrorType, PushFailure, push_failed, report},
   ports::{PushOutcome, PushSender, PushTarget},
   store::{Clock, Id, PushDelivery, PushGuard, Store, jobs::ApprovalPush},
 };
 
-use self::{destination::DestinationError, http::Http, vapid::Vapid};
+use self::{
+  destination::DestinationError,
+  http::{Http, PostError},
+  vapid::Vapid,
+};
 
 pub use destination::PushDestinations;
 pub use vapid::generate;
@@ -192,8 +196,9 @@ impl WebPush {
         Some(work.version),
       )
       .await;
-    let retry = (outcome == Delivery::Retry).then(|| self.0.clock.now().saturating_add(5));
-    self.0.store.finish_approval_push(work, retry).await
+    let now = self.0.clock.now();
+    let retry = (outcome == Delivery::Retry).then(|| now.saturating_add(5));
+    self.0.store.finish_approval_push(work, retry, now).await
   }
 
   async fn deliver_queued(&self, work: PushDelivery) -> Result<()> {
@@ -222,34 +227,37 @@ impl WebPush {
     expires: Option<u64>,
     expected_version: Option<u64>,
   ) -> Delivery {
-    let (device, version, subscription, active_only) = match target {
-      PushTarget::Device(key) => {
-        let key = key.to_bytes();
+    let device = match &target {
+      PushTarget::Device(key) => key.to_bytes(),
+      PushTarget::Snapshot { device_key, .. } => device_key.to_bytes(),
+    };
+    let job = match message {
+      PushMessage::Job { job_id, .. } => Some(job_id),
+      _ => None,
+    };
+    let failed = |failure| push_failed(failure, &device, job);
+    let (version, subscription, active_only) = match target {
+      PushTarget::Device(_) => {
         let active_only = !matches!(message, PushMessage::Enrollment { .. });
         match self
           .0
           .store
-          .push_subscription(key, self.0.clock.now(), active_only)
+          .push_subscription(device, self.0.clock.now(), active_only)
           .await
         {
-          Ok(Some((version, subscription))) => (key, version, subscription, Some(active_only)),
+          Ok(Some((version, subscription))) => (version, subscription, Some(active_only)),
           Ok(None) => return Delivery::Failed,
           Err(_) => {
-            report(ErrorType::PushDelivery);
+            failed(PushFailure::Storage);
             return Delivery::Retry;
           }
         }
       }
       PushTarget::Snapshot {
-        device_key,
         subscription_version,
         subscription,
-      } => (
-        device_key.to_bytes(),
-        subscription_version,
-        subscription,
-        None,
-      ),
+        ..
+      } => (subscription_version, subscription, None),
     };
     if expected_version.is_some_and(|expected| expected != version) {
       return Delivery::Failed;
@@ -267,14 +275,22 @@ impl WebPush {
       ),
     )
     .await
-    .unwrap_or_else(|_| {
-      report(ErrorType::PushDelivery);
-      Delivery::Retry
+    .unwrap_or(Err(PushFailure::Timeout))
+    .unwrap_or_else(|failure| {
+      failed(failure);
+      match failure {
+        PushFailure::Http(status) => classify(status, version),
+        PushFailure::Destination | PushFailure::Request => Delivery::Failed,
+        PushFailure::Timeout
+        | PushFailure::Connection
+        | PushFailure::Dns
+        | PushFailure::Storage => Delivery::Retry,
+      }
     });
     if let Delivery::Gone(version) = outcome
       && self.0.store.clear_gone_push(device, version).await.is_err()
     {
-      report(ErrorType::PushDelivery);
+      failed(PushFailure::Storage);
       tracing::warn!("Web Push subscription cleanup could not complete");
       return Delivery::Retry;
     }
@@ -289,7 +305,7 @@ impl WebPush {
     expires: Option<u64>,
     live_device: Option<(Id, bool)>,
     approval: bool,
-  ) -> Delivery {
+  ) -> Result<Delivery, PushFailure> {
     let deadline = match message {
       PushMessage::Job { deadline, .. } => {
         Some(expires.map_or(*deadline, |until| until.min(*deadline)))
@@ -297,36 +313,31 @@ impl WebPush {
       _ => expires,
     };
     if deadline.is_some_and(|until| until <= self.0.clock.now()) {
-      return Delivery::Failed;
+      return Ok(Delivery::Failed);
     }
     let Ok(_permit) = self.0.connections.acquire().await else {
-      return Delivery::Retry;
+      return Ok(Delivery::Retry);
     };
-    let destination = match self.0.destinations.resolve(&subscription.endpoint).await {
-      Ok(destination) => destination,
-      Err(DestinationError::Rejected) => {
-        report(ErrorType::PushDelivery);
-        tracing::debug!("Web Push destination rejected");
-        return Delivery::Failed;
-      }
-      Err(DestinationError::Resolution) => {
-        report(ErrorType::PushDelivery);
-        tracing::debug!("Web Push destination could not be resolved");
-        return Delivery::Retry;
-      }
-    };
+    let destination = self
+      .0
+      .destinations
+      .resolve(&subscription.endpoint)
+      .await
+      .map_err(|error| match error {
+        DestinationError::Rejected => PushFailure::Destination,
+        DestinationError::Resolution => PushFailure::Dns,
+      })?;
     let make_request = |endpoint: &url::Url| {
       let now = self.0.clock.now();
-      let headers = DeliveryHeaders::for_message(message, now, expires)?;
+      let Some(headers) = DeliveryHeaders::for_message(message, now, expires) else {
+        return Ok(None);
+      };
       let ttl = headers.ttl;
-      let request = self
+      self
         .0
-        .request(endpoint, headers, &subscription.keys, message, now);
-      if request.is_err() {
-        report(ErrorType::PushDelivery);
-        tracing::debug!("Web Push request could not be built");
-      }
-      request.ok().map(|request| (request, ttl))
+        .request(endpoint, headers, &subscription.keys, message, now)
+        .map(|request| Some((request, ttl)))
+        .map_err(|_| PostError::Request)
     };
     let start = async |post: http::Post| {
       let enqueue = move |now| post.start(now, deadline);
@@ -358,18 +369,17 @@ impl WebPush {
     match self.0.http.post(destination, make_request, start).await {
       Ok(Some(status)) => {
         let delivery = classify(status, version);
-        if matches!(delivery, Delivery::Failed | Delivery::Retry) {
-          report(ErrorType::PushDelivery);
-        }
         self.0.response_warnings.record(status, delivery);
-        delivery
+        match delivery {
+          Delivery::Accepted | Delivery::Gone(_) => Ok(delivery),
+          Delivery::Failed | Delivery::Retry => Err(PushFailure::Http(status)),
+        }
       }
-      Ok(None) => Delivery::Failed,
-      Err(_) => {
-        report(ErrorType::PushDelivery);
-        tracing::debug!("Web Push POST could not start or complete");
-        Delivery::Retry
-      }
+      Ok(None) => Ok(Delivery::Failed),
+      Err(PostError::Timeout) => Err(PushFailure::Timeout),
+      Err(PostError::Connection) => Err(PushFailure::Connection),
+      Err(PostError::Request) => Err(PushFailure::Request),
+      Err(PostError::Start) => Err(PushFailure::Storage),
     }
   }
 }

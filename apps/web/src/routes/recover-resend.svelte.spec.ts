@@ -35,6 +35,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("$app/navigation", () => ({ beforeNavigate: () => {}, replaceState: () => {} }));
+// 完了の後に続く手順（RecoverySteps）は起動の途中のままにし、ここでは復旧・修復の表示だけを見る。
+vi.mock("../lib/ui/app.svelte.ts", () => ({
+  app: { phase: "loading", loadingMessage: "", init: () => Promise.resolve() },
+}));
 vi.mock("../lib/account/recovery-runtime.ts", () => ({
   get webOrigin() {
     return location.origin;

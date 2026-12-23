@@ -27,6 +27,7 @@ import {
   completeRegistrationCancellation,
   inspectRegistrationCancellation,
 } from "../storage/index.ts";
+import { RECOVERY_KIT_NAME } from "./recovery-names.ts";
 import { openPermissionLog, type PermissionLogOptions } from "../sync/log.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
 import { publishMembership } from "../sync/membership.ts";
@@ -277,7 +278,7 @@ export class RecoveryBrowser {
       api,
       source,
       invite,
-      "Recovery kit",
+      RECOVERY_KIT_NAME,
       "recovery_kit",
       ops,
     );

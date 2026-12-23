@@ -148,8 +148,8 @@ export async function c3Client(uri: string, relayUrl: string) {
     async askKind(kind: number) {
       await send("sign_event", [JSON.stringify(kindDraft(kind))]);
     },
-    async sign(content: string) {
-      const draft = { kind: 1, content, tags: [], created_at: Math.floor(Date.now() / 1000) };
+    async sign(content: string, kind = 1) {
+      const draft = { kind, content, tags: [], created_at: Math.floor(Date.now() / 1000) };
       const id = await send("sign_event", [JSON.stringify(draft)]);
       return { id, draft };
     },

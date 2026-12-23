@@ -10,6 +10,7 @@ mod push_probe;
 mod recovery;
 mod secrets;
 pub(crate) mod sessions;
+mod storage;
 mod sync;
 
 pub(crate) use push::{PushDelivery, PushGuard};
@@ -19,7 +20,7 @@ use std::{
   fs::{File, OpenOptions},
   os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
   path::{Path, PathBuf},
-  sync::{Arc, mpsc},
+  sync::{Arc, atomic::AtomicBool, mpsc},
   thread::{self, JoinHandle},
 };
 
@@ -65,6 +66,7 @@ struct Worker {
   sender: Option<async_mpsc::Sender<Job>>,
   thread: Option<JoinHandle<()>>,
   known: Arc<crate::nip46::SessionSnapshot>,
+  ready: Arc<AtomicBool>,
   job_protocol: JobProtocol,
 }
 
@@ -133,7 +135,10 @@ impl Store {
           &SystemClock,
         ) {
           Ok(mut db) => {
-            if ready.send(Ok(db.known.clone())).is_ok() {
+            if ready
+              .send(Ok((db.known.clone(), db.storage.ready())))
+              .is_ok()
+            {
               while let Some(job) = queue.blocking_recv() {
                 job(&mut db);
               }
@@ -144,13 +149,14 @@ impl Store {
           }
         }
       })?;
-    let known = started
+    let (known, ready) = started
       .recv()
       .context("SQLite writer failed during startup")??;
     Ok(Self(Arc::new(Worker {
       sender: Some(sender),
       thread: Some(thread),
       known,
+      ready,
       job_protocol,
     })))
   }
@@ -174,7 +180,11 @@ impl Store {
       .as_ref()
       .context("SQLite writer is closed")?
       .send(Box::new(move |db| {
-        let _ = reply.send(work(db));
+        let result = work(db);
+        if let Err(error) = &result {
+          db.storage.note(error);
+        }
+        let _ = reply.send(result);
       }))
       .await
       .map_err(|_| anyhow::anyhow!("SQLite writer is closed"))?;
@@ -199,6 +209,7 @@ impl Store {
         let restored = db.confirm_restore(SystemClock.now())?;
         if restored {
           db.load_session_snapshot()?;
+          db.update_ready();
         }
         Ok(restored)
       })
@@ -270,6 +281,7 @@ pub(crate) struct Database {
   job_protocol: JobProtocol,
   approval_timeout: u64,
   last_job_intent_check: Option<std::time::Instant>,
+  storage: storage::Storage,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: DirectoryLock,
@@ -303,6 +315,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (603, include_str!("migrations/0603-main.sql")),
   (604, include_str!("migrations/0604-main.sql")),
   (605, include_str!("migrations/0605-main.sql")),
+  (606, include_str!("migrations/0606-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
@@ -314,6 +327,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (603, include_str!("migrations/0603-local.sql")),
   (604, include_str!("migrations/0604-local.sql")),
   (605, include_str!("migrations/0605-local.sql")),
+  (606, include_str!("migrations/0606-local.sql")),
 ];
 
 impl Database {
@@ -370,6 +384,7 @@ impl Database {
       job_protocol,
       approval_timeout,
       last_job_intent_check: None,
+      storage: storage::Storage::new(directory)?,
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},
@@ -380,11 +395,17 @@ impl Database {
       db.expire_log_repairs(clock.now())?;
     }
     db.normalize_pairing_sources()?;
+    if !db.in_safe_mode() {
+      db.hold_intents_ahead_of_main()?;
+      db.settle_or_warn(clock.now());
+    }
+    db.warn_unfinished_intents()?;
     db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
     db.close_interrupted_job_leases()?;
     db.load_session_snapshot()?;
+    db.update_ready();
     Ok(db)
   }
 
@@ -395,12 +416,6 @@ impl Database {
   #[cfg(test)]
   fn at(&self, stage: &str) {
     (self.checkpoint)(stage);
-  }
-}
-
-impl Drop for Database {
-  fn drop(&mut self) {
-    self.close_nonce_writer();
   }
 }
 

@@ -220,6 +220,15 @@ impl Service {
         watches.reconcile(&BTreeSet::new(), self.clock.now());
         tracing::debug!("could not refresh NIP-46 watches");
       }
+      // Before the jobs, so that their warnings cover only what stays open.
+      if self
+        .store
+        .maintain_storage(self.clock.clone())
+        .await
+        .is_err()
+      {
+        report(ErrorType::JobStorage);
+      }
       if self.store.maintain_jobs(self.clock.clone()).await.is_err() {
         report(ErrorType::JobStorage);
         tracing::debug!("could not maintain NIP-46 jobs");

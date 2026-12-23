@@ -33,7 +33,7 @@ test("入力の欄に打ったまま BFCache に入り、戻ると欄が空（�
   });
   await page.reload();
   const sheet = await openAdd(page);
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill("ab".repeat(16));
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill("01234567");
   await leaveAndReturn(page);
   expect(await page.evaluate(() => Reflect.get(globalThis, "rimeRestored") === true)).toBe(true);
   await expect(addSheet(page)).toBeVisible();
@@ -63,7 +63,7 @@ test("照合中に BFCache に入り、旧 run が返らないまま戻ると、
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toHaveCount(0);
   await expect(sheet.getByText(TEXT.waitStopping)).toBeVisible();
   await expect(sheet.getByRole("button", { name: "閉じる", exact: true })).toBeVisible();
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill("cd".repeat(16));
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill("12345678");
   await expect(sheet.getByRole("button", { name: "絵文字で照合する" })).toBeDisabled();
   // 前の試行のことは一覧の上にも言わない。
   await expect(page.getByRole("main").getByText(TEXT.stopped)).toHaveCount(0);

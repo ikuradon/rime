@@ -5,6 +5,7 @@ import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts"
 import { requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
 import { button, createKit, recover, replaceKit, revokeAndKeepKit } from "./browser.mjs";
+import { unreachableDeviceList } from "./device-list.mjs";
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Lifecycle assertions follow the product workflow.
 test("register, pair, sign, revoke and recover from the original kit", async ({ world }) => {
@@ -17,11 +18,14 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
   });
   const original = server.kitPath("original.rime");
   const replacement = server.kitPath("replacement.rime");
-  const { first, second, paired, client, keys } = await twoDevices(world, (ownerDevice) =>
-    stage("save and read back the original kit", async () => {
-      await createKit(ownerDevice.page, await world.kitPage(), original);
-      await revokeAndKeepKit(ownerDevice.page);
-    }),
+  const { first, second, paired, client, keys } = await twoDevices(
+    world,
+    (ownerDevice) =>
+      stage("save and read back the original kit", async () => {
+        await createKit(ownerDevice.page, await world.kitPage(), original);
+        await revokeAndKeepKit(ownerDevice.page);
+      }),
+    { slow: true },
   );
   const oldKit = server.membership().find(({ kit }) => kit !== null);
   expect(Boolean(oldKit), "Original kit is registered").toBe(true);
@@ -31,6 +35,10 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     await Promise.all([first.deliver(job), second.deliver(job)]);
     await verifySignature(server, client, request, publicKey);
   });
+
+  await stage("an unreadable device list never shows old states as current", () =>
+    unreachableDeviceList(first.page),
+  );
 
   await stage("revoke the paired device and reject its next Push", async () => {
     await first.page.goto(`${webOrigin}/devices`);
@@ -43,10 +51,9 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     await expect
       .poll(() => server.membership().find(({ key }) => key === paired.key)?.state)
       .toBe("revoked");
-    const denied = server.revokedChecks();
     const { request, job } = await requestSignature(server, client, "C3 revoked device");
     await second.deliver(job);
-    await expect.poll(() => server.revokedChecks() > denied).toBe(true);
+    await expect.poll(() => server.refusals(paired.key, job.job)).toBeGreaterThan(0);
     // Allow the worker to finish processing the Push and any Relay reply to arrive.
     await delay(1_000);
     expect(server.latest(client.key).state).toBe("queued");

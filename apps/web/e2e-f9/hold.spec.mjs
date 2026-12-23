@@ -93,7 +93,7 @@ test("a kit opened for the first time during a held repair publication measures 
       expect(
         db
           .devices()
-          .filter(({ name }) => name === "Recovered browser")
+          .filter(({ name }) => name === "復旧したブラウザ")
           .map(({ state }) => state),
       ).toEqual(["revoked"]);
     });

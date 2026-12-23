@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
+  unreachable: false,
   /** The account's main database: a real fake-indexeddb connection, so the add's probe really runs. */
   db: undefined as unknown,
 }));
@@ -49,6 +50,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
       return mocks.members;
     },
     refreshDevices: mocks.refresh,
+    refresh: () => Promise.resolve(mocks.unreachable ? undefined : mocks.list),
+    refreshMembership: () => Promise.resolve(),
     settleKit: mocks.settle,
   },
 }));
@@ -113,6 +116,7 @@ afterEach(() => {
   document.body.removeAttribute("style");
   mocks.members = undefined;
   mocks.reason = null;
+  mocks.unreachable = false;
   vi.clearAllMocks();
 });
 
@@ -122,6 +126,47 @@ test("a kit in its grace period shows the 4.6 message and can be cancelled", asy
   expect(await screen.findByText(/キットの失効が 3 日後 に効きます/u)).toBeTruthy();
   await openDevice(/^Kit/u);
   expect(screen.getByRole("button", { name: "失効を取り消す" })).toBeTruthy();
+});
+
+test("a list that could not be read shows its states as old ones and offers no cancellation", async () => {
+  mocks.unreachable = true;
+  mocks.members = new Set([kit("active", 0).device_key]);
+  mocks.list = listWith(kit("revocation_pending", now + 3 * 86_400));
+  render(Page);
+  expect(await screen.findByText(/^端末の一覧を読めませんでした。/u)).toBeTruthy();
+  expect(screen.getByText(/最後に読めたときは「失効の猶予中」/u)).toBeTruthy();
+  const grace =
+    "最後に読めたときの情報では、キットの失効が 3 日後 に効きます。心当たりがなければ取り消してください";
+  expect(screen.getByText(grace)).toBeTruthy();
+  await openDevice(/^Kit/u);
+  expect(screen.getAllByText(grace)).toHaveLength(2);
+  expect(screen.getByText("一覧を読み直せると、ここで失効を取り消せます。")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "失効を取り消す" })).toBeNull();
+});
+
+test("an unread list promises no cancellation of a kit whose grace has ended", async () => {
+  mocks.unreachable = true;
+  mocks.list = listWith(kit("revocation_pending", now));
+  render(Page);
+  await screen.findByText(/^端末の一覧を読めませんでした。/u);
+  await openDevice(/^Kit/u);
+  expect(screen.getByRole("button", { name: "失効する" })).toBeTruthy();
+  expect(screen.queryByText(/失効を取り消せます/u)).toBeNull();
+  expect(screen.queryByText(/に効きます/u)).toBeNull();
+});
+
+test("an unread list says a kit was awaiting publication only when that was read", async () => {
+  mocks.unreachable = true;
+  mocks.list = listWith(kit("active", 0));
+  const never = render(Page);
+  expect(
+    await screen.findByText(/最後に読めたときは「有効」（権限ログの公開は未確認）/u),
+  ).toBeTruthy();
+  never.unmount();
+
+  mocks.members = new Set();
+  render(Page);
+  expect(await screen.findByText(/最後に読めたときは「権限ログの公開待ち」/u)).toBeTruthy();
 });
 
 test("a stale list whose grace already ended shows no cancel button and refreshes", async () => {
@@ -239,25 +284,22 @@ test("a refused camera leaves QR paste and explicit SAS selection available", as
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
 });
 
-test("SAS accepts a pasted upper-case code with surrounding spaces and submits lower-case hex", async () => {
+test("SAS accepts pasted digits with surrounding spaces and hands on only the sid they stand for", async () => {
   mocks.list = listWith(kit("active", 0));
   mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
   render(Page);
   await openAdd();
   const code = screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）");
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
-  expect(code.getAttribute("autocapitalize")).toBe("off");
-  expect(code.getAttribute("autocorrect")).toBe("off");
   const user = userEvent.setup();
   await user.click(code);
-  await user.paste(`  ${"AB".repeat(16)}  `);
-  expect(code.value).toBe("ab".repeat(16));
-  expect(code.getAttribute("inputmode")).toBe("text");
+  await user.paste("  3141 5926  ");
+  expect(code.value).toBe("31415926");
   expect(submit.disabled).toBe(false);
   expect(mocks.offerSas).not.toHaveBeenCalled();
   await fireEvent.click(submit);
   await waitFor(() => {
-    expect(mocks.offerSas.mock.calls[0]?.[1]).toBe("ab".repeat(16));
+    expect(mocks.offerSas.mock.calls[0]?.[1]).toBe("24fed5b38c0a0f0abb95a06382ef525c");
   });
 });
 
@@ -370,13 +412,13 @@ test.each([
   expect(screen.queryByText(SAFARI_TAB_NOTICE) !== null).toBe(shown);
 });
 
-test("the Safari tab notice states facts only and promises no notification", () => {
+test("the Safari tab notice promises no notification and leads to the remaining steps", async () => {
   expect(SAFARI_TAB_NOTICE).toContain("署名と通知は使えません");
-  expect(SAFARI_TAB_NOTICE).toContain("「端末を追加する」");
-  expect(SAFARI_TAB_NOTICE).toContain("「復旧済みのブラウザで新しいキットを作成」");
-  expect(SAFARI_TAB_NOTICE.indexOf("新しい復旧キット")).toBeLessThan(
-    SAFARI_TAB_NOTICE.indexOf("「端末を追加する」"),
-  );
-  expect(SAFARI_TAB_NOTICE).toContain("失効");
   expect(SAFARI_TAB_NOTICE).not.toMatch(/届きます|届く|受け取れ|通知されます/u);
+  mocks.reason = "install";
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  expect(
+    (await screen.findByRole("link", { name: "復旧の続きを開く" })).getAttribute("href"),
+  ).toMatch(/\/recover$/u);
 });

@@ -158,7 +158,7 @@ export async function startServer(protocol) {
     const upstream = `${host}:${port}`;
     let stopAfterClaim = false;
     let held = false;
-    let revokedChecks = 0;
+    const refusals = [];
     const proxy = keep(
       serveRimeOrigin(
         { listen: `${host}:${base + 2}`, upstream, root: web },
@@ -168,12 +168,10 @@ export async function startServer(protocol) {
             held = true;
             return true;
           },
-          response(method, path, status) {
-            if (
-              [401, 403].includes(status) &&
-              (path.startsWith("/v1/jobs/") || path.startsWith("/v1/devices"))
-            )
-              revokedChecks += 1;
+          response(method, path, status, { authorization = "" }) {
+            if (![401, 403].includes(status)) return;
+            const key = /key=([0-9a-f]{64}),/u.exec(authorization)?.[1];
+            refusals.push({ key, job: /^\/v1\/jobs\/([0-9a-f]{64})\//u.exec(path)?.[1] });
           },
         },
       ),
@@ -276,7 +274,9 @@ export async function startServer(protocol) {
         stopAfterClaim = on;
       },
       held: () => held,
-      revokedChecks: () => revokedChecks,
+      /** How often the server refused this device when it asked about this job. */
+      refusals: (key, job) =>
+        refusals.filter((refused) => refused.key === key && refused.job === job).length,
     };
   } catch (error) {
     await close();

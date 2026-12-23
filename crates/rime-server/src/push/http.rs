@@ -19,6 +19,16 @@ pub(super) struct Http {
   loopback: Option<TlsConnector>,
 }
 
+/// Why a request got no answer.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PostError {
+  Timeout,
+  Connection,
+  Request,
+  /// The caller's `start` failed.
+  Start,
+}
+
 pub(super) struct Post {
   sender: http1::SendRequest<Body>,
   request: Request<Body>,
@@ -75,30 +85,27 @@ impl Http {
   pub(super) async fn post<F>(
     &self,
     target: Destination,
-    make_request: impl FnOnce(&Url) -> Option<(Request<Body>, u64)>,
+    make_request: impl FnOnce(&Url) -> Result<Option<(Request<Body>, u64)>, PostError>,
     start: impl AsyncFnOnce(Post) -> Result<Option<F>>,
-  ) -> Result<Option<StatusCode>>
+  ) -> Result<Option<StatusCode>, PostError>
   where
     F: Future<Output = Result<StatusCode, hyper::Error>>,
   {
     let url = target.url;
-    let name = match url
-      .host()
-      .ok_or_else(|| anyhow::anyhow!("missing push host"))?
-    {
-      Host::Domain(name) => ServerName::try_from(name.to_owned())?,
+    let name = match url.host().ok_or(PostError::Request)? {
+      Host::Domain(name) => {
+        ServerName::try_from(name.to_owned()).map_err(|_| PostError::Request)?
+      }
       Host::Ipv4(ip) => ServerName::IpAddress(ip.into()),
       Host::Ipv6(ip) => ServerName::IpAddress(ip.into()),
     };
     let connector = if target.loopback {
-      self
-        .loopback
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("loopback Web Push is disabled"))?
+      self.loopback.as_ref().ok_or(PostError::Request)?
     } else {
       &self.public
     };
 
+    let mut failure = PostError::Connection;
     for address in target.addresses {
       // Bound each handshake so an unreachable first DNS answer cannot eat the
       // whole request budget. Never retry a request after writing it.
@@ -106,36 +113,49 @@ impl Http {
         let socket = TcpStream::connect(address).await?;
         connector.connect(name.clone(), socket).await
       };
-      if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(2), connect).await {
-        let Some((mut request, ttl)) = make_request(&url) else {
+      let connected = tokio::time::timeout(Duration::from_secs(2), connect).await;
+      failure = if connected.is_err() {
+        PostError::Timeout
+      } else {
+        PostError::Connection
+      };
+      if let Ok(Ok(stream)) = connected {
+        let Some((mut request, ttl)) = make_request(&url)? else {
           return Ok(None);
         };
-        *request.uri_mut() = url[Position::BeforePath..].parse()?;
+        *request.uri_mut() = url[Position::BeforePath..]
+          .parse()
+          .map_err(|_| PostError::Request)?;
         request.headers_mut().insert(
           header::HOST,
-          url[Position::BeforeHost..Position::AfterPort].parse()?,
+          url[Position::BeforeHost..Position::AfterPort]
+            .parse()
+            .map_err(|_| PostError::Request)?,
         );
         let (sender, mut connection) = http1::Builder::new()
           .max_buf_size(16 * 1024)
           .handshake(TokioIo::new(stream))
-          .await?;
+          .await
+          .map_err(|_| PostError::Connection)?;
         let Some(response) = start(Post {
           sender,
           request,
           ttl,
         })
-        .await?
+        .await
+        .map_err(|_| PostError::Start)?
         else {
           return Ok(None);
         };
         tokio::pin!(response);
-        return tokio::select! {
+        let result = tokio::select! {
           biased;
-          result = &mut response => Ok(Some(result?)),
-          _ = &mut connection => Ok(Some(response.await?)),
+          result = &mut response => result,
+          _ = &mut connection => response.await,
         };
+        return result.map(Some).map_err(|_| PostError::Connection);
       }
     }
-    Err(anyhow::anyhow!("push service connection failed"))
+    Err(failure)
   }
 }

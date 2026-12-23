@@ -23,6 +23,8 @@ const observability = observabilityBuild(
 const uiHarness = process.env["VITE_RIME_UI_HARNESS"] === "1";
 const leaveConfirm = process.env["VITE_RIME_LEAVE_CONFIRM"] === "1";
 const buildDir = process.env["RIME_WEB_BUILD_DIR"] ?? "build";
+// このビルドの ID（SvelteKit の版の名前と同じ値）。診断の行と保存の印が、どのビルドが書いたかを持つ。
+const buildId = String(Date.now());
 
 // L50 の書き手の門（src/lib/signer/client-metadata-gate.ts）は環境変数を読まず、試験は vi.mock で値を注入する。
 // 前の設計の試験用の変数がビルドの環境（親のプロセスや mode 別の dotenv）に残っていても、Vite が
@@ -86,6 +88,7 @@ export default defineConfig(({ command }) => ({
   define: {
     RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
     RIME_KIT_ORIGIN: JSON.stringify(kitOrigin),
+    RIME_BUILD_ID: JSON.stringify(buildId),
     RIME_OBS_BUILD: JSON.stringify(observability.enabled),
     RIME_OBS_DSN: JSON.stringify(observability.dsn),
     RIME_NOTIFICATION_PROBE: JSON.stringify(process.env["VITE_RIME_NOTIFICATION_PROBE"] === "1"),
@@ -119,6 +122,7 @@ export default defineConfig(({ command }) => ({
         },
         // SPA: every route falls back to index.html (see src/routes/+layout.ts).
         adapter: adapter({ fallback: "index.html", pages: buildDir, assets: buildDir }),
+        version: { name: buildId },
         // 自動登録は使わない。機能の検査を通ったあとに routes/+layout.svelte が登録する。
         serviceWorker: { register: false },
         // 開発サーバーは Vite が style を差し込むので、CSP は作ったものにだけ付ける。

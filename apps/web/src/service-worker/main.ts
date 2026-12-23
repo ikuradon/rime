@@ -32,11 +32,12 @@ import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-r
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { Connection } from "../lib/storage/connection.ts";
-import { DB_NAME, transactionCensus } from "../lib/storage/index.ts";
+import { DB_NAME, startWriteMarks, transactionCensus } from "../lib/storage/index.ts";
 import { EventScopes, type EventScope } from "../lib/worker/event-scope.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
+import { TAKE_OVER } from "../lib/ui/worker-update.ts";
 import { webOrigin } from "../lib/account/recovery-runtime.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
 import { SharedWorker } from "../lib/worker/shared-worker.ts";
@@ -80,6 +81,7 @@ export function start(): void {
   // journal calls that resume late start nothing, and the notification sweep timer always leaves job notices (and so
   // the job resume) to the next event's sweep. The timer's own Cache Storage bookkeeping still runs.
   const census = transactionCensus();
+  startWriteMarks(db, "sw", run);
   const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME });
   const notifier = new NotificationCleanup(
     self.registration,
@@ -401,6 +403,10 @@ export function start(): void {
 
   self.addEventListener("message", (event) => {
     if (!event.isTrusted) return;
+    if (event.data === TAKE_OVER) {
+      event.waitUntil(self.skipWaiting());
+      return;
+    }
     // A scope only for a message that starts work (most messages start none).
     let scope: EventScope | undefined;
     const lifetime = {

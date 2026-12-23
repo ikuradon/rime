@@ -9,10 +9,16 @@ WebApp（PWA）を起こし、WebApp の Service Worker が自動で署名する
 >
 > Rime は設計検証と実装を進めている実験的プロジェクトです。Rime 自体の独立したセキュリティ監査は未実施です。
 > 本番環境や実際に使用する Nostr アカウント・復旧鍵には使わず、破棄できるテスト鍵と環境で試してください。
+> 今は、サーバのバックアップを取ったあとに署名や設定の変更が一つでもあれば、それを戻してもアカウントは元に戻りません。
+> サーバのデータを失うと、nsec をほかに持っていない限り、そのアカウントで二度と署名できなくなることがあります
+> （[バックアップと復元](docs/server-storage.md#バックアップと復元)）。
 >
 > Rime is an experimental project: its design is still being validated and implemented. Rime itself has not
 > had an independent security audit. Do not use it in production or with a Nostr account or recovery key you
 > actually use; try it only with disposable test keys and environments.
+> For now, a server backup does not bring an account back if anything was signed or changed after it was taken.
+> If the server's data is lost, the account may never be able to sign again unless you hold its nsec elsewhere
+> ([details, in Japanese](docs/server-storage.md#バックアップと復元)).
 
 ## 構成
 

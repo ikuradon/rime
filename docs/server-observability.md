@@ -64,9 +64,42 @@ ID・入力・ネットワークアドレスはスクレイプに含まれない
 }
 ```
 
-除去の有効時は実行時のメッセージ・フィールド・スパンを整形せず、時刻、レベル、Rust モジュールと行番号、
-定義済みの `event` または `error_type` からログ行を生成する。Sentry だけを有効にした場合も、
-この内容をテキストで出力する。
+除去の有効時は、時刻、レベル、Rust モジュールと行番号、定義済みの `event` または `error_type` に、次の二つを加えて
+ログ行を生成する。スパンは出さない。Sentry だけを有効にした場合も、この内容をテキストで出力する。
+
+- `message`: ログの本文。サーバーのログの本文はすべて固定の文で、値を埋め込んだ本文がないことを試験で確かめている。
+  URL、アドレス、ホスト名、鍵のような長い語を含む本文は、念のため出さない。
+- `fields`: 名前で許可した項目だけ（`observability/fields.rs` の `SHOWN`）。`category`、`count`、`device`、`dropped`、
+  `expired_deliveries`、`failures`、`intent`、`job_id`、`job_ids`（先頭 20 件）、`kind`、`reason`、`seconds`、`sqlite_code`、
+  `sqlite_extended_code`、`status`、`total`。許可していない名前の項目は隠す。後から増えた項目も同じ。`cidr`（アドレス）と
+  `error`（自由な文）は許可していない。許可した項目でも、値が普通の語や数でなければ出さない。
+
+```json
+{
+  "timestamp_unix_ms": 1780000000000,
+  "level": "WARN",
+  "module": "rime_server::api::error",
+  "line": 17,
+  "message": "API storage operation failed",
+  "fields": { "category": "sqlite", "sqlite_code": "DiskFull", "sqlite_extended_code": 13 }
+}
+```
+
+Web Push の配信に失敗するたびに、`push_delivery_failed` を一行出す（再試行の失敗も一行ずつ）。既定のテキストログにも出る。`fields.kind` は次のどれか。
+`fields.device` は端末の公開鍵の先頭 8 桁、`fields.job_id` はジョブの通知のときだけ付く。
+
+| `kind`        | 意味                                                                       |
+| ------------- | -------------------------------------------------------------------------- |
+| `timeout`     | 時間内（順番待ちも含めて全体で 10 秒）に接続できない、または応答がない     |
+| `connection`  | 接続できない、または途中で切れた                                           |
+| `http_status` | Push サービスが拒否または混雑を返した。`fields.status` にその値            |
+| `dns`         | Push サービスの名前を引けない                                              |
+| `destination` | 許可していない送信先                                                       |
+| `request`     | 送る要求を作れない                                                         |
+| `storage`     | 購読の読み取りや送る直前の確認で失敗した。その間に購読が変わった場合も含む |
+
+購読の endpoint と Push サービスのホスト名は出さない。404 と 410 は購読の終了として扱い、失敗には数えない。
+
 起動通知の `addr` は、サーバー自身のリスナーから取得した実際の待ち受けアドレス。テキスト形式では
 `rime-server listening addr=127.0.0.1:8080` と出力する。クライアントの接続元 IP や転送ヘッダーは出力しない。
 Sentry はアプリケーションの失敗と Rust のパニックを、固定の例外型だけで分類する。パニックフックは

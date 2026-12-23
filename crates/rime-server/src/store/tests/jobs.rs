@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::store::jobs::{
-  ClaimPairs, JobAccess, JobError, OutboundJobInput, SignIntent, SignPurpose,
+  ClaimPairs, JobAccess, JobError, OutboundJobInput, OutboxEntry, SignIntent, SignPurpose,
 };
 
 const JOB: Id = [70; 32];
@@ -41,23 +41,18 @@ fn fixture(db: &Database) {
 }
 
 fn fixture_round(db: &mut Database) -> Id {
-  fixture(db);
+  fixture_queued(db);
+  lease_round(db)
+}
+
+/// Leases the queued job of the fixture. A start ends every lease, so a crashing child takes its own.
+fn lease_round(db: &mut Database) -> Id {
   db.main
     .execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline, state,
-      fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'leased', 1, ?7, ?5, ?8, ?9, 0, 0)",
-      params![
-        JOB,
-        TARGET,
-        SIGNER,
-        CLIENT,
-        DEVICE,
-        NOW + 120,
-        LEASE,
-        PAIR,
-        NOW + 30
-      ],
+      "UPDATE jobs SET state = 'leased', fence = 1, lease_id = ?1, device_key = ?2,
+       signer_pair = ?3, lease_expires_at = ?4, client_generation = 0, sync_head = 0,
+       next_push_at = NULL WHERE id = ?5",
+      params![LEASE, DEVICE, PAIR, NOW + 30, JOB],
     )
     .unwrap();
   db.offer_job_nonce(&access(), SignPurpose::Response, vec![5], NONCE, NOW)
@@ -66,13 +61,13 @@ fn fixture_round(db: &mut Database) -> Id {
 }
 
 pub(super) fn crash_after_binding_intent(db: &mut Database) {
+  lease_round(db);
   db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
     .unwrap();
 }
 
-#[test]
-fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
-  let files = Files::new();
+/// Leaves a shared job whose binding intent has no write in the main database.
+fn interrupted_binding(files: &Files) {
   let mut db = files.open();
   fixture_round(&mut db);
   db.main
@@ -81,37 +76,41 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
       [JOB],
     )
     .unwrap();
+  db.backup(&files.backup(), NOW).unwrap();
   drop(db);
   files.crash("job_binding_intent_committed", None);
-  let error = Database::open(&files.directory(), &files.key())
-    .err()
-    .unwrap();
-  assert!(error.to_string().contains("shared state exists"));
-  let mut db = Database::open_with_job_protocol(
+}
+
+fn open_shared(files: &Files) -> Database {
+  Database::open_with_job_protocol(
     &files.directory(),
     &files.key(),
     JobProtocol::Shared,
     300,
     &FixedClock,
   )
-  .unwrap();
-  assert_eq!(count(&db.local, "job_binding_intents"), 1);
-  assert_eq!(count(&db.main, "job_request_bindings"), 0);
-  let mut diagnostics = Vec::new();
-  db.job_intent_diagnostics(|kind, ids| diagnostics.push((kind.to_owned(), ids.to_vec())))
+  .unwrap()
+}
+
+fn unreconciled(db: &Database) -> Vec<(String, usize)> {
+  let mut found = Vec::new();
+  db.job_intent_diagnostics(|kind, ids| found.push((kind.to_owned(), ids.len())))
     .unwrap();
-  assert_eq!(
-    diagnostics,
-    [
-      (
-        "binding".to_owned(),
-        vec![Hex32::from_bytes(&JOB).as_str().to_owned()]
-      ),
-      ("terminal".to_owned(), vec![])
-    ],
-  );
+  found
+}
+
+fn job_state(db: &Database, job: Id) -> String {
+  db.main
+    .query_row("SELECT state FROM jobs WHERE id = ?1", [job], |row| {
+      row.get(0)
+    })
+    .unwrap()
+}
+
+/// The same request under another event: a new job that binds the same key and digest.
+fn bind_again(db: &mut Database) -> Result<rime_api::JobStepReply, JobError> {
   let follower = [77; 32];
-  let next_lease = [78; 32];
+  let lease = [78; 32];
   db.main
     .execute(
       "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, state, shared,
@@ -123,7 +122,7 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
         SIGNER,
         CLIENT,
         NOW + 120,
-        next_lease,
+        lease,
         DEVICE,
         PAIR,
         NOW + 10
@@ -132,13 +131,451 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
     .unwrap();
   let mut other = access();
   other.job = follower;
-  other.lease.lease_id = Hex32::from_bytes(&next_lease);
-  assert!(matches!(
-    db.bind_job_request(&other, [10; 32], [11; 32], NOW),
-    Err(JobError::Unavailable),
-  ));
-  assert_eq!(count(&db.local, "job_binding_intents"), 1);
-  assert_eq!(count(&db.main, "job_request_bindings"), 0);
+  other.lease.lease_id = Hex32::from_bytes(&lease);
+  db.bind_job_request(&other, [10; 32], [11; 32], NOW)
+}
+
+#[test]
+fn interrupted_binding_latches_legacy_and_closes_its_job_without_an_answer() {
+  let files = Files::new();
+  interrupted_binding(&files);
+  let error = Database::open(&files.directory(), &files.key())
+    .err()
+    .unwrap();
+  assert!(error.to_string().contains("shared state exists"));
+  let mut db = open_shared(&files);
+  assert_eq!(count(&db.main, "job_request_bindings"), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
+  assert_eq!(job_state(&db, JOB), "cancelled");
+  // The same request again belongs to the closed job, and has no response to replay.
+  assert_eq!(
+    bind_again(&mut db).unwrap(),
+    rime_api::JobStepReply::RequestBound {
+      owner_job_id: Hex32::from_bytes(&JOB),
+      replay_event_id: None,
+    }
+  );
+  assert_eq!(job_state(&db, [77; 32]), "cancelled");
+  assert_eq!(count(&db.main, "job_outbox"), 0);
+  // It is settled once.
+  let choices = sequence(&db.main).unwrap();
+  drop(db);
+  assert_eq!(sequence(&open_shared(&files).main).unwrap(), choices);
+}
+
+/// Binds the job of the fixture while the main database refuses the row, and ends the job by its
+/// deadline before the storage is checked again.
+fn ended_before_its_binding_was_settled(files: &Files) -> Database {
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute_batch(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d';
+       CREATE TEMP TRIGGER full BEFORE INSERT ON job_request_bindings
+         BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+  assert!(
+    db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+      .is_err()
+  );
+  db.main.execute_batch("DROP TRIGGER full").unwrap();
+  db.maintain_jobs(NOW + 121).unwrap();
+  assert_eq!(job_state(&db, JOB), "expired");
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 0)]
+  );
+  db
+}
+
+#[test]
+fn a_job_that_ended_before_its_binding_was_settled_leaves_nothing_open() {
+  // The job row is there, or was removed long after its end. The server settles while it runs, or
+  // when it starts, as after an update from a version that left such rows.
+  for (pruned, restart) in [(false, false), (false, true), (true, true)] {
+    let files = Files::new();
+    let mut db = ended_before_its_binding_was_settled(&files);
+    if pruned {
+      db.main
+        .execute("DELETE FROM jobs WHERE id = ?1", [JOB])
+        .unwrap();
+    }
+    if restart {
+      drop(db);
+      db = open_shared(&files);
+    } else {
+      assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 1);
+    }
+    assert_eq!(
+      unreconciled(&db),
+      [("binding".into(), 0), ("terminal".into(), 0)]
+    );
+    // The job keeps its one end, and its request cannot be answered by another job.
+    assert_eq!(count(&db.main, "job_terminal_choices"), 1);
+    assert_eq!(count(&db.local, "job_terminal_intents"), 1);
+    assert!(pruned || job_state(&db, JOB) == "expired");
+    assert_eq!(
+      bind_again(&mut db).unwrap(),
+      rime_api::JobStepReply::RequestBound {
+        owner_job_id: Hex32::from_bytes(&JOB),
+        replay_event_id: None,
+      }
+    );
+    assert_eq!(count(&db.main, "job_outbox"), 0);
+    assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 0);
+  }
+}
+
+#[test]
+fn a_job_with_a_committed_answer_is_not_touched() {
+  // With the job row, and with only the terminal intent that names the answer.
+  for pruned in [false, true] {
+    let files = Files::new();
+    let mut db = ended_before_its_binding_was_settled(&files);
+    let answer = "state = 'expired_with_response', response_fence = 1";
+    db.local
+      .execute_batch(&format!(
+        "UPDATE job_terminal_intents SET {answer}, event_id = zeroblob(32)"
+      ))
+      .unwrap();
+    db.main
+      .execute_batch(&if pruned {
+        "DELETE FROM jobs".to_owned()
+      } else {
+        format!("UPDATE jobs SET {answer}, response_id = zeroblob(32)")
+      })
+      .unwrap();
+    let before = sequence(&db.main).unwrap();
+    assert_eq!(db.close_unfinished_jobs(NOW + 122).unwrap().len(), 0);
+    assert_eq!(sequence(&db.main).unwrap(), before);
+    assert_eq!(count(&db.main, "job_request_bindings"), 0);
+    assert!(pruned || job_state(&db, JOB) == "expired_with_response");
+    // The answer itself agrees in both databases; only the contradiction is still reported.
+    assert_eq!(
+      unreconciled(&db),
+      [("binding".into(), 1), ("terminal".into(), 0)]
+    );
+  }
+}
+
+/// Binds the job of the fixture, and prepares the answer it gets when nobody approves in time.
+fn waiting_for_approval(db: &mut Database) {
+  use nostr::prelude::*;
+  let keys = Keys::generate();
+  let event = EventBuilder::new(Kind::NostrConnect, "answer")
+    .tag(Tag::public_key(PublicKey::from_byte_array(CLIENT)))
+    .custom_created_at(Timestamp::from_secs(NOW))
+    .finalize(&keys)
+    .unwrap();
+  let event = serde_json::to_value(event).unwrap();
+  let request = serde_json::json!({ "event": event, "relays": ["wss://relay.example/"] });
+  fixture_round(db);
+  let signer = keys.public_key().to_bytes();
+  db.main
+    .execute("UPDATE account_keys SET public_key = ?1", [signer])
+    .unwrap();
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, signer_key = ?1, request = ?2",
+      params![signer, serde_json::to_vec(&request).unwrap()],
+    )
+    .unwrap();
+  db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO job_approval_waits (job_id, lease_id, fence, device_key, started_at, body_hash, event)
+       VALUES (?1, ?2, 1, ?3, ?4, X'', ?5)",
+      params![JOB, LEASE, DEVICE, NOW, serde_json::to_vec(&event).unwrap()],
+    )
+    .unwrap();
+  db.main
+    .execute("UPDATE jobs SET approval_deadline = deadline", [])
+    .unwrap();
+}
+
+fn shared_store(files: &Files) -> Store {
+  Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300).unwrap()
+}
+
+/// `local.db` takes an intent, but not the confirmation that the main database has the write.
+async fn refuse_confirmations(store: &Store, refuse: bool) {
+  store
+    .run(move |db| {
+      Ok(db.local.execute_batch(if refuse {
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON ratchet
+           BEGIN SELECT RAISE(ABORT, 'full'); END;"
+      } else {
+        "DROP TRIGGER full"
+      })?)
+    })
+    .await
+    .unwrap();
+}
+
+/// Leaves an answer in the main database that `local.db` has not confirmed.
+async fn unconfirmed_answer(files: &Files) -> (Store, Arc<At>) {
+  let mut db = files.open();
+  waiting_for_approval(&mut db);
+  drop(db);
+  // Test-only raw copy, taken offline, of the main database before the answer.
+  fs::copy(files.directory().join("main.db"), files.backup()).unwrap();
+  let store = shared_store(files);
+  let clock = Arc::new(At(NOW + 121));
+  refuse_confirmations(&store, true).await;
+  assert!(store.maintain_jobs(clock.clone()).await.is_err());
+  store
+    .run(|db| {
+      assert_eq!(job_state(db, JOB), "expired_with_response");
+      assert_eq!(count(&db.main, "job_outbox"), 1);
+      Ok(())
+    })
+    .await
+    .unwrap();
+  (store, clock)
+}
+
+#[tokio::test]
+async fn an_answer_leaves_only_after_the_local_confirmation_and_then_once() {
+  let nothing: [OutboxEntry; 0] = [];
+  for restart in [false, true] {
+    let files = Files::new();
+    let (mut store, clock) = unconfirmed_answer(&files).await;
+    let hidden = async |store: &Store| {
+      assert_eq!(
+        store.take_job_outbox(16, clock.clone()).await.unwrap(),
+        nothing
+      );
+      assert!(matches!(
+        store.job_outcome(JOB, TARGET, DEVICE, clock.clone()).await,
+        Err(JobError::Unavailable)
+      ));
+      assert!(matches!(
+        store
+          .replayed_job_completion(access(), [1; 32], clock.clone())
+          .await,
+        Err(JobError::Unavailable)
+      ));
+    };
+    // The check cannot confirm it either, and the server says that it is in trouble.
+    store.maintain_storage(clock.clone()).await.unwrap();
+    assert!(!store.ready());
+    hidden(&store).await;
+    // The space comes back. The answer still waits for the confirmation.
+    refuse_confirmations(&store, false).await;
+    hidden(&store).await;
+    if restart {
+      drop(store);
+      store = shared_store(&files);
+    } else {
+      // The next check of a failing server.
+      store
+        .run(|db| {
+          db.settle_or_warn(NOW + 121);
+          Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+      store
+        .take_job_outbox(16, clock.clone())
+        .await
+        .unwrap()
+        .len(),
+      1
+    );
+    assert_eq!(
+      store.take_job_outbox(16, clock.clone()).await.unwrap(),
+      nothing
+    );
+    let outcome = store
+      .job_outcome(JOB, TARGET, DEVICE, clock.clone())
+      .await
+      .unwrap();
+    assert!(outcome.response_event_id.is_some());
+  }
+}
+
+#[tokio::test]
+async fn an_answer_that_left_is_never_forgotten_with_an_older_main_database() {
+  let files = Files::new();
+  let (store, clock) = unconfirmed_answer(&files).await;
+  refuse_confirmations(&store, false).await;
+  // The answer leaves as soon as the server lets it.
+  for _ in 0..2 {
+    if !store
+      .take_job_outbox(16, clock.clone())
+      .await
+      .unwrap()
+      .is_empty()
+    {
+      break;
+    }
+    store.maintain_storage(clock.clone()).await.unwrap();
+  }
+  drop(store);
+  files.restore();
+  let mut db = open_shared(&files);
+  assert!(db.in_safe_mode());
+  assert!(db.confirm_restore(NOW).unwrap());
+  drop(db);
+  let db = open_shared(&files);
+  let (state, answered): (String, bool) = db
+    .local
+    .query_row(
+      "SELECT state, event_id IS NOT NULL FROM job_terminal_intents",
+      [],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap();
+  assert_eq!((state.as_str(), answered), ("expired_with_response", true));
+  assert_eq!(count(&db.main, "job_terminal_choices"), 0);
+}
+
+#[tokio::test]
+async fn a_binding_is_confirmed_locally_before_a_retry_succeeds() {
+  let files = Files::new();
+  let store = shared_store(&files);
+  store
+    .run(|db| {
+      fixture_round(db);
+      db.main.execute(
+        "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d'",
+        [],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let bind = async || {
+    store
+      .run(|db| Ok(db.bind_job_request(&access(), [10; 32], [11; 32], NOW)))
+      .await
+      .unwrap()
+  };
+  refuse_confirmations(&store, true).await;
+  assert!(bind().await.is_err());
+  refuse_confirmations(&store, false).await;
+  assert!(matches!(bind().await, Err(JobError::Unavailable)));
+  store.maintain_storage(Arc::new(FixedClock)).await.unwrap();
+  assert!(bind().await.is_ok());
+}
+
+#[test]
+fn an_interrupted_answer_is_closed_only_if_its_rows_prove_that_it_never_left() {
+  // The change to local.db, the change to main.db, and how many jobs are settled.
+  for (local, main, settled) in [
+    ("", "", 1),
+    // An older version wrote the intent. It could answer before local.db had confirmed that.
+    ("DELETE FROM intent_restore_marks", "", 0),
+    // The intents name another request, or the job belongs to another account.
+    (
+      "UPDATE job_terminal_intents SET request_key = zeroblob(32)",
+      "",
+      0,
+    ),
+    (
+      "",
+      "INSERT INTO accounts VALUES (zeroblob(32)); UPDATE jobs SET account_id = zeroblob(32)",
+      0,
+    ),
+  ] {
+    let files = Files::new();
+    let mut db = files.open();
+    waiting_for_approval(&mut db);
+    db.main
+      .execute_batch(
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON job_terminal_choices
+           BEGIN SELECT RAISE(ABORT, 'full'); END;",
+      )
+      .unwrap();
+    assert!(db.maintain_jobs(NOW + 121).is_err());
+    db.main.execute_batch("DROP TRIGGER full").unwrap();
+    db.local.execute_batch(local).unwrap();
+    db.main.execute_batch(main).unwrap();
+    assert_eq!(
+      db.close_unfinished_jobs(NOW + 122).unwrap().len(),
+      settled,
+      "{local}{main}"
+    );
+    let state: String = db
+      .local
+      .query_row("SELECT state FROM job_terminal_intents", [], |row| {
+        row.get(0)
+      })
+      .unwrap();
+    assert_eq!(
+      state,
+      if settled == 1 {
+        "cancelled"
+      } else {
+        "expired_with_response"
+      }
+    );
+    assert_eq!(count(&db.main, "job_outbox"), 0);
+  }
+}
+
+#[test]
+fn a_restore_keeps_interrupted_jobs_and_permission_logs_closed() {
+  let files = Files::new();
+  interrupted_binding(&files);
+  // This start closes the job. The restore then takes back what it wrote, and the log write is new.
+  files.crash("intent_committed", Some("log"));
+  files.restore();
+  let mut db = open_shared(&files);
+  assert!(db.confirm_restore(NOW).unwrap());
+  drop(db);
+  let mut db = open_shared(&files);
+  let log = Scope {
+    subject: TARGET,
+    kind: CounterKind::LogHead,
+  };
+  assert!(!db.in_safe_mode());
+  assert!(db.scopes_closed(&[log]).unwrap());
+  assert_eq!(count(&db.local, "intent"), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 1)]
+  );
+  assert!(matches!(bind_again(&mut db), Err(JobError::Unavailable)));
+}
+
+#[test]
+fn a_job_closed_by_a_log_repair_and_pruned_leaves_no_warning() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d' WHERE id = ?1",
+      [JOB],
+    )
+    .unwrap();
+  db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+    .unwrap();
+  crate::store::jobs::close_repair_jobs(&db.main, TARGET, NOW).unwrap();
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
+  db.main
+    .execute("DELETE FROM jobs WHERE id = ?1", [JOB])
+    .unwrap();
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 1), ("terminal".into(), 0)]
+  );
+  assert_eq!(db.close_unfinished_jobs(NOW).unwrap().len(), 1);
+  assert_eq!(
+    unreconciled(&db),
+    [("binding".into(), 0), ("terminal".into(), 0)]
+  );
 }
 
 #[test]
@@ -293,7 +730,207 @@ async fn release_expiry_and_effective_revocation_requeue_push_with_device_cooldo
   );
 }
 
-pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
+fn claim_with_nonce(db: &mut Database) -> Result<JobAccess, JobError> {
+  db.commit_claim_once(|db| {
+    let pairs = ClaimPairs {
+      signer: PAIR,
+      user: None,
+      seconds: 30,
+    };
+    let claim = db.claim_job(JOB, TARGET, DEVICE, pairs, NOW, None)?;
+    let access = JobAccess {
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id,
+        fence: claim.lease.fence,
+      },
+      ..access()
+    };
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)?;
+    Ok(access)
+  })
+}
+
+fn fixture_queued(db: &Database) {
+  fixture(db);
+  db.main
+    .execute(
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      params![JOB, TARGET, SIGNER, CLIENT, DEVICE, NOW + 120],
+    )
+    .unwrap();
+}
+
+fn leased(main: &Connection) -> (String, u64) {
+  main
+    .query_row("SELECT state, fence FROM jobs", [], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })
+    .unwrap()
+}
+
+pub(super) fn crash_in_claim(db: &mut Database) {
+  let _ = claim_with_nonce(db);
+}
+
+// Both commits of a claim are FULL, so a power cut leaves what a kill leaves:
+// everything before the first commit is gone, everything after it is kept.
+#[test]
+fn power_cut_between_the_two_commits_of_a_claim_leaves_no_lease_and_no_nonce() {
+  let files = Files::new();
+  fixture_queued(&files.open());
+  files.crash("job_claim_local_committed", None);
+  {
+    let local = Connection::open(files.directory().join("local.db")).unwrap();
+    let main = Connection::open(files.directory().join("main.db")).unwrap();
+    assert_eq!(count(&local, "secret_nonces"), 1);
+    assert_eq!(count(&main, "nonce_refs"), 0);
+    assert_eq!(leased(&main), ("queued".into(), 0));
+  }
+  let mut db = files.open();
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert_eq!(claim_with_nonce(&mut db).unwrap().lease.fence, 1);
+  assert_eq!(count(&db.local, "secret_nonces"), 1);
+  assert_eq!(count(&db.main, "nonce_refs"), 1);
+}
+
+#[test]
+fn failed_claim_write_takes_no_lease_and_keeps_commits_durable() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_queued(&db);
+  db.main
+    .execute_batch(
+      "CREATE TRIGGER fail_round BEFORE INSERT ON job_signing_rounds
+       BEGIN SELECT RAISE(ABORT, 'synthetic main failure'); END;",
+    )
+    .unwrap();
+  assert!(matches!(
+    claim_with_nonce(&mut db),
+    Err(JobError::Storage(_))
+  ));
+  assert_eq!(leased(&db.main), ("queued".into(), 0));
+  assert_eq!(count(&db.local, "secret_nonces"), 0);
+  assert!(db.main.is_autocommit() && db.local.is_autocommit());
+
+  db.main.execute_batch("DROP TRIGGER fail_round;").unwrap();
+  let access = claim_with_nonce(&mut db).unwrap();
+  // A lease whose nonce is gone is ended, although the claim is refused.
+  db.local.execute("DELETE FROM secret_nonces", []).unwrap();
+  let refused = db.commit_claim_once(|db| {
+    db.offer_job_nonce(&access, SignPurpose::Response, vec![5], NONCE, NOW)
+  });
+  assert!(matches!(refused, Err(JobError::LeaseLost)));
+  let main = Connection::open(files.directory().join("main.db")).unwrap();
+  assert_eq!(leased(&main), ("queued".into(), 1));
+}
+
+#[tokio::test]
+async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
+  let files = Files::new();
+  let store =
+    Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
+      .unwrap();
+  store
+    .run(|db| {
+      fixture(db);
+      db.main.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'other browser', ?3, 0, 'active')",
+        params![OTHER, TARGET, NOW],
+      )?;
+      for key in [DEVICE, OTHER] {
+        db.main
+          .execute("INSERT INTO push_subscriptions VALUES (?1, 1)", [key])?;
+      }
+      db.main.execute(
+        "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline,
+           approval_deadline, state, shared)
+         VALUES (?1, ?2, ?3, ?4, X'', ?5, ?5, 'awaiting_approval', 1)",
+        params![JOB, TARGET, SIGNER, CLIENT, NOW + 300],
+      )?;
+      db.main.execute(
+        "INSERT INTO job_approval_waits (job_id, lease_id, fence, device_key, started_at, body_hash, event)
+         VALUES (?1, ?2, 0, ?3, ?4, X'', X'')",
+        params![JOB, LEASE, OTHER, NOW],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let due = async |offset| {
+    let pushes = store.due_approval_pushes(NOW + offset).await.unwrap();
+    assert!(pushes.iter().all(|push| push.device == DEVICE));
+    pushes
+  };
+  // The choice was saved on DEVICE, whose lease then runs out unfinished.
+  let cut_off = async |offset| {
+    lease_for_push_test(&store, DEVICE, NOW + offset + 1).await;
+    assert_eq!(due(offset).await.len(), 0, "a working device is left alone");
+    let clock = Arc::new(At(NOW + offset + 1));
+    store.maintain_jobs(clock).await.unwrap();
+  };
+  cut_off(20).await;
+  let first = due(21).await.pop().unwrap();
+  store
+    .finish_approval_push(first, None, NOW + 30)
+    .await
+    .unwrap();
+  assert_eq!(due(299).await.len(), 0);
+
+  cut_off(31).await;
+  assert_eq!(due(44).await.len(), 0);
+  assert_eq!(due(45).await.len(), 1);
+  for offset in [50, 70, 90] {
+    cut_off(offset).await;
+    assert_eq!(
+      due(offset + 1).await.len(),
+      1,
+      "one notice replaces another"
+    );
+  }
+  let last = due(91).await.pop().unwrap();
+  store
+    .finish_approval_push(last, None, NOW + 91)
+    .await
+    .unwrap();
+  cut_off(120).await;
+  assert_eq!(due(299).await.len(), 0);
+
+  // A revoked device is not woken, one cut off by a server crash is.
+  for (revoked, expected) in [(true, 0), (false, 1)] {
+    store
+      .run(|db| {
+        db.main
+          .execute("UPDATE job_approval_waits SET repeats = 0", [])?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    lease_for_push_test(&store, DEVICE, NOW + 200).await;
+    store
+      .run(move |db| {
+        let mark = Tombstone {
+          account: TARGET,
+          device: DEVICE,
+          pair: None,
+          at: NOW + 130,
+        };
+        if revoked {
+          crate::store::jobs::revoke_leases(&db.main, mark)?;
+        } else {
+          crate::store::jobs::invalidate_leases(&db.main)?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+    assert_eq!(due(130).await.len(), expected);
+  }
+}
+
+pub(super) fn crash_after_job_t1(db: &mut Database) {
+  let round = lease_round(db);
   db.checkpoint = |stage| {
     if stage == "nonce_main_committed" {
       stop_at_checkpoint("job_t1");
@@ -305,28 +942,27 @@ pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
 #[tokio::test]
 async fn generic_nonce_helpers_cannot_access_job_rounds() {
   let files = Files::new();
-  let (nonce, purpose, guard) = {
-    let mut db = files.open();
-    let nonce = fixture_round(&mut db);
-    let purpose: String = db
-      .main
-      .query_row(
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  let (nonce, purpose, guard) = store
+    .run(|db| {
+      let nonce = fixture_round(db);
+      let purpose: String = db.main.query_row(
         "SELECT purpose FROM nonce_refs WHERE nonce_id = ?1",
         [nonce],
         |row| row.get(0),
-      )
-      .unwrap();
-    let guard = NonceGuard {
-      epoch: db.nonce_epoch().unwrap(),
-      scopes: vec![Scope {
-        subject: TARGET,
-        kind: CounterKind::Account,
-      }],
-      source: Some((TARGET, DEVICE, PAIR)),
-    };
-    (nonce, purpose, guard)
-  };
-  let store = Store::open(&files.directory(), &files.key()).unwrap();
+      )?;
+      let guard = NonceGuard {
+        epoch: db.nonce_epoch()?,
+        scopes: vec![Scope {
+          subject: TARGET,
+          kind: CounterKind::Account,
+        }],
+        source: Some((TARGET, DEVICE, PAIR)),
+      };
+      Ok((nonce, purpose, guard))
+    })
+    .await
+    .unwrap();
   assert!(
     store
       .issue_nonce(
@@ -360,23 +996,18 @@ async fn generic_nonce_helpers_cannot_access_job_rounds() {
 #[tokio::test]
 async fn child_killed_after_job_t1_cannot_receive_same_nonce_or_finish_round() {
   let files = Files::new();
+  fixture_queued(&files.open());
+  files.crash("job_t1", None);
   let old_round = {
-    let mut db = files.open();
-    fixture_round(&mut db)
-  };
-  files.crash("job_t1", Some(Hex32::from_bytes(&old_round).as_str()));
-  {
     // Open directly before normal startup invalidates the crashed lease.
     let local = Connection::open(files.directory().join("local.db")).unwrap();
     let main = Connection::open(files.directory().join("main.db")).unwrap();
     assert_eq!(count(&local, "secret_nonces"), 0);
     assert_eq!(count(&main, "job_responses"), 0);
-    let consumed: bool = main
-      .query_row(
-        "SELECT consumed FROM nonce_refs WHERE nonce_id = ?1",
-        [old_round],
-        |r| r.get(0),
-      )
+    let (old_round, consumed): (Id, bool) = main
+      .query_row("SELECT nonce_id, consumed FROM nonce_refs", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+      })
       .unwrap();
     assert!(consumed);
     let message: Id = main
@@ -387,7 +1018,8 @@ async fn child_killed_after_job_t1_cannot_receive_same_nonce_or_finish_round() {
       )
       .unwrap();
     assert_eq!(message, intent(old_round).event);
-  }
+    old_round
+  };
   let store = Store::open(&files.directory(), &files.key()).unwrap();
   let clock = Arc::new(FixedClock);
   assert!(matches!(

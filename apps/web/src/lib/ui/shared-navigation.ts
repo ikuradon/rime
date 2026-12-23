@@ -20,6 +20,7 @@ import {
   type WorkerRunQuestion,
 } from "./approval-diagnostics.ts";
 import { WORKER_RUN_FIELD } from "../worker/worker-run.ts";
+import { replacing } from "./worker-update.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
@@ -32,11 +33,13 @@ const isHome = (pathname: string): boolean => pathname === "/";
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 type PageUrl = Pick<Location, "pathname" | "search">;
 
-async function expectedWorker(): Promise<ServiceWorker | null> {
+/** `settled`: none while a newer worker is about to replace it. */
+async function expectedWorker(settled = false): Promise<ServiceWorker | null> {
   const container = navigator.serviceWorker;
   if (container === undefined) return null;
   const origin = location.origin;
   const registration = await container.getRegistration(`${origin}/`);
+  if (settled && replacing(registration)) return null;
   const worker = container.controller ?? registration?.active;
   return registration?.scope === `${origin}/` && worker?.scriptURL === `${origin}/service-worker.js`
     ? worker
@@ -46,6 +49,8 @@ async function expectedWorker(): Promise<ServiceWorker | null> {
 /**
  * Wake the expected worker with `hint`. A run ID question (R1d-2) only rides on this message: when no worker is
  * expected, nothing is sent at all, and when the question cannot be attached or sent, the plain hint is still sent.
+ * A tick does not wake a worker that is being replaced (t521): the new one gets it on `controllerchange`. A decision
+ * (`approval.resume`) does not wait.
  */
 export async function wakeApproval(
   hint: Hint,
@@ -55,7 +60,7 @@ export async function wakeApproval(
 ): Promise<void> {
   let worker: ServiceWorker | null;
   try {
-    worker = await expectedWorker();
+    worker = await expectedWorker(hint.type === "approval.tick");
   } catch {
     worker = null;
   }
@@ -162,7 +167,16 @@ export function approvalOutcome(
 }
 
 /** How a completed request ended, as the encrypted history of the server's selected response says. */
-export type EndResult = "approved" | "denied" | "failed" | "signature_expired";
+export type EndResult =
+  | "approved"
+  | "denied"
+  /** Rime answered by the saved permissions. Nobody was asked. */
+  | "automatic"
+  | "refused"
+  /** A repeated request, answered with the response of the first one. That may have been a refusal. */
+  | "replayed"
+  | "failed"
+  | "signature_expired";
 
 /**
  * Match the encrypted history to the server's selected response. The outcome alone does not tell an approval from a
@@ -193,13 +207,16 @@ function resultOf({
   record,
 }: NonNullable<ReturnType<typeof historyFromOutcome>>): EndResult | undefined {
   if (record.kind !== "job_history") return undefined;
-  if (record.result === "ok") return "approved";
+  if (record.mode === "replay") return "replayed";
+  const manual = record.mode === "manual";
+  if (record.result === "ok") return manual ? "approved" : "automatic";
   if (
     (record.display.eventKind === 27235 || record.display.eventKind === 24242) &&
     record.display.summary === requestExpiredNotice
   )
     return "signature_expired";
-  return record.result === "denied" ? "denied" : "failed";
+  if (record.result !== "denied") return "failed";
+  return manual ? "denied" : "refused";
 }
 
 /** The server gives a new job this long, from the moment it received the request (`JOB_LIFETIME`, rime-server). */

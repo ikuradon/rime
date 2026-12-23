@@ -153,13 +153,11 @@ impl Store {
 }
 
 impl Database {
+  /// Gives up every unused nonce, and the leases that hold them, before the first T1 of this start.
+  /// The databases may be a copy from an earlier stop, and the original may have used a nonce since.
+  /// A write that failed on both databases may also have left no record of a use.
   pub(super) fn start_nonce_writer(&mut self) -> Result<()> {
-    let unclean: bool = self.local.query_row(
-      "SELECT nonce_writer_open FROM ratchet WHERE singleton = 1",
-      [],
-      |r| r.get(0),
-    )?;
-    if unclean && !self.in_safe_mode() {
+    if !self.in_safe_mode() {
       let has_refs = self
         .main
         .query_row("SELECT EXISTS (SELECT 1 FROM nonce_refs)", [], |r| {
@@ -169,29 +167,13 @@ impl Database {
         self.reset_nonce_attempts()?;
       }
     }
-    // Establish the durable fallback before any T1 can run. A write failure
-    // on both DBs may leave no record of the attempted consumption.
+    // Earlier versions give up nonces only if this says that the last stop was unclean.
     self.local.execute(
       "UPDATE ratchet SET nonce_writer_open = 1 WHERE singleton = 1",
       [],
     )?;
     self.nonce_writer = NonceWriter::Ready;
     Ok(())
-  }
-
-  pub(super) fn close_nonce_writer(&self) {
-    if self.nonce_writer == NonceWriter::Ready
-      && !std::thread::panicking()
-      && self
-        .local
-        .execute(
-          "UPDATE ratchet SET nonce_writer_open = 0 WHERE singleton = 1",
-          [],
-        )
-        .is_err()
-    {
-      tracing::warn!("could not record a clean nonce writer shutdown");
-    }
   }
 
   fn reset_nonce_attempts(&mut self) -> Result<()> {
@@ -255,7 +237,7 @@ impl Database {
     enrollment: &Id,
     guard: &NonceGuard,
     nonce: &PersistedCheckNonce,
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(
       enrollment,
@@ -271,7 +253,7 @@ impl Database {
     binding: &JobNonceBinding,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.issue_nonce_with(binding.target(), binding.purpose(), guard, value, publish)
   }
@@ -282,7 +264,7 @@ impl Database {
     purpose: &str,
     guard: &NonceGuard,
     value: &[u8],
-    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+    publish: impl FnOnce(&Connection, &Id) -> Result<T>,
   ) -> Result<T> {
     self.check_nonce_guard(guard)?;
     let id: Id = random()?;
@@ -306,7 +288,7 @@ impl Database {
       "INSERT INTO secret_nonces (id, purpose, envelope) VALUES (?1, ?2, ?3)",
       params![id, purpose, envelope],
     )?;
-    let tx = self.main.transaction()?;
+    let tx = self.main.savepoint()?;
     tx.execute(
       "INSERT INTO nonce_refs VALUES (?1, ?2, ?3, 0)
        ON CONFLICT (target, purpose) DO UPDATE SET nonce_id = excluded.nonce_id, consumed = 0",
@@ -419,32 +401,25 @@ impl Database {
     )
   }
 
+  /// Takes the envelope out of `local.db` in one FULL commit. The caller gets it
+  /// only after that commit, so a nonce that was used cannot be found again.
   fn delete_nonce(&mut self, id: &Id, purpose: &str) -> Result<Option<Vec<u8>>> {
-    // The durable burning mark prevents fallback to a usable row if deletion fails.
-    let claim = self.local.transaction()?;
-    let claimed = claim.execute(
-      "UPDATE secret_nonces SET burning = 1 WHERE id = ?1 AND purpose = ?2 AND burning = 0",
-      params![id, purpose],
-    )?;
+    let tx = self.local.transaction()?;
+    let envelope = tx
+      .query_row(
+        "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 0 RETURNING envelope",
+        params![id, purpose],
+        |r| r.get(0),
+      )
+      .optional()?;
     #[cfg(test)]
     (self.checkpoint)("before_nonce_commit");
-    claim.commit()?;
-    if claimed != 1 {
-      return Ok(None);
-    }
-    #[cfg(test)]
-    self.at("nonce_burning");
-
-    let tx = self.local.transaction()?;
-    let envelope = tx.query_row(
-      "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 1 RETURNING envelope",
-      params![id, purpose], |r| r.get(0),
-    ).optional()?;
     tx.commit()?;
     Ok(envelope)
   }
 
   pub(super) fn prune_nonces(&mut self) -> Result<()> {
+    // Earlier versions marked a nonce before deleting it.
     self
       .local
       .execute("DELETE FROM secret_nonces WHERE burning = 1", [])?;

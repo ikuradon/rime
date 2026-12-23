@@ -1803,6 +1803,35 @@ async fn t1_committed_t2_rolled_back_restart_requires_fresh_nonce() {
   activate(&app, &key, &ticket, &pair).await;
 }
 
+#[tokio::test]
+async fn a_copy_of_both_databases_never_checks_twice_with_one_nonce() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let key = DeviceKey::generate(&mut OsRng);
+  create(&app, &key).await;
+  let (ticket, pair) = dkg(&app, &key, KeyPurpose::User).await;
+  let proof = answer(&app, &key, &ticket, &pair).await;
+  drop(app);
+  let copy = files.copy();
+  let mut accepted = 0;
+  for files in [&files, &copy] {
+    let app = files.app(files.store(), ORIGIN, Registration::Open);
+    let reply = message(&app, &key, &ticket, &proof).await;
+    if reply.0 == StatusCode::OK {
+      accepted += 1;
+    } else {
+      failure(
+        &reply,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::CheckFailed,
+      );
+      // The device answers a new challenge.
+      activate(&app, &key, &ticket, &pair).await;
+    }
+  }
+  assert_eq!(accepted, 0, "answers taken with one nonce");
+}
+
 async fn imported(app: &Router, key: &DeviceKey, nsec: &str) -> (EnrollmentTicket, DeviceDkg) {
   let (ticket, pair, _) = prepare_import(app, key, nsec).await;
   (ticket, pair)

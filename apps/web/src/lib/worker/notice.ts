@@ -8,10 +8,27 @@ import { repairStarted } from "../ui/repair-text.ts";
  */
 export const NOTICE_TITLE = "Rime";
 export const NOTICE_JOB = "署名の要求があります";
-export const NOTICE_SHARED_JOB = "新しい要求があります";
-export const NOTICE_APPROVAL_FALLBACK = "承認を待っている要求があります";
+/** 結果がまだ分からないとき。自動で処理しても、承認が要っても、期限が切れても本当になる文だけを使う。 */
+export const NOTICE_SHARED_JOB = "要求を受け取りました。開くと状況を確認できます";
 export const NOTICE_ASK = "確認が必要な要求があります。開いて内容を確かめてください";
 export const NOTICE_UPDATE = "アカウントの更新があります";
+
+/** 共有ジョブについて SW が確かめたこと。詳細を出さない一般の文で、設定によらず使う。 */
+export const JOB_NOTICES = {
+  approval: NOTICE_ASK,
+  /** 判断が共有の記録に確定した後だけ。 */
+  pressed: "受け付けた判断を処理しています",
+  /** サーバが応答を受け付けたところまで。アプリへの到着は確かめられない。 */
+  delivered: "判断を反映しました",
+  automatic: "要求を自動処理しました",
+  refused: "Rime が要求を自動で断りました",
+  failed: "要求を処理できず、エラーを返しました",
+  paired: "アプリがつながりました。開いて確かめてください",
+  handled: "この要求は処理済みです",
+  expired: "要求の期限が切れました",
+  ended: "この要求は終了しました",
+} as const;
+export type KnownJob = keyof typeof JOB_NOTICES;
 
 /** ジョブごとの通知の tag。同じジョブの再 push（15 秒おき、設計書 4.4.4）は置き換え、積み重ねない。 */
 export function jobTag(accountId: string, jobId: string): string {
@@ -25,6 +42,8 @@ export interface NoticeSpec {
   title: string;
   options: NotificationOptions & { renotify?: boolean };
   approval?: true;
+  /** 押すと、その要求の画面を開く。承認の案内は常に開く。 */
+  link?: true;
 }
 
 export function jobNotice(
@@ -71,7 +90,10 @@ export function repairNotice(count: number): NoticeSpec {
 export function noticeNavigation(notice: NoticeSpec, origin: string): string {
   const data: unknown = notice.options.data;
   const confirmation =
-    notice.approval === true && data !== null && typeof data === "object" && "url" in data
+    (notice.approval === true || notice.link === true) &&
+    data !== null &&
+    typeof data === "object" &&
+    "url" in data
       ? confirmationFragment(data.url, origin)
       : null;
   return confirmation?.href ?? new URL("/", origin).href;

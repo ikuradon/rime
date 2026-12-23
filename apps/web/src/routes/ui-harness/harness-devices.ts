@@ -416,7 +416,12 @@ export function harnessDeviceEnv(
   ): Promise<BrowserOffer> {
     return new Promise((resolve, reject) => {
       let at: SasPoint = "P0";
-      let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
+      let view: SasView = {
+        phase: "waiting",
+        code: undefined,
+        emoji: undefined,
+        reason: undefined,
+      };
       let ended = false;
       let unlock: (() => void) | undefined;
       let checks = 0;
@@ -609,7 +614,12 @@ export function harnessDeviceEnv(
       remember(signal);
       if (config.sas === "staged") return stagedSas(sid, name, ui, signal);
       return new Promise((resolve, reject) => {
-        let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
+        let view: SasView = {
+          phase: "waiting",
+          code: undefined,
+          emoji: undefined,
+          reason: undefined,
+        };
         let ended = false;
         const show = (next: SasView): void => {
           view = next;
@@ -675,13 +685,10 @@ export function harnessDeviceEnv(
       await held(undefined, revokes);
       const kit = server?.devices.find((device) => device.device_key === key)?.kind;
       const state = kit === "recovery_kit" ? "revocation_pending" : "revoked";
-      change(key, {
-        state,
-        ...(state === "revocation_pending"
-          ? { revocation_at: Math.floor(Date.now() / 1000) + 72 * 3600 }
-          : {}),
-      });
-      return { state, effective_at: 0, revoked_pairs: [] };
+      const grace = state === "revocation_pending" ? 72 * 3600 : 0;
+      const at = Math.floor(Date.now() / 1000) + grace;
+      change(key, { state, ...(grace > 0 ? { revocation_at: at } : {}) });
+      return { state, effective_at: at, revoked_pairs: [] };
     },
     cancelRevocation: async (api, key) => {
       log.cancelCalls += 1;

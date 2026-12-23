@@ -19,6 +19,7 @@ import {
   type DbSource,
   type RegistrationLease,
 } from "../storage/index.ts";
+import { RECOVERED_BROWSER_NAME } from "./recovery-names.ts";
 import { RepairControl, RepairTakeoverDeclined, type Begun } from "../sync/repair-control.ts";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
 import {
@@ -583,7 +584,7 @@ export class RepairKit {
           this.api,
           source,
           invite,
-          "Recovered browser",
+          RECOVERED_BROWSER_NAME,
           "browser",
           purpose,
           ops[purpose],
@@ -639,7 +640,7 @@ export class RepairKit {
           this.api,
           source,
           invite,
-          "Recovered browser",
+          RECOVERED_BROWSER_NAME,
           "browser",
           purpose,
           ops[purpose],

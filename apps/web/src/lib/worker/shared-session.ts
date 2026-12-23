@@ -70,7 +70,7 @@ export function openSharedSession(
         log,
         current,
         ...(writer === undefined ? {} : { writer }),
-        run: (outcome) => signer.handleShared(outcome),
+        run: (outcome, asking) => signer.handleShared(outcome, asking),
         close: () => {
           key.free();
         },

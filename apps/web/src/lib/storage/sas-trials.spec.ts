@@ -1,16 +1,25 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import {
   acquireRegistration,
+  recordNewSasStart,
   recordSasPublishing,
   recordSasStart,
   saveDeviceKey,
 } from "./index.ts";
 import { blockOwnerRelease, freshFactory, rawGet, tab } from "./test-support.ts";
+import { seedCurrentAccount } from "./test-job-support.ts";
 import { STORES } from "./schema.ts";
 
 const origin = "https://rime.example";
 const key = "ab".repeat(32);
 const sid = (n: number) => n.toString(16).padStart(32, "0");
+/** Makes the given ids one after another, as D2's code generator would. */
+const draws = (...ids: number[]) =>
+  vi.fn<() => { sid: string }>(() => {
+    const next = ids.shift();
+    if (next === undefined) throw new Error("unexpected draw");
+    return { sid: sid(next) };
+  });
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -32,11 +41,12 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
   const now = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
   await reserve(first);
-  const start = async (n: number) => {
+  const start = async (...ids: number[]) => {
     const lease = await acquireRegistration(later, { kind: "join", origin, mode: "sas" });
     try {
-      await recordSasStart(lease.writer, sid(n));
-      await recordSasPublishing(lease.writer, sid(n));
+      const recorded = await recordNewSasStart(lease.writer, draws(...ids));
+      await recordSasPublishing(lease.writer, recorded.sid);
+      return recorded.sid;
     } finally {
       await lease.end();
     }
@@ -44,8 +54,8 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
   try {
     await start(1);
     first.close();
-    await expect(start(1)).rejects.toMatchObject({ reason: "used" });
-    await start(2);
+    // An id used before the reload is replaced, and the replacement spends one slot.
+    expect(await start(1, 1, 2)).toBe(sid(2));
     clock.mockReturnValue(now + 719_999);
     await expect(start(3)).rejects.toMatchObject({ reason: "mailboxes", retryAfterMs: 1 });
     clock.mockReturnValue(now + 720_000);
@@ -54,8 +64,7 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
     clock.mockReturnValue(now - 1);
     await expect(start(4)).rejects.toMatchObject({ reason: "clock" });
     clock.mockReturnValue(now + 86_400_000);
-    await expect(start(1)).rejects.toMatchObject({ reason: "used" });
-    await start(4);
+    expect(await start(1, 4)).toBe(sid(4));
     expect(await rawGet(later, STORES.meta, `sas:${origin}:sid:${sid(4)}`)).toMatchObject({
       role: "d2",
       key,
@@ -76,7 +85,7 @@ test("only the matching SAS generation can mark publication", async () => {
     await reserve(db);
     const first = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
     try {
-      await recordSasStart(first.writer, sid(1));
+      await recordNewSasStart(first.writer, draws(1));
       expect(await rawGet(db, STORES.meta, rowKey)).not.toHaveProperty("publishingAt");
       await expect(recordSasPublishing(first.writer, sid(2))).rejects.toThrow("storage_failed");
       now.mockReturnValue(initial + 1000);
@@ -88,7 +97,7 @@ test("only the matching SAS generation can mark publication", async () => {
     }
     const later = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
     try {
-      await recordSasStart(later.writer, sid(2));
+      await recordNewSasStart(later.writer, draws(2));
       await expect(recordSasPublishing(later.writer, sid(1))).rejects.toThrow("storage_failed");
       expect(await rawGet(db, STORES.meta, rowKey)).toMatchObject({ publishingAt: initial + 2000 });
       expect(await rawGet(db, STORES.meta, `sas:${origin}:starts`)).toEqual([
@@ -114,13 +123,13 @@ test("a stale SAS Writer cannot commit when the persistent release fails", async
     await expect(lease.end()).rejects.toBeInstanceOf(Error);
     expect(await rawGet(later, STORES.meta, "registration-owner")).toMatchObject({ held: true });
     failure.mockRestore();
-    await expect(recordSasStart(lease.writer, sid(1))).rejects.toMatchObject({
+    await expect(recordNewSasStart(lease.writer, draws(1))).rejects.toMatchObject({
       name: "AbortError",
     });
     expect(await rawGet(later, STORES.meta, `sas:${origin}:sid:${sid(1)}`)).toBeUndefined();
     const next = await acquireRegistration(later, { kind: "join", origin, mode: "sas" });
     try {
-      await recordSasStart(next.writer, sid(1));
+      await recordNewSasStart(next.writer, draws(1));
     } finally {
       await next.end();
     }
@@ -135,18 +144,18 @@ test("only the current SAS Writer can spend exactly one slot per generation", as
   try {
     await reserve(db);
     // @ts-expect-error A connection cannot obtain a registration Writer's authority.
-    await expect(recordSasStart(db, sid(1))).rejects.toThrow("invalid_request");
+    await expect(recordNewSasStart(db, draws(1))).rejects.toThrow("invalid_request");
     const qr = await acquireRegistration(db, { kind: "join", origin });
     try {
-      await expect(recordSasStart(qr.writer, sid(1))).rejects.toThrow("invalid_request");
+      await expect(recordNewSasStart(qr.writer, draws(1))).rejects.toThrow("invalid_request");
     } finally {
       await qr.end();
     }
     const sas = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
     try {
       const results = await Promise.allSettled([
-        recordSasStart(sas.writer, sid(1)),
-        recordSasStart(sas.writer, sid(2)),
+        recordNewSasStart(sas.writer, draws(1)),
+        recordNewSasStart(sas.writer, draws(2)),
       ]);
       expect(results.map(({ status }) => status)).toEqual(["fulfilled", "rejected"]);
       const prefix = `sas:${origin}`;
@@ -161,6 +170,54 @@ test("only the current SAS Writer can spend exactly one slot per generation", as
     } finally {
       await sas.end();
     }
+  } finally {
+    db.close();
+  }
+});
+
+test("a used code is replaced inside the one transaction that spends the slot", async () => {
+  const db = tab(freshFactory());
+  try {
+    await reserve(db);
+    const first = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
+    await recordNewSasStart(first.writer, draws(1));
+    await first.end();
+    const before = await rawGet(db, STORES.meta, `sas:${origin}:sid:${sid(1)}`);
+    const lease = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
+    // oxlint-disable-next-line typescript/unbound-method -- only counted, then called with its own receiver
+    const begin = vi.spyOn(IDBDatabase.prototype, "transaction");
+    try {
+      const create = draws(1, 2);
+      expect(await recordNewSasStart(lease.writer, create)).toEqual({ sid: sid(2) });
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(begin.mock.calls.filter(([, mode]) => mode === "readwrite")).toHaveLength(1);
+    } finally {
+      begin.mockRestore();
+      await lease.end();
+    }
+    expect(await rawGet(db, STORES.meta, `sas:${origin}:starts`)).toHaveLength(2);
+    expect(await rawGet(db, STORES.meta, `sas:${origin}:sid:${sid(1)}`)).toEqual(before);
+  } finally {
+    db.close();
+  }
+});
+
+test("a code typed again on the first device is refused without spending a slot", async () => {
+  const db = tab(freshFactory());
+  try {
+    await seedCurrentAccount(db, key, "cd".repeat(32));
+    const open = () =>
+      acquireRegistration(db, { kind: "offer", mode: "sas", origin, expected: key });
+    const first = await open();
+    await recordSasStart(first.writer, sid(1));
+    await first.end();
+    const again = await open();
+    try {
+      await expect(recordSasStart(again.writer, sid(1))).rejects.toMatchObject({ reason: "used" });
+    } finally {
+      await again.end();
+    }
+    expect(await rawGet(db, STORES.meta, `sas:${origin}:starts`)).toHaveLength(1);
   } finally {
     db.close();
   }

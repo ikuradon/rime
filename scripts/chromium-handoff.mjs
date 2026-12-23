@@ -157,7 +157,8 @@ function notificationEvents(cdp) {
       if (eventName === "Notification closed") return [{ ...identity, kind: "closed" }];
       if (eventName !== "Notification displayed") return [];
       const general = eventMetadata.some(
-        ({ key, value }) => key === "Body" && value === "新しい要求があります",
+        ({ key, value }) =>
+          key === "Body" && value === "要求を受け取りました。開くと状況を確認できます",
       );
       return [{ ...identity, kind: general === true ? "general" : "displayed" }];
     });
@@ -515,9 +516,9 @@ try {
           (await notices(viewing))?.some(
             ({ tag: noticeTag, body, silent, url, fence }) =>
               noticeTag === "rime-update" &&
-              body === "承認を待っている要求があります" &&
+              body === "確認が必要な要求があります。開いて内容を確かめてください" &&
               silent === true &&
-              url === "/" &&
+              url?.startsWith("/confirm?") === true &&
               fence === undefined,
           ),
         );

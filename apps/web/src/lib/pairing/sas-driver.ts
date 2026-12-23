@@ -70,7 +70,8 @@ export type AbortReason =
 
 export interface SasView {
   phase: SasPhase;
-  sid: string;
+  /** D2 only: the eight digits to type on the other device, while it waits for that device. */
+  code: string | undefined;
   /** Seven entries, shown only while comparing or after. */
   emoji: ShownEmoji[] | undefined;
   reason: AbortReason | undefined;
@@ -88,6 +89,8 @@ export type SasOutcome =
 export interface DriverOptions {
   role: "d1" | "d2";
   sid: string;
+  /** D2 only. Shown on the screen and kept nowhere else (docs/sas-code.md 7.5). */
+  code?: string;
   attempt: SasAttempt;
   /** commit2 for D2, commit1 for D1. */
   first: SasMessage;
@@ -184,7 +187,7 @@ export class SasDriver {
   private emit(): void {
     this.options.onView?.({
       phase: this.phase,
-      sid: this.options.sid,
+      code: this.phase === "waiting" ? this.options.code : undefined,
       emoji: this.emoji,
       reason: this.reason,
     });

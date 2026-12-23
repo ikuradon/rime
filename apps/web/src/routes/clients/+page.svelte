@@ -1635,6 +1635,7 @@
     {shared}
     {busy}
     {userKey}
+    {now}
     editing={editing?.client === row.client ? editing.kind : undefined}
     bind:template
     retryLogout={row.logoutPending || stopped.has(row.client)}

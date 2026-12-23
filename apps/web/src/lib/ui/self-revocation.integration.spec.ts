@@ -76,11 +76,13 @@ test.skipIf(!available).each([
             entry === "resume" ? startJoining(rt, joining.attempt.key) : startJoining(rt);
           await expect(resumed).rejects.toBeInstanceOf(SelfRevoked);
         } else expect(await boot(rt)).toEqual({ kind: "revoked" });
+        // The page also asks whether the server is ready, without this device's key.
+        const sent = () => requests.filter((request) => request !== "GET /v1/ready");
         const verifiedRequests = [
           ...(entry === "poll" ? ["GET /v1/devices/self/enrollments"] : []),
           "GET /v1/devices/self/revocation",
         ];
-        expect(requests).toEqual(verifiedRequests);
+        expect(sent()).toEqual(verifiedRequests);
         expect(
           await rawGet(rt.db, STORES.meta, `device-revoked:${rt.origin}:${key}`),
         ).toMatchObject({
@@ -94,7 +96,7 @@ test.skipIf(!available).each([
         expect(await rawGet(rt.db, STORES.deviceAccounts, key)).toBeUndefined();
         expect(await rawGet(rt.db, STORES.ops, old)).toEqual(operation);
         await expect(joining.attempt.finishBrowser(navigator.storage, true)).rejects.toBeDefined();
-        expect(requests).toEqual(verifiedRequests);
+        expect(sent()).toEqual(verifiedRequests);
       } finally {
         await offers.finish();
       }

@@ -64,11 +64,24 @@ export type PushResult =
       eventId: string;
       display?: ApprovalDisplay;
       automatic?: boolean;
+      pressed?: boolean;
+      /** The answer the app got: the result, a refusal by the rules or the user (`pressed`), or another error. */
+      result?: "ok" | "denied" | "error";
       client?: string;
       /** What a new connection by bunker URI was granted. */
       paired?: PermissionsV2;
     }
   | { kind: "released" | "ignored" | "handled" | "deferred" };
+
+/** The request that waits for the user, under the fence the server will record for the wait. */
+export interface AskedRequest {
+  fence: number;
+  client: string;
+  display: ApprovalDisplay;
+}
+
+/** Called once the wait is in the shared log, before the server's reply. Called with nothing if the server refuses it. */
+export type OnAsking = (request?: AskedRequest) => void;
 
 type JobResult = PushResult & { kind: "completed" | "republished" | "released" | "ignored" };
 
@@ -103,9 +116,9 @@ export class Signer {
     return { kind: "handled" };
   }
 
-  handleShared(outcome: JobOutcome): Promise<PushResult> {
+  handleShared(outcome: JobOutcome, asking?: OnAsking): Promise<PushResult> {
     if (this.options.api.protocol !== 2) throw new ApiFailure("unavailable");
-    return handleSharedJob(this.options, this.methods, outcome);
+    return handleSharedJob(this.options, this.methods, outcome, asking);
   }
 
   private async handleJob(id: string): Promise<JobResult> {

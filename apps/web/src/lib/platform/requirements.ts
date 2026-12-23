@@ -310,4 +310,4 @@ export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safar
 export const UNSUPPORTED_NOTICE = `この iOS では使えません。iOS ${MIN_IOS} 以降に更新してください`;
 /** Safari のタブの「端末」の画面に出す案内（L73: 事実だけ。通知が届くとは言わない）。 */
 export const SAFARI_TAB_NOTICE =
-  "この Safari のタブでは、署名と通知は使えません。まだなら先に、キットのページの「復旧済みのブラウザで新しいキットを作成」で新しい復旧キットを作って保管してください。次にホーム画面の Rime を、この画面の「端末を追加する」で追加してください。ホーム画面の Rime が使えるようになったら、ホーム画面の Rime からこの端末を失効させてください。";
+  "この Safari のタブでは、署名と通知は使えません。残りの手順は「復旧の続き」で一つずつ進められます。";

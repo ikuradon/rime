@@ -1,12 +1,12 @@
 <script lang="ts">
   // 端末の詳細のシート（docs/ui-sheets.md 1 章、`/devices?sheet=device&d=<端末鍵の先頭 16 桁>`）。状態と、失効・
-  // 失効の取り消し。失効の確かめは今の `window.confirm` の文のまま、シートの上の確かめの窓に出す。送信中は五つの
+  // 失効の取り消し。失効の確かめは、シートの上の確かめの窓に出す。送信中は五つの
   // 手段のどれでも閉じず、理由の一行「送っています…」を出す（4.2。ガードはページが持つ）。
   // 操作の処理と結果の文はページが持ち、シートが開いている間はシートの中にだけ出す（4.1）。
   import type { DeviceInfo } from "@rime/api-types";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import type { SendGateState } from "../send-gate.svelte.ts";
-  import { KIND_LABELS, kitGraceEnded, kitGraceMessage, STATE_LABELS } from "../devices.ts";
+  import { keyStart, KIND_LABELS, kitGraceEnded, kitGraceMessage, stateLabel } from "../devices.ts";
   import Sheet from "./Sheet.svelte";
 
   let {
@@ -16,6 +16,9 @@
     now,
     current,
     pending,
+    advise = true,
+    stale = false,
+    unchecked = false,
     busy,
     gate,
     onRecheck,
@@ -34,6 +37,12 @@
     current: number | undefined;
     /** 権限ログの公開待ちのキット。 */
     pending: boolean;
+    /** 猶予中のキットに、心当たりがなければ取り消すよう勧める。 */
+    advise?: boolean;
+    /** 一覧が古いか、読めていない。状態を今のものとして出さず、状態によって変わる操作（失効の取り消し）を出さない。 */
+    stale?: boolean;
+    /** 権限ログの公開を、まだ一度も確かめていない。 */
+    unchecked?: boolean;
     busy: boolean;
     /** 同じ端末への送信の、ブラウザの中の排他の状態（F1）。 */
     gate: SendGateState;
@@ -44,7 +53,7 @@
     onCancelGrace: () => void;
   } = $props();
 
-  const grace = $derived(kitGraceMessage(device, now));
+  const grace = $derived(kitGraceMessage(device, now, advise, stale));
   // 送れないとき（同じ端末への送信の排他。`SendGate` の `blocked` と同じ）。
   const blocked = $derived(gate !== "idle" && gate !== "sending");
 
@@ -63,19 +72,23 @@
       {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
     </dd>
     <dt>状態</dt>
-    <dd>{pending ? "権限ログの公開待ち" : STATE_LABELS[device.state]}</dd>
+    <dd>{stateLabel(device, { pending, stale, unchecked })}</dd>
     <dt>追加</dt>
     <dd>{when(device.created_at)}</dd>
+    <dt>鍵</dt>
+    <dd>{keyStart(device)}</dd>
     {#if device.kit_generation !== undefined}
       <dt>世代</dt>
       <dd>
-        {device.kit_generation}{!pending && device.kit_generation === current ? "（最新）" : ""}
+        {device.kit_generation}{!pending && !stale && device.kit_generation === current
+          ? "（最新）"
+          : ""}
       </dd>
     {/if}
   </dl>
   {#if grace !== undefined}
-    <p class="warning" role="alert">{grace}</p>
-  {:else if kitGraceEnded(device, now)}
+    <p class="warning" role={stale ? undefined : "alert"}>{grace}</p>
+  {:else if !stale && kitGraceEnded(device, now)}
     <p class="warning" role="status">
       失効の期限に達しました。もう取り消せません。一覧を更新しています。
     </p>
@@ -114,14 +127,18 @@
   {/if}
   {#if device.state === "active" || device.state === "revocation_pending"}
     <div class="actions">
-      {#if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
+      <!-- 猶予の間にもう一度頼んでも、サーバは最初の期限を変えない。「失効する」は出さない。 -->
+      {#if device.state === "revocation_pending" && stale && !kitGraceEnded(device, now)}
+        <p class="muted">一覧を読み直せると、ここで失効を取り消せます。</p>
+      {:else if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
         <button type="button" class="secondary" disabled={busy || blocked} onclick={onCancelGrace}>
           失効を取り消す
         </button>
+      {:else}
+        <button type="button" class="danger" disabled={busy || blocked} onclick={onRevoke}>
+          失効する
+        </button>
       {/if}
-      <button type="button" class="danger" disabled={busy || blocked} onclick={onRevoke}>
-        失効する
-      </button>
     </div>
   {/if}
 </Sheet>

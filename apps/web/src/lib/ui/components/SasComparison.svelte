@@ -1,7 +1,8 @@
 <script lang="ts">
   import { spokenEmoji } from "../../pairing/emoji.ts";
   import type { AbortReason, SasView } from "../../pairing/sas-driver.ts";
-  import CopyBox from "./CopyBox.svelte";
+  import CopyButton from "./CopyButton.svelte";
+  import SasCodeBoxes from "./SasCodeBoxes.svelte";
 
   const reasons: Record<AbortReason, string> = {
     cancelled: "この端末で中止しました。",
@@ -10,7 +11,8 @@
     "local-incomplete":
       "この端末で照合を完了できませんでした。登録には進んでいません。照合画面を閉じて、最初からやり直してください。",
     expired: "10 分が過ぎました。最初からやり直してください。",
-    "relay-closed": "中継の受け渡しが終わりました（時間切れ、または見つかりません）。",
+    "relay-closed":
+      "中継の受け渡しが終わりました（時間切れ、または見つかりません）。照合画面を閉じて、新しい照合コードで最初からやり直すか、QR の招待コードで追加してください。",
     "local-preparation-failed":
       "この端末で照合の準備を終えられませんでした。照合画面を閉じて、新しい照合コードを作ってください。",
     "local-failed":
@@ -65,19 +67,26 @@
   {#if view.phase === "publishing"}
     <p role="status">照合コードを作っています…</p>
   {:else if view.phase === "waiting" && view.emoji === undefined}
-    {#if role === "d2"}
+    {#if role === "d2" && view.code !== undefined}
       <p>
-        すでに Rime
-        を使っている端末の「端末」のページで、次の照合コードを入力してください。このコードは 10
-        分で使えなくなります。
+        すでに Rime を使っている端末の「端末」のページで、次の 8
+        桁の照合コードを入力してください。このコードは 10 分で使えなくなります。
       </p>
-      <CopyBox label="照合コード" value={view.sid} />
+      <div role="group" aria-label="照合コード" class="shown-code">
+        <SasCodeBoxes value={view.code} />
+        <!-- 位取りではなく一桁ずつ読ませる（docs/sas-code.md 7.2）。 -->
+        <span class="sr-only">{[...view.code].join("、")}</span>
+        <CopyButton value={view.code} />
+      </div>
     {/if}
     <p role="status">相手の端末の応答を待っています…</p>
   {:else if view.phase === "comparing" || view.phase === "waiting-mac"}
     <p>
       <strong>2 つの画面を並べて、7 個の絵文字が同じ順で同じか、1 つずつ確かめてください。</strong>
       1 つでも違えば「違う」を押してください。
+      {#if role === "d2" && view.phase === "comparing"}
+        相手の端末に同じ 7 個の絵文字が出ていないときは「違う・中止」を押してください。
+      {/if}
     </p>
     <ol class="emoji" aria-label={view.emoji ? spokenEmoji(view.emoji) : ""}>
       {#each view.emoji ?? [] as item (item.position)}
@@ -124,6 +133,9 @@
 </section>
 
 <style>
+  .shown-code {
+    position: relative;
+  }
   .emoji {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));

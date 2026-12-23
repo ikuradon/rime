@@ -4,6 +4,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { DIAGNOSTICS_DB_NAME, diagnosticsDatabase } from "./diagnostic-ring.ts";
+import {
+  DIAGNOSTIC_BYTES,
+  DIAGNOSTIC_LIMIT,
+  isKept,
+  KEPT_BYTES,
+  KEPT_LIMIT,
+} from "./diagnostic-rows.ts";
 import { DB_NAME, STORES } from "./schema.ts";
 import {
   freshFactory,
@@ -96,6 +103,32 @@ test("a SW writes all rows of a batch in one transaction of the diagnostics data
   await sw.persist();
   expect(writes).toEqual([DIAGNOSTICS_DB_NAME]);
   expect(await sw.read()).toHaveLength(10);
+});
+
+test("the rows of a failure survive far more ordinary activity than an approval writes, within the bounds", async () => {
+  const db = tab(freshFactory());
+  const sw = new WorkerDiagnostics(db, "worker");
+  sw.local("job-failed", { job });
+  sw.local("storage-stalled", { result: "timeout" });
+  await sw.persist();
+  // About 60 rows per approval: this is some thirty approvals after the failure.
+  for (let batch = 0; batch < 20; batch += 1) {
+    for (let i = 0; i < 100; i += 1) sw.local("notice-general", { job });
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one ring write per event, as the SW does
+    await sw.persist();
+  }
+  const rows = await sw.read();
+  expect(rows.map(({ event }) => event).slice(0, 2)).toEqual(["job-failed", "storage-stalled"]);
+  const ordinary = rows.filter((row) => !isKept(row));
+  expect(ordinary).toHaveLength(DIAGNOSTIC_LIMIT);
+
+  // Failures have their own bound, and do not push out the ordinary rows either.
+  for (let i = 0; i < KEPT_LIMIT + 50; i += 1) sw.local("notice-storage-failed", { job });
+  await sw.persist();
+  const after = await sw.read();
+  expect(after.filter((row) => isKept(row))).toHaveLength(KEPT_LIMIT);
+  expect(after.filter((row) => !isKept(row))).toHaveLength(DIAGNOSTIC_LIMIT);
+  expect(JSON.stringify(after).length).toBeLessThanOrEqual(DIAGNOSTIC_BYTES + KEPT_BYTES);
 });
 
 test("the page writes nothing while it is hidden, being hidden or frozen, and writes the rows once visible", async () => {

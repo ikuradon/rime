@@ -44,7 +44,9 @@ import {
 } from "./devices-sas-support.ts";
 
 const TITLE = "端末を追加";
-const SID = "ab".repeat(16);
+/** 照合コードの例（作った例）と、それが指す sid。 */
+const CODE = "31415926";
+const SID = "24fed5b38c0a0f0abb95a06382ef525c";
 const ADDED = "端末が追加されました。";
 const confirmPage = new RegExp(`/confirm\\?${confirmQuery}$`, "u");
 
@@ -69,7 +71,7 @@ async function openAdd(page: Page): Promise<void> {
 
 async function startSas(page: Page): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill(SID.toUpperCase());
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill(CODE);
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toBeVisible();
   return sheet;
@@ -97,8 +99,11 @@ for (const [label, device] of [
       await openAdd(page);
       const sheet = await startSas(page);
       // 照合コードは URL・履歴に入れない（3.1）。
-      expect(page.url()).not.toContain(SID);
-      expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(SID);
+      const state = await page.evaluate(() => JSON.stringify(history.state));
+      for (const kept of [CODE, SID]) {
+        expect(page.url()).not.toContain(kept);
+        expect(state).not.toContain(kept);
+      }
       await expect(sheet.getByText("相手の端末の応答を待っています…")).toBeVisible();
       // 背景: 理由の一行だけ（止めない）。
       await page.mouse.click(5, 5);
