@@ -2413,6 +2413,66 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     60_000,
   );
 
+  test("t546: a refusal that the server authorized stays the answer, although the log then allows the app again", async () => {
+    const key = clientKey();
+    const app = getPublicKey(key);
+    const scope = { signKinds: [1], crypto: [] };
+    const client = await bunker(key, await page.createBunkerUri(scope));
+    const db = await secondStorage(d1.db);
+    const second = makeWorker(3, { ...d1, db }, { id: accountId, userKey, signerKey });
+    const recorded = Promise.withResolvers<void>();
+    const connection = opId();
+    let cancelled = false;
+    intercept = async (device, post) => {
+      const at = stepOf(post.body) ?? post.action;
+      if (device === 1 && at === "authorize") {
+        // The first worker ends after its "allow" entered the log. A new connection of the app makes the next one refuse.
+        if (!(await current(d1.log)).pending.has(connection))
+          await append(d1.log, {
+            kind: "decision",
+            client: app,
+            requestId: connection,
+            requestHash: connection,
+            jobId: connection,
+            decision: { kind: "allow" },
+            effect: { kind: "connect", permissionsV2: scope },
+          });
+        return stopDevice();
+      }
+      if (device === 1 && at === "release") {
+        recorded.resolve();
+        return stopDevice();
+      }
+      const reply = await post.send();
+      if (device === 3 && at === "authorize" && reply.ok && !cancelled) {
+        cancelled = true;
+        await append(d1.log, { kind: "cancel", jobId: connection });
+      }
+      return reply;
+    };
+    let work: Promise<void> | undefined;
+    const seen = seenJobs();
+    route = (device, push) => {
+      if (device !== 1 || seen.has(push.job_id)) return false;
+      // The first worker leaves its lease behind, so the next one has a lease of its own from the start.
+      work ??= recorded.promise.then(() => second.push(push));
+      return true;
+    };
+    try {
+      const answer = await answerOf(client.signEvent(draft("allowed again")));
+      await work;
+      expect(cancelled).toBe(true);
+      expect(answer).toBe("permission_changed");
+      expect(signSteps(required(newJobs(seen)[0]))).toBe(0);
+    } finally {
+      recorded.resolve();
+      intercept = forwardJob;
+      route = primaryOnly;
+      await client.close();
+      db.close();
+    }
+  }, 60_000);
+
   test.each(["sign_user_event", "ecdh_partial"])(
     't546: a worker judged "allow" but another one of the device recorded a refusal first: no %s is ever sent',
     async (point) => {

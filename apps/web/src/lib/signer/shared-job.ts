@@ -912,14 +912,15 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
       (refusal !== undefined && mayMeetAllow(input, record, snapshot, judged)) ||
       (input.authorized !== undefined && input.authorized.refusal !== refusal)
     )
-      throw new ClaimSpent(false, refusal);
+      throw new ClaimSpent(false, refusal ?? input.authorized?.refusal);
     await atHead(log, snapshot, () =>
       authorizeHead(
         jobs,
         job.job_id,
         job.lease,
         snapshot,
-        decision.kind === "allow" ? decision.validBefore : undefined,
+        // Also for a refusal of this run alone: a joined "allow" must not outlive its short permit.
+        judged.kind === "allow" ? judged.validBefore : undefined,
       ),
     );
     input.authorized = { seq: snapshot.head.seq, refusal };
@@ -931,16 +932,20 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
  * Whether another worker of this device can have an "allow" on its way that a refusal on this lease would let through.
  * The server's authorization names a head, not an outcome. A plain claim can return a lease that others use, and others
  * can join a lease that this run made. A joined "allow" is harmless while the log still allows the effect. Once it does
- * not, the lease must be as new as that log. For a recorded "deny" there is no "allow": the log takes one decision.
+ * not, the lease must be as new as that log. An expired permit does not move the log, and its refusal is authorized
+ * without the deadline, so that lease must be newer than the expiry. For a recorded "deny" there is no "allow": the log
+ * takes one decision.
  */
 function mayMeetAllow(
-  { madeAt }: Inbound,
+  { madeAt, refused }: Inbound,
   record: DecisionRecord,
   { head }: PermissionSnapshot,
   judged: EffectDecision,
 ): boolean {
   if (record.decision.kind === "deny") return false;
-  return madeAt === undefined || (judged.kind === "deny" && head.seq !== madeAt);
+  if (madeAt === undefined) return true;
+  if (judged.kind === "allow") return false;
+  return head.seq !== madeAt || (judged.reason === "approval_expired" && refused !== judged.reason);
 }
 
 /** Writes nothing, neither to the log nor to the server's job. */
