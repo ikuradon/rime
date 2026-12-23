@@ -127,6 +127,8 @@ export interface DiagnosticFields {
   label?: string;
   /** t511: since when the mark's write had started, or had been waiting. */
   since?: number;
+  /** t556: how much of `durationMs` the context did not run (`write-waited`). */
+  asleepMs?: number;
   permission?: (typeof permissions)[number];
   subscription?: (typeof subscriptions)[number];
 }
@@ -167,16 +169,21 @@ function nonNegativeInteger(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
 
-type MarkFields = Pick<DiagnosticFields, "holder" | "holderId" | "clientId" | "label" | "since">;
+type MarkFields = Pick<
+  DiagnosticFields,
+  "holder" | "holderId" | "clientId" | "label" | "since" | "asleepMs"
+>;
 
-/** t511: the fields of a write mark. */
-function markFields({ holder, holderId, clientId, label, since }: MarkFields): MarkFields {
+/** t511: the fields of a write mark, and of the wait that recorded it. */
+function markFields(fields: MarkFields): MarkFields {
+  const { holder, holderId, clientId, label, since, asleepMs } = fields;
   return {
     ...(holder !== undefined && holders.includes(holder) && { holder }),
     ...(typeof holderId === "string" && diagnosticUuid.test(holderId) && { holderId }),
     ...(typeof clientId === "string" && /^[0-9A-Za-z-]{1,64}$/u.test(clientId) && { clientId }),
     ...(typeof label === "string" && /^[a-z][a-z0-9-]{0,39}$/u.test(label) && { label }),
     ...(nonNegativeInteger(since) && { since }),
+    ...(nonNegativeInteger(asleepMs) && { asleepMs }),
   };
 }
 

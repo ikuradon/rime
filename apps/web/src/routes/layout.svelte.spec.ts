@@ -16,6 +16,7 @@ const fixtures = vi.hoisted(() => ({
   app: {
     phase: "loading",
     account: undefined as { api: { protocol: number } } | undefined,
+    kitWait: undefined as object | undefined,
   },
   pending: undefined as string | undefined,
   autoNavigate: undefined as ((path: string) => void) | undefined,
@@ -69,6 +70,7 @@ beforeEach(() => {
   fixtures.autoNavigate = undefined;
   fixtures.app.phase = "loading";
   fixtures.app.account = undefined;
+  fixtures.app.kitWait = undefined;
   routePage.url = new URL("https://rime.example/register");
   fixtures.pending = undefined;
 });
@@ -270,6 +272,12 @@ test("t542: while the storage does not answer, a request may wait, so an old pag
     { busy: false, underWay: false },
     { busy: true, underWay: true },
   ]);
+});
+
+test("t556: a kit wait left behind on 端末 keeps the page, but not the question for a newer version", () => {
+  renderReady("/");
+  fixtures.app.kitWait = {};
+  expect(keptAsIs()).toEqual({ busy: true, underWay: false });
 });
 
 const tabs = [

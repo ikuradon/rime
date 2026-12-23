@@ -87,3 +87,22 @@ test("with no write waiting, a started mark is not said to hold storage: it may 
     expect(text).not.toMatch(/保存を持ってい(る|た)もの/u);
   }
 });
+
+test("t556: a wait that was mostly sleep says so, and does not hide a real stop", () => {
+  const attempt = crypto.randomUUID();
+  const slept = [
+    ...stall(START, undefined, attempt),
+    row("write-waited", START + 100, {
+      attempt,
+      result: "failed",
+      durationMs: 164_000,
+      asleepMs: 161_950,
+    }),
+  ];
+  const real = stall(START - 60_000);
+  const text = writeMarkLines([], [...real, ...slept], START + 90_000).join("\n");
+  expect(text).toContain(`保存の停止の記録 ${iso(START - 60_000)}`);
+  const alone = writeMarkLines([], slept, START + 90_000).join("\n");
+  expect(alone).toContain("始まらないまま 164 秒で中止されました");
+  expect(alone).toContain("うち 162 秒はスリープなどで動いていませんでした");
+});

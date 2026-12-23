@@ -87,6 +87,20 @@ for (const { name, before, away } of [
   });
 }
 
+test("自分でホームへ移ると、まだ開いていない依頼へも連れ戻さず、行を残す", async ({ page }) => {
+  await start(page, "/history");
+  await put(page, OTHER, DEADLINE - 60);
+  await put(page, JOB, DEADLINE);
+  await page.getByRole("link", { name: "承認待ち 2 件" }).click();
+  await expect(page).toHaveURL(showing(JOB));
+  await page.getByRole("link", { name: "ホームへ" }).click();
+  await expect(page).toHaveURL(/\/$/u);
+  // 承認待ちの見直しは 2 秒ごと、照合は約 5 秒ごと。
+  await page.waitForTimeout(7000);
+  await expect(page).toHaveURL(/\/$/u);
+  await expect(page.getByRole("link", { name: "承認待ち 2 件" })).toBeVisible();
+});
+
 test("前の依頼の終わりの画面からも同じ速さで開き、履歴の項目を増やさない", async ({ page }) => {
   await start(page, "/");
   await hookCall(page, "end", JOB, "ok");
