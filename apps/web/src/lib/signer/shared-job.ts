@@ -216,8 +216,9 @@ interface Replay {
 }
 
 /**
- * Judges the request again, from nothing but the newer log, when another record came first. `judge` must not send an
- * effect or a signature share: those belong to one outcome, and the next judgement can have another.
+ * Judges the request again, from nothing but the newer log, when another record came first. `judge` must not send a
+ * signature share, or an effect that the next judgement could replace with another outcome. `republish` may send the
+ * stored answer, because its only other outcome is to send nothing.
  */
 async function fromNewestLog<T>(input: Inbound, judge: (fresh: Inbound) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {

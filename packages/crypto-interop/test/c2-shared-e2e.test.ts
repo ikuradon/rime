@@ -2165,6 +2165,58 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     60_000,
   );
 
+  test.each(["ecdh_partial", "complete"])(
+    "t520: a smaller connection of the same app, confirmed just before %s, takes back an automatic decryption",
+    async (point) => {
+      const key = clientKey();
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      const before = approvals.length;
+      // The stored permission answers without a tap.
+      expect(await client.nip44Decrypt(peer, box)).toBe("secret");
+      expect(approvals.length).toBe(before);
+      const uri = createNostrConnectURI({
+        clientPubkey: getPublicKey(key),
+        relays: [fixture.outbound.url],
+        secret: opId(),
+        name: "C2 smaller",
+      });
+      let job: string | undefined;
+      let connected: string | undefined;
+      const refused: number[] = [];
+      intercept = async (_device, post) => {
+        const at = (stepOf(post.body) ?? post.action) === point;
+        if (at && job === undefined) {
+          job = post.id;
+          connected = (await page.sharedOutbound.connect(uri, "minimal")).kind;
+        }
+        const reply = await post.send();
+        // The log moved, so this effect is refused once, and the device judges again.
+        if (at && post.id === job) refused.push(reply.status);
+        return reply;
+      };
+      try {
+        const answer = await answerOf(client.nip44Decrypt(peer, box));
+        expect(connected).toBe("completed");
+        expect((await current(d1.log)).permissionsV2?.(getPublicKey(key))).toEqual({
+          signKinds: [],
+          crypto: [],
+        });
+        expect(refused[0]).toBe(409);
+        expect(answer).toBe("permission_changed");
+        expect(approvals.length).toBe(before);
+        expect(repliesTo(key).filter(({ result }) => result === "secret")).toHaveLength(1);
+      } finally {
+        intercept = forwardJob;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
   test.each([
     ["sign_user_event", "another app", "answered without an error"],
     ["sign_user_event", "this app", "permission_changed"],
