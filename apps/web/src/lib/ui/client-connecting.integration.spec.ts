@@ -47,13 +47,24 @@ const chosen: PermissionsV2 = { signKinds: [6], crypto: [] };
 
 type Owner = Awaited<ReturnType<typeof owner>> & { signerKey: string };
 
-/** この端末の設定。`ago`: ログに書く時刻をこの秒数だけ前にする。`outcomes`: サーバの代わりに答える job の結果。 */
+interface Setup {
+  /** ログに書く時刻を、この秒数だけ前にする。 */
+  ago?: number;
+  /** サーバの代わりに答える job の結果。 */
+  outcomes?: JobOutcome[];
+  /** job の結果だけは、サーバに聞けない。 */
+  offline?: boolean;
+}
+
+/** この端末の設定。 */
 async function settingsOf(
   server: DeviceServer,
   device: Owner,
-  { ago = 0, outcomes = [] }: { ago?: number; outcomes?: JobOutcome[] } = {},
+  { ago = 0, outcomes = [], offline = false }: Setup = {},
 ): Promise<ClientSettings> {
   const fetcher: typeof fetch = (input, init) => {
+    if (offline && requestUrl(input).endsWith("/outcome"))
+      return Promise.reject(new TypeError("offline"));
     const outcome = outcomes.find(({ job_id: job }) =>
       requestUrl(input).endsWith(`/jobs/${job}/outcome`),
     );
@@ -116,7 +127,7 @@ const completed = (jobId: string): JobOutcome => ({
 async function answered(
   settings: ClientSettings,
   record: ReturnType<typeof connect>,
-  ago = 0,
+  jobDeadline = settings.api.now() + 300,
 ): Promise<void> {
   const { client, jobId } = record;
   await append(settings, record);
@@ -125,7 +136,7 @@ async function answered(
     jobId,
     executionFence: 6,
     responseEventId: jobId,
-    jobDeadline: settings.api.now() - ago + 300,
+    jobDeadline,
     client,
     display: { appName: "app", method: "connect" },
     mode: "manual",
@@ -152,6 +163,30 @@ async function checkpoint(server: DeviceServer, device: Owner): Promise<void> {
   } finally {
     dispose(added);
   }
+}
+
+const ways = [
+  ["bunker", () => ({})],
+  ["nostrconnect", (jobDeadline: number) => ({ outbound: { executionFence: 6, jobDeadline } })],
+] as const;
+
+/** 25 時間前につながったが、確定を書けず、依頼もチェックポイントでログから消えた接続。その job ID を返す。 */
+async function droppedConnect(
+  server: DeviceServer,
+  device: Owner,
+  client: string,
+  made: (typeof ways)[number][1],
+): Promise<string> {
+  const jobId = opId();
+  const settings = await settingsOf(server, device, { ago: 25 * hour });
+  const deadline = settings.api.now() - 25 * hour + 300;
+  const record = { ...connect(client), requestId: jobId, jobId, ...made(deadline) };
+  await answered(settings, record, deadline);
+  await checkpoint(server, device);
+  const dropped = await current(settings.log);
+  expect(dropped.currentRequest(client, jobId)).toBeUndefined();
+  expect(dropped.pending.has(jobId)).toBe(true);
+  return jobId;
 }
 
 /** アプリの次の依頼（kind 1 の署名と、初めての相手からの復号）への答え。 */
@@ -256,10 +291,7 @@ async function allowKind16(settings: ClientSettings, client: string): Promise<vo
   });
 }
 
-test.skipIf(!available).each([
-  ["bunker", () => ({})],
-  ["nostrconnect", (jobDeadline: number) => ({ outbound: { executionFence: 6, jobDeadline } })],
-] as const)(
+test.skipIf(!available).each(ways)(
   "t508: the settings page itself settles a %s connection whose job has ended, so the next change is saved",
   async (_, made) => {
     await withApp(async (server, device, client) => {
@@ -292,15 +324,44 @@ test.skipIf(!available)(
   "t508: a connection the server still reports as made gets its chosen scope after a checkpoint dropped its request",
   async () => {
     await withApp(async (server, device, client) => {
-      const record = connect(client);
-      await answered(await settingsOf(server, device, { ago: 25 * hour }), record, 25 * hour);
-      await checkpoint(server, device);
-      const settings = await settingsOf(server, device, { outcomes: [completed(record.jobId)] });
-      const dropped = await current(settings.log);
-      expect(dropped.currentRequest(client, record.requestId)).toBeUndefined();
-      expect(dropped.pending.has(record.jobId)).toBe(true);
+      const jobId = await droppedConnect(server, device, client, ways[0][1]);
+      const settings = await settingsOf(server, device, { outcomes: [completed(jobId)] });
       expect(await next(settings, client)).toEqual(["ask", "ask"]);
       expect((await rowOf(settings, client)).permissionsV2).toEqual(chosen);
+    });
+  },
+  60_000,
+);
+
+test.skipIf(!available).each(ways)(
+  "t530: a settings change before the app's next request first gives a made %s connection its chosen scope",
+  async (_, made) => {
+    await withApp(async (server, device, client) => {
+      const jobId = await droppedConnect(server, device, client, made);
+      const settings = await settingsOf(server, device, { outcomes: [completed(jobId)] });
+      await expect(allowKind16(settings, client)).rejects.toMatchObject({ code: "conflict" });
+      expect((await rowOf(settings, client)).permissionsV2).toEqual(chosen);
+      await allowKind16(settings, client);
+      expect((await rowOf(settings, client)).permissionsV2).toEqual({
+        ...chosen,
+        signKinds: [6, 16],
+      });
+    });
+  },
+  60_000,
+);
+
+test.skipIf(!available).each(ways)(
+  "t530: when the server cannot be asked about a %s connection, only a full revoke is saved",
+  async (_, made) => {
+    await withApp(async (server, device, client) => {
+      await droppedConnect(server, device, client, made);
+      const settings = await settingsOf(server, device, { offline: true });
+      const { head } = await current(settings.log);
+      await expect(allowKind16(settings, client)).rejects.toMatchObject({ code: "network" });
+      expect((await current(settings.log)).head).toEqual(head);
+      const row = await rowOf(settings, client);
+      await expect(narrowTo(settings, row, { signKinds: [], crypto: [] })).resolves.toBe("revoked");
     });
   },
   60_000,
