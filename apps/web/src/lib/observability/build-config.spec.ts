@@ -24,6 +24,16 @@ describe("the observability build", () => {
     expect(connectSrc(build)).toEqual(["self", "https://sentry.example.invalid"]);
   });
 
+  test("allows the separate API origin and nothing else new", () => {
+    const api = "https://api.example.com";
+    expect(connectSrc(observabilityBuild("", DSN), api)).toEqual(["self", api]);
+    expect(connectSrc(observabilityBuild("1", DSN), api)).toEqual([
+      "self",
+      api,
+      "https://sentry.example.invalid",
+    ]);
+  });
+
   test("keeps a port and drops the path", () => {
     expect(dsnOrigin("https://k@o1.ingest.example.invalid:8443/proxy/12")).toBe(
       "https://o1.ingest.example.invalid:8443",

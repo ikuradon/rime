@@ -2,8 +2,13 @@
 // 本番ビルドの HTML が Service Worker を自動で登録しないことを検査する。
 // 登録は、ページが必要な機能を検査したあと（routes/+layout.svelte）だけに行う。
 import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
-const html = readFileSync(new URL("../build/index.html", import.meta.url), "utf8");
+const out = resolve(
+  new URL("..", import.meta.url).pathname,
+  process.env.RIME_WEB_BUILD_DIR ?? "build",
+);
+const html = readFileSync(join(out, "index.html"), "utf8");
 if (/serviceWorker\.register|service-worker\.js/u.test(html)) {
   // oxlint-disable-next-line eslint/no-console -- ビルドの検査の失敗は標準エラーに出す
   console.error(

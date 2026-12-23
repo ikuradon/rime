@@ -1,4 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
+import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "@playwright/test";
 import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
@@ -7,12 +8,22 @@ import { kitOrigin, webOrigin } from "./server.mjs";
 import { button, createKit, recover, replaceKit, revokeAndKeepKit } from "./browser.mjs";
 import { unreachableDeviceList } from "./device-list.mjs";
 
+// t528: the longest journey runs with the API away from both pages, so that no step can lean on a shared origin.
+test.describe("three origins", () => {
+  test.use({ origins: "three" });
+
+  test(
+    "register, pair, sign, revoke and recover from the original kit, with the app, the API and the kit page apart",
+    lifecycle,
+  );
+});
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- Lifecycle assertions follow the product workflow.
-test("register, pair, sign, revoke and recover from the original kit", async ({ world }) => {
+async function lifecycle({ world }) {
   const { server } = world;
   const expectedRules = currentSyncRules().rules_id;
   await stage("observe API 2 and the current rules from the unset server", async () => {
-    const response = await fetch(`${webOrigin}/v1/server`);
+    const response = await fetch(`${server.apiOrigin}/v1/server`);
     expect(response.ok).toBe(true);
     expect(await response.json()).toMatchObject({ api_version: 2, rules_id: expectedRules });
   });
@@ -92,7 +103,15 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     expect(marks.map(({ kind }) => kind)).toEqual(expect.arrayContaining(["checkpoint", "record"]));
     expect([...new Set(marks.map(({ rules }) => rules))]).toEqual([expectedRules]);
   });
-});
+  await stage("the kit names the API, and nothing asked a page's origin for it", async () => {
+    const files = await Promise.all([original, replacement].map((path) => readFile(path, "utf8")));
+    expect(files.map((file) => JSON.parse(file).server)).toEqual([
+      server.apiOrigin,
+      server.apiOrigin,
+    ]);
+    expect(server.strays()).toEqual([]);
+  });
+}
 
 test("another device takes over after a stopped service worker loses its lease", async ({
   world,

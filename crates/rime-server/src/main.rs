@@ -23,6 +23,7 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 
 const KIT_ORIGIN_ENV: &str = "RIME_KIT_ORIGIN";
+const APP_ORIGIN_ENV: &str = "RIME_APP_ORIGIN";
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 
 #[derive(Default, Deserialize)]
@@ -67,7 +68,8 @@ fn safe_server_failure(error: &anyhow::Error) -> &'static str {
       | "master key is already in use"
       | "RIME_VAPID_PRIVATE_KEY_FILE is required"
       | "RIME_RELAY_PUBLIC must be 0 or 1"
-      | "invalid RIME_KIT_ORIGIN"),
+      | "invalid RIME_KIT_ORIGIN"
+      | "invalid RIME_APP_ORIGIN"),
     ) => message,
     Some("RIME_ADDR must be a socket address such as 127.0.0.1:8080") => {
       "RIME_ADDR must be a socket address"
@@ -100,6 +102,7 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
     let destinations = PushDestinations::from_env()?;
     let notification_probe =
       std::env::var("RIME_NOTIFICATION_PROBE").is_ok_and(|value| value == "1");
+    let app_origin = page_origin(APP_ORIGIN_ENV, "invalid RIME_APP_ORIGIN")?;
     let vapid_path = vapid_key_path()?;
     let push = WebPush::new(
       store.clone(),
@@ -107,6 +110,7 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
       &vapid_path,
       &vapid,
       &origin,
+      app_origin.as_deref().unwrap_or(&origin),
       destinations.clone(),
     )?;
     let api = Api::new(
@@ -120,11 +124,7 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
     .with_push(destinations, Some(Arc::new(push.clone())))
     .with_notification_probe(notification_probe)
     .with_pairing_proxy_config(&config.relay);
-    let api = match std::env::var(KIT_ORIGIN_ENV) {
-      Ok(value) => api.with_kit_origin(&value)?,
-      Err(std::env::VarError::NotPresent) => api,
-      Err(std::env::VarError::NotUnicode(_)) => bail!("invalid RIME_KIT_ORIGIN"),
-    };
+    let api = allow_pages(api, app_origin.as_deref())?;
     let (router, relays, nip46) = rime_server::nip46::start(
       store.clone(),
       clock.clone(),
@@ -199,6 +199,7 @@ fn api_configured() -> bool {
     "RIME_DATA_DIR",
     "RIME_PUBLIC_ORIGIN",
     KIT_ORIGIN_ENV,
+    APP_ORIGIN_ENV,
     "RIME_VAPID_PUBLIC_KEY",
     "RIME_VAPID_PRIVATE_KEY_FILE",
     "RIME_RELAY_URL",
@@ -206,6 +207,25 @@ fn api_configured() -> bool {
   ]
   .into_iter()
   .any(|name| std::env::var_os(name).is_some())
+}
+
+/// An origin whose pages may call the API. A value that is not Unicode fails like any other wrong value.
+fn page_origin(name: &str, invalid: &'static str) -> anyhow::Result<Option<String>> {
+  match std::env::var(name) {
+    Ok(value) => Ok(Some(value)),
+    Err(std::env::VarError::NotPresent) => Ok(None),
+    Err(std::env::VarError::NotUnicode(_)) => Err(anyhow::Error::msg(invalid)),
+  }
+}
+
+fn allow_pages(mut api: Api, app: Option<&str>) -> anyhow::Result<Api> {
+  if let Some(kit) = page_origin(KIT_ORIGIN_ENV, "invalid RIME_KIT_ORIGIN")? {
+    api = api.with_kit_origin(&kit)?;
+  }
+  if let Some(app) = app {
+    api = api.with_app_origin(app)?;
+  }
+  Ok(api)
 }
 
 fn required(name: &str) -> anyhow::Result<String> {

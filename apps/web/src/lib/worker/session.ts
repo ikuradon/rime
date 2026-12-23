@@ -99,14 +99,14 @@ function sessionOf(
  * 端末鍵のハンドル（wasm）は close() で放す。
  */
 export function openWorkerSession(
-  origin: string,
+  page: string,
   clock: ServerClock,
   stage?: SignerOptions["stage"],
   report?: WorkerDeps["report"],
   trace?: (event: WorkerEvent) => void,
 ): WorkerDeps["open"] {
   return async (hooks) => {
-    const rt = await runtime(origin);
+    const rt = await runtime(page);
     const rejected = () => (hooks.trace ?? trace)?.("session-current-rejected");
     const found = await ready(rt, rejected);
     if (found === null) return null;

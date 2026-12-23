@@ -4,12 +4,14 @@ import { expect, test as playwright } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
 import { button, device, pair, register, safariTab } from "./browser.mjs";
 import { holdPublication, permissionsArrive } from "./device-list.mjs";
-import { relayUrl, startServer, webOrigin } from "./server.mjs";
+import { startServer, webOrigin } from "./server.mjs";
 
 export const test = playwright.extend({
   protocol: ["default", { option: true }],
-  world: async ({ browser, protocol }, use) => {
-    const server = await startServer(protocol);
+  /** "one": the app and the API share an origin. "three": the app, the API and the kit page each have their own. */
+  origins: ["one", { option: true }],
+  world: async ({ browser, protocol, origins }, use) => {
+    const server = await startServer(protocol, origins === "three");
     const contexts = [];
     const clients = [];
     async function newDevice() {
@@ -101,7 +103,7 @@ async function connectClient(first, server, protocol) {
     ? first.page.getByLabel("bunker URI", { exact: true })
     : await makeBunkerUri(first.page);
   await expect(uri).toBeVisible();
-  const client = await c3Client(await uri.inputValue(), relayUrl);
+  const client = await c3Client(await uri.inputValue(), server.relayUrl);
   try {
     await client.ready;
     const request = await client.connect();

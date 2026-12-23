@@ -4,6 +4,7 @@ import { STORES } from "./schema.ts";
 import { currentStores, observeCurrentDevice, sameActiveDevice } from "./current-device.ts";
 import { fenceJob, jobDevice, jobSignal, sameJob, type JobWriter } from "./job-writer.ts";
 import { recoveryOrigins } from "../account/recovery-origin.ts";
+import { apiEndpoint } from "../api/api-origin.ts";
 import {
   parseApproval,
   parseApprovalMessage,
@@ -41,10 +42,10 @@ export const MAILBOX_IO_MS = 2000;
 const timeout = () => AbortSignal.timeout(MAILBOX_IO_MS);
 declare const RIME_WEB_ORIGIN: string;
 
+/** 保存の見出しは API の origin（画面と SW の runtime と同じ値）。 */
 function mailboxOrigin(): string {
-  const here = globalThis.location?.origin;
-  if (here?.startsWith("https:")) return here;
-  return typeof RIME_WEB_ORIGIN === "string" ? RIME_WEB_ORIGIN : recoveryOrigins().webOrigin;
+  const web = typeof RIME_WEB_ORIGIN === "string" ? RIME_WEB_ORIGIN : recoveryOrigins().webOrigin;
+  return apiEndpoint(globalThis.location?.origin ?? web, web).origin;
 }
 
 export function clearLegacyMailboxIn(tx: IDBTransaction, account: string, device: string): void {

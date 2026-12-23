@@ -13,6 +13,7 @@ vi.mock("$app/navigation", () => ({ beforeNavigate: () => {}, replaceState: () =
 vi.mock("../../lib/account/recovery-runtime.ts", async (original) => ({
   ...(await original<typeof recoveryRuntime>()),
   webOrigin: location.origin,
+  apiOrigin: location.origin,
   loadKitWasm: () => Promise.resolve({}),
 }));
 vi.mock("../../lib/platform/requirements.ts", async (original) => ({
