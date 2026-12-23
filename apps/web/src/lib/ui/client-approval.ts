@@ -643,7 +643,10 @@ function unsettledConnects(snapshot: PermissionSnapshot, client: string, after: 
  * 前の接続の許可を土台にした変更の前に、確定も取り消しもされていない新しい接続の結果を、サーバに確かめる。
  * 依頼がログから消えた後や 48 時間の後でも、結果が残っていれば、ここで片付く（t530）。
  * - 片付いたか、まだつなぐ途中（`connecting`）なら、変更は書かずに止める。片付いていれば、次の操作は通る。
+ * - サーバが答えたのに片付かなければ（応答か追記を一度失った、答えがログの証拠と合わない）、これも止める。サーバは
+ *   結果を 48 時間で忘れるので、ずっとは止まらない。
  * - サーバが結果を知らなければ、止めない。サーバに聞けなければ、その失敗を投げる（変更は書かない）。
+ * - 依頼がログに無い版 1 の接続は、聞く job が分からないので、止めない。
  * `narrowedAt` は 2 段の縮小の 1 段目の位置。それより前の接続は 1 段目で確かめてあり、後で確定しても許可は広がらない。
  */
 export async function refuseWhileConnecting(
@@ -657,11 +660,11 @@ export async function refuseWhileConnecting(
   const settling =
     settings.section?.settleConnections() ??
     settleConnections(settings.log, new Jobs(settings.api), client);
-  await settling;
+  const answered = await settling;
   const latest = await snapshotOf(settings.log, true);
   if (
     connecting(latest, client, settings.api.now()) ||
-    unsettled.some((jobId) => !latest.pending.has(jobId))
+    unsettled.some((jobId) => answered.includes(jobId) || !latest.pending.has(jobId))
   )
     throw new ApiFailure("conflict");
 }
