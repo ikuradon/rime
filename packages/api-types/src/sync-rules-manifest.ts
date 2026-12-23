@@ -192,6 +192,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "e3bd744416b30e441afb90e5c708ebd7481ae748794c806a5ce87b9a7f664c5c",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t555: SW のジョブのログ（jobWriter を持つ、API 2 のログ）が、サーバの head の照合と重なる読み直しをやめた。変えたのは log.ts と types.ts の、追記の前後の手順だけ。(1) appendRow は、このログでは送る直前の読み直しをせず、判断した行の後へそのまま送る。先に別の記録が入っていれば、サーバが今までどおり behind・tag_taken・rotation_required で断る。(2) appended の後にログを読み直し、その位置の記録が送った記録そのものだと確かめることは変えず、確かめたログをスナップショットとして返す（AppendResult の snapshot。書けない版のときは付けない）。(3) rotation_required のときは読み直し、ログが進んでいれば behind を返す。送る直前の読み直しで別の復旧を確かめて behind を返していた分は、これに含まれる。ページのログとジョブを持たない処理の追記は変えない。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・core・WASM・サーバは変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験、crypto-interop の c2-shared-e2e の t555・t546・t540・t520（実サーバ）。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }
