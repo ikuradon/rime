@@ -5,11 +5,13 @@ import type {
   LogDecision,
   LogRecord,
   Narrowing,
+  PermissionSnapshot,
   RequestIdentity,
   SessionApproval,
 } from "./types.ts";
 import {
   applyEffect,
+  keepCommon,
   lastNarrowing,
   legacyProjection,
   permissionsForShared,
@@ -29,6 +31,7 @@ import {
   approvalKey,
   emptySharedState,
   matchesSource,
+  outcomeRetention,
   sameIdentity,
 } from "./shared-state.ts";
 import { matchingSession } from "./shared-wire.ts";
@@ -36,7 +39,7 @@ import { applyScopeDecision, finishScopeDecision, isProvisional, policyScopeOf }
 import { canReserveSignature, inSigningWindow } from "./sign-window.ts";
 import { sameScope } from "./policy-display.ts";
 import { bunkerSeconds, withinScope, type BunkerGrant } from "./bunker.ts";
-import { invariant, type LogVersion } from "./wire.ts";
+import { invariant, replacesOnConnect, type LogVersion } from "./wire.ts";
 import { settleOutbound } from "./outbound-outcome.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
@@ -123,6 +126,7 @@ export function resolve(
   kind: "decision" | "approve_session",
   confirm: boolean,
   activation?: { generation: number; id: string },
+  rulesId?: string,
 ): void {
   const pending = state.pending.get(id);
   if (pending?.record.kind !== kind) {
@@ -206,14 +210,55 @@ export function resolve(
     );
   }
   if (applies && effect !== undefined && policyScopeOf(effect) === undefined) {
-    applyEffect(state, client, effect, pending.originSeq);
+    // A version 1 connect applies even after a later restriction (above), so it must not bring its scope back.
+    const replaces = pending.version === 2 && replacesOnConnect(rulesId);
+    applyEffect(state, client, effect, pending.originSeq, replaces);
     if (pending.version === 3 && connects) {
       state.shared?.policy?.scopes.delete(client);
       const applied = state.clients.get(client);
       if (applied !== undefined) applied.clientMetadata = pending.record.clientMetadata ?? null;
     }
+  } else if (
+    confirm &&
+    pending.version === 2 &&
+    restriction !== undefined &&
+    effect?.kind === "connect" &&
+    "permissionsV2" in effect &&
+    replacesOnConnect(rulesId)
+  ) {
+    keepCommon(restriction, effect.permissionsV2, pending.originSeq);
   }
   state.pending.delete(id);
+}
+
+/**
+ * When each unsettled new connection of this app was approved, by the clock that signed the record. Left out are the ones
+ * that end by themselves: a later connection or logout took their place, or a checkpoint dropped their request.
+ */
+export function waitingConnects(state: State, client: string): number[] {
+  const since = state.clients.get(client)?.connectionSeq ?? 0;
+  return [...state.pending.values()].flatMap(({ originSeq, record }) => {
+    if (record.kind !== "decision" || record.client !== client) return [];
+    if (record.effect?.kind !== "connect" || originSeq <= since) return [];
+    const request = currentRequest(state, record);
+    return request?.original.jobId === record.jobId ? [request.createdAt] : [];
+  });
+}
+
+/**
+ * The user approved a new connection of this app, and the log does not say yet whether it was made. This ends 48 hours
+ * after the approval even when nobody can settle it: the server keeps no outcome for longer. `now` is the time of the
+ * server as this device knows it (NaN: unknown, still waiting). A record dated far ahead does not wait either, so a wrong
+ * clock cannot hold the app for more than twice that time.
+ */
+export function connecting(
+  snapshot: Pick<PermissionSnapshot, "waitingConnects">,
+  client: string,
+  now: number,
+): boolean {
+  return (snapshot.waitingConnects?.(client) ?? []).some(
+    (approvedAt) => !(Math.abs(now - approvedAt) >= outcomeRetention),
+  );
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- exhaustive fold of the signed log variants
@@ -224,6 +269,7 @@ export function applyRecord(
   createdAt: number,
   author?: string,
   version: LogVersion = 1,
+  rulesId?: string,
 ): void {
   // ログが期限を過ぎたら、後の端末の時計によらず使えない。
   if (state.bunker !== undefined && createdAt >= state.bunker.expiresAt) delete state.bunker;
@@ -253,7 +299,7 @@ export function applyRecord(
       break;
     }
     case "confirm":
-      resolve(state, record.jobId, "decision", true, activationOf(record));
+      resolve(state, record.jobId, "decision", true, activationOf(record), rulesId);
       break;
     case "cancel":
       resolve(state, record.jobId, "decision", false);

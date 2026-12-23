@@ -1,6 +1,6 @@
 import { alwaysConfirm, scopedOrConditional } from "../signer/sign-rules.ts";
 import { knownKinds, templates } from "../signer/templates.ts";
-import { isCryptoMethod } from "../sync/shared-wire.ts";
+import { isCryptoMethod, isDecryption } from "../sync/shared-wire.ts";
 import type { CryptoMethod } from "../sync/types.ts";
 import { whenText } from "./audit-text.ts";
 import { shortKey } from "./client-meta.ts";
@@ -208,6 +208,14 @@ export interface CryptoGrant {
   warning: boolean;
 }
 
+/**
+ * 相手を決めた復号の許可があるか。DM の読み取りを ON にするときにまとめるので、両方があるのは、同じころに別の端末で
+ * 許可したときだけ。そのときは、DM の読み取りを切っても、相手を決めた許可は残る。
+ */
+export function keepsPeerDecryption(row: ClientRow): boolean {
+  return (row.permissionsV2?.crypto ?? []).some(({ method }) => isDecryption(method));
+}
+
 /** 版 2 の「今後自動」にした相手ごとの暗号の許可（1 件ずつ取り消せる）。 */
 export function cryptoGrants(row: ClientRow, userKey: string): CryptoGrant[] {
   return (row.permissionsV2?.crypto ?? []).map(({ method, peer }) => {
@@ -234,7 +242,7 @@ export const SHARED_KIND_NOTE =
 
 /** 版 2 のスイッチを入れるときの説明（承認し直すこと、残るもの）。 */
 export const SHARED_GRANT_NOTE =
-  "スイッチを入れると、このアプリの接続を承認し直します（相手ごとの暗号の許可と、旧版の範囲はそのまま残ります）。切るのは、その種類の取り消しだけで、すぐに効きます。";
+  "スイッチを入れると、このアプリの接続を承認し直します（DM の読み取りと相手ごとの暗号の許可、旧版の範囲はそのまま残ります）。切るのは、その種類の取り消しだけで、すぐに効きます。";
 
 /** 一覧の要約に出す短い名前（未登録の種類は kind の番号つき）。 */
 export function kindShortName(kind: number): string {

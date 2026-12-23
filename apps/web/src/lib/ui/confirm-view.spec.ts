@@ -57,15 +57,15 @@ test("the whole card text is built from the real grant: narrow, empty and wide r
   const narrow = templateCards("sign_event:1,sign_event:7,nip44_decrypt");
   expect(narrow.map((card) => [card.summary, card.grants])).toEqual([
     [
-      "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。",
+      "投稿のたびに確認したいとき。このテンプレートでは、自動署名の許可を追加しません。",
       "追加する自動署名: なし",
     ],
     [
-      "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
+      "申告された操作のうち、次の種類は、確認なしで署名します。",
       "追加する自動署名: ノート（投稿）、リアクション（kind 1、7）",
     ],
     [
-      "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
+      "申告された操作のうち、次の種類は、確認なしで署名します。",
       "追加する自動署名: ノート（投稿）、リアクション（kind 1、7）",
     ],
   ]);
@@ -97,9 +97,7 @@ test("crypto-only, empty and wide requests: the card says only what the template
     "追加する自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、長文記事（kind 1、6、7、16、20、30023）",
   );
   // 申告なしは、テンプレート全体。説明に「申告された操作のうち」とは言わない。
-  expect(templateCards(null)[1]?.summary).toBe(
-    "このテンプレートで、次の自動署名の許可を追加します。",
-  );
+  expect(templateCards(null)[1]?.summary).toBe("次の種類は、確認なしで署名します。");
   // どの説明にも、付与と無関係な静的な例示（リポスト・画像など）は入らない。
   const narrow = templateCards("sign_event:1,sign_event:7,nip44_decrypt");
   const prose = [...narrow, ...cryptoOnly, ...wide].map((card) => card.summary).join("");
@@ -110,18 +108,18 @@ test("crypto-only, empty and wide requests: the card says only what the template
     .join("");
   expect(everything).not.toMatch(/署名のたびに確認|ほかは|毎回確認|すべて確認/u);
   expect(templateCards(null).map((card) => card.summary)).toEqual([
-    "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。",
-    "このテンプレートで、次の自動署名の許可を追加します。",
-    "このテンプレートで、次の自動署名の許可を追加します。",
+    "投稿のたびに確認したいとき。このテンプレートでは、自動署名の許可を追加しません。",
+    "次の種類は、確認なしで署名します。",
+    "次の種類は、確認なしで署名します。",
   ]);
 });
 
-test("the three templates are shown in the order minimal, basic, broad with minimal recommended", () => {
+test("the three templates are shown in the order minimal, basic, broad with basic recommended", () => {
   expect(TEMPLATE_ORDER).toEqual(ids);
   expect([...TEMPLATE_ORDER].toSorted()).toEqual(Object.keys(templates).toSorted());
   const cards = templateCards(null);
   expect(cards.map((card) => card.label)).toEqual(["最小", "基本", "広め"]);
-  expect(cards.map((card) => card.recommended)).toEqual([true, false, false]);
+  expect(cards.map((card) => card.recommended)).toEqual([false, true, false]);
 });
 
 test("no template can auto-sign an always-confirm, scoped or reserved kind, and every kind is named", () => {

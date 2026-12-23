@@ -1,9 +1,12 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 接続のシートの部品。範囲の選択と、つながった後の案内の import がある
   // bunker URI（版 2。docs/ui-sheets.md 4.5）: 許す範囲を選ぶ → 作る → 貼り付けたアプリが確認なしでつながる。
   import { resolve } from "$app/paths";
   import { bunkerMinutes, remainingText } from "../bunker-status.ts";
   import { clientUrl } from "../client-link.ts";
   import { NO_META } from "../client-meta.ts";
+  import { parsePermissionClaims } from "../../signer/templates.ts";
+  import { isDecryption } from "../../sync/shared-wire.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { ConnectFlow } from "../connect-flow.svelte.ts";
   import { FILE_EXCEPTION, scopeText } from "../scope-text.ts";
@@ -49,7 +52,7 @@
   </p>
   <p class="warning">
     期限までにこの URI
-    を見た人は、確認なしで、この範囲でつなげます。人に見せたり、公開の場に貼ったりしないでください。
+    を見た人は、確認なしで、この範囲でつなげます。範囲に投稿やリアクションがあれば、あなたの名前で投稿もできます。人に見せたり、公開の場に貼ったりしないでください。
   </p>
   <p role="status" data-testid="bunker-status">
     アプリの接続を待っています{#if status?.kind === "waiting"}（{remainingText(
@@ -85,6 +88,12 @@
           <UnverifiedClient meta={display?.clientMetadata ?? NO_META} {client} />
           <p>{scopeText(permissions)}</p>
           <p>{FILE_EXCEPTION}</p>
+          {#if parsePermissionClaims(display?.requestedPermissions ?? null).crypto.some( (method) => isDecryption(method) )}
+            <p data-testid="dm-claim">
+              このアプリは、DM を読むことも求めています。まだ許可していません。DM
+              のアプリなら、下の「許可を見る・切断する」から「DM をすべて読む」を選べます。
+            </p>
+          {/if}
           <p>
             <a
               href={resolve(clientUrl(client))}

@@ -42,7 +42,9 @@
     validSelection,
     type SharedSelection,
   } from "../../signer/shared-proposal.ts";
-  import type { PermissionTemplate } from "../../signer/templates.ts";
+  import { defaultTemplate, type PermissionTemplate } from "../../signer/templates.ts";
+  import { isDecryption } from "../../sync/shared-wire.ts";
+  import { clientUrl } from "../client-link.ts";
   import { NO_META } from "../client-meta.ts";
   import { confirmView, templateCards } from "../confirm-view.ts";
   import { alwaysConfirmKinds, kindLabel } from "../kinds.ts";
@@ -65,8 +67,8 @@
   let arrivedAt = $state<number>();
   let settling = $state(untrack(() => takeOpened(job)));
   let peerWarningAccepted = $state(false);
-  // 接続のテンプレート。既定は最小（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
-  let template = $state<PermissionTemplate>("minimal");
+  // 接続のテンプレート。既定は基本（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
+  let template = $state<PermissionTemplate>(defaultTemplate);
   let submitting = $state(false);
   let failure = $state(false);
   // The server check before the save failed: nothing was written, the form stays usable.
@@ -216,7 +218,7 @@
         const current = saved !== undefined && matchesApproval(saved, outcome) ? saved : undefined;
         if (current?.fence !== row?.fence) {
           peerWarningAccepted = false;
-          template = "minimal";
+          template = defaultTemplate;
         }
         now = account.api.now();
         row = current;
@@ -500,6 +502,15 @@
           は、復号を許す範囲を、データごとには絞れないためです。
         </p>
       </div>
+    {/if}
+    {#if isDecryption(row.display.method) && row.display.recipient !== "self"}
+      <p class="muted small" data-testid="dm-hint">
+        DM は、相手ごとに確認します。信頼する DM のアプリなら、<a
+          href={resolve(clientUrl(row.client))}
+        >
+          このアプリの画面
+        </a>の「DM をすべて読む」で、まとめて許可できます。
+      </p>
     {/if}
   {/if}
   <!-- 再送の案内と保存の失敗は、操作の帯の手前に置く（帯が本文に重ならない）。 -->

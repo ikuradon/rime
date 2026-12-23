@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isDecryption } from "../../sync/shared-wire.ts";
   import { parsePermissionClaims, type PermissionTemplate } from "../../signer/templates.ts";
   import { templateCards } from "../confirm-view.ts";
   import { kindLabel } from "../kinds.ts";
@@ -41,7 +42,7 @@
     <p class="muted small" data-testid="no-claims">
       このアプリは、求める操作を申告していません。下のテンプレートの範囲をそのまま使います。
     </p>
-  {:else if claims.signKinds.length === 0 && claims.crypto.length === 0}
+  {:else if claims.signKinds.length === 0 && !claims.anySign && claims.crypto.length === 0}
     <p class="muted small" data-testid="no-claims">
       申告はありましたが、Rime
       が自動にできる操作は含まれていません。どのテンプレートでも、自動署名の許可は追加しません。
@@ -54,6 +55,15 @@
           <span class="tx">
             <b>署名 kind {claims.signKinds.join("、")}</b>
             <span>{claims.signKinds.map(kindLabel).join("、")}</span>
+          </span>
+        </li>
+      {/if}
+      {#if claims.anySign}
+        <li>
+          <span class="ic"><Icon name="note" /></span>
+          <span class="tx">
+            <b>署名（種類の指定なし）</b>
+            <span>下のテンプレートの範囲をそのまま使います</span>
           </span>
         </li>
       {/if}
@@ -74,6 +84,13 @@
         </li>
       {/each}
     </ul>
+    {#if !legacy && claims.crypto.some((method) => isDecryption(method))}
+      <!-- 申告は、選ぶ場所への案内だけに使う。ここでは許可も、選んだ状態にもしない。 -->
+      <p class="muted small" data-testid="dm-claim">
+        DM を読むことは、ここでは許可しません。DM
+        のアプリなら、つないだ後に「アプリ」のこのアプリの画面で、「DM をすべて読む」を選べます。
+      </p>
+    {/if}
   {/if}
 {/if}
 <fieldset class="choices">

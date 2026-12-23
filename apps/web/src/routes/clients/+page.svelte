@@ -5,6 +5,7 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { openPermissionLog } from "../../lib/sync/index.ts";
+  import { isDecryption } from "../../lib/sync/shared-wire.ts";
   import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
   import { ClientDeferred } from "../../lib/ui/client-settings.ts";
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
@@ -73,6 +74,7 @@
     kindSwitches,
     lastUsedText,
     type CryptoGrant,
+    keepsPeerDecryption,
     kindShortName,
     largeRanges,
     type RangeSummary,
@@ -202,7 +204,7 @@
   // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
   let listFailed = $state(false);
 
-  // 版 2 の解除で選ぶテンプレート（既定は最小）。
+  // 版 2 の解除で選ぶテンプレート（一度ブロックしたアプリなので、はじめは最小）。
   let template = $state<PermissionTemplate>("minimal");
   let now = $state(0);
   const active = $derived(rows.filter((row) => !clientStatus(row, false).ended));
@@ -1156,13 +1158,30 @@
     );
   }
 
+  function setDecryptAll(row: ClientRow, on: boolean): void {
+    const kept = keepsPeerDecryption(row) ? "（相手を決めて許可した復号は残っています）" : "";
+    void run(
+      row.client,
+      rowBasis.get(row),
+      (current) => clientEnv().setDecryptAll(current, row, on),
+      on
+        ? "DM の読み取りを許可しました。このアプリは、あなたの DM をすべて読めます。"
+        : `DM の読み取りを取り消しました。次に頼まれたときから、また確認します${kept}。`,
+    );
+  }
+
   function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
+    const covered = row.permissionsV2?.decryptAll === true && isDecryption(grant.method);
     void run(
       row.client,
       rowBasis.get(row),
       (current) =>
         clientEnv().revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
-      `「${grant.title}」の許可を取り消しました。次に頼まれたときに、また確認します。`,
+      `「${grant.title}」の許可を取り消しました。${
+        covered
+          ? "ただし、「DM をすべて読む」を許可しているので、この相手の分も、まだ確認なしで読めます。確認に戻すには、「DM をすべて読む」を切ってください。"
+          : "次に頼まれたときに、また確認します。"
+      }`,
     );
   }
 
@@ -1330,6 +1349,20 @@
     );
   }
 
+  /** DM の読み取りを付ける前の警告（許可は、窓で選んだときだけ。取り消しは確かめずに送る）。 */
+  function askDecryptAll(row: ClientRow): void {
+    const shown = $state.snapshot(row);
+    const basis = rowBasis.get(row);
+    if (basis !== undefined) rowBasis.set(shown, basis);
+    sheets.ask(
+      clientQuestions.decryptAll(shown),
+      () => currentStage(shown.client),
+      () => {
+        setDecryptAll(shown, true);
+      },
+    );
+  }
+
   /** 一覧の上の文の前置き（起点のアプリの短い鍵。全体の文には付けない）。 */
   const prefixed = (from: string | undefined, text: string): string =>
     from === undefined ? text : `${noticeKey(from)} ${text}`;
@@ -1457,6 +1490,12 @@
                 ].join("、") || "なし（署名のたびに確認）"}
               </span>
             </p>
+            {#if row.permissionsV2?.decryptAll === true}
+              <p class="kv">
+                <span class="kv-key">DM の読み取り</span>
+                <span class="kv-val">許可（すべての相手）</span>
+              </p>
+            {/if}
           {:else if row.permissions !== undefined}
             <p class="kv">
               <span class="kv-key">確認なしで許すこと</span>
@@ -1613,6 +1652,10 @@
     onunblockshared={unblockShared}
     onsetkind={(kind, on) => {
       setKind(row, kind, on);
+    }}
+    onsetdecryptall={(on) => {
+      if (on) askDecryptAll(row);
+      else setDecryptAll(row, false);
     }}
     onrevokegrant={(grant) => {
       revokeGrant(row, grant);

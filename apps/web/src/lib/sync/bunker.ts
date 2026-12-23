@@ -40,6 +40,7 @@ export const bunkerClock = (api: Clock): number => Math.max(api.now(), deviceSec
 export function withinScope(permissions: PermissionsV2, scope: PermissionsV2): boolean {
   return (
     permissions.legacyKindRanges === undefined &&
+    permissions.decryptAll === undefined &&
     permissions.signKinds.every((kind) => scope.signKinds.includes(kind)) &&
     permissions.crypto.every(({ method, peer }) =>
       scope.crypto.some((granted) => granted.method === method && granted.peer === peer),

@@ -39,6 +39,7 @@ import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import type { SharedSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import {
+  defaultTemplate,
   expandTemplate,
   templates,
   type PermissionTemplate,
@@ -70,6 +71,9 @@ import {
   recover,
 } from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
+import { setDecryptAll } from "../../../apps/web/src/lib/ui/client-permissions.ts";
+import { listClients } from "../../../apps/web/src/lib/ui/clients.ts";
+import { stubStorage } from "../../../apps/web/src/lib/ui/flow-support.ts";
 import { readNostrConnect } from "../../../apps/web/src/lib/ui/permissions.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
@@ -229,6 +233,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let intercept = forwardJob;
   let approver = approveOnce;
   let route = primaryOnly;
+  /** A job that the server never made, answered as one that ended without a result. */
+  let failedJob: string | undefined;
   let syncFault: ((device: number, page: SyncRecords) => void) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
@@ -306,6 +312,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         return Response.json(records);
       }
       const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(path);
+      if (failedJob !== undefined && match?.[1] === failedJob && match[2] === "outcome")
+        return Response.json({ job_id: failedJob, state: "closed", session_applied: false });
       const bytes = init?.body;
       if (match?.[1] === undefined || match[2] === undefined || !(bytes instanceof Uint8Array))
         return send();
@@ -820,6 +828,119 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       })
       .toEqual({ signKinds: [7], crypto: [] });
   }, 60_000);
+
+  /** The answer, and the methods the user was asked about on the way. */
+  async function asked(work: () => Promise<unknown>) {
+    const before = approvals.length;
+    const answer = await work();
+    return { answer, asked: approvals.slice(before).map(({ method }) => method) };
+  }
+
+  test("t508: after one grant a DM app reads messages from new keys with no tap; it cannot encrypt or sign more, and asks again after a revocation on another device", async () => {
+    const backup = await ensureBackup();
+    stubStorage();
+    const settings = (device: Device) => ({
+      api: fixture.server.signed(device.key),
+      log: device.log,
+      accountId,
+      signerKey,
+    });
+    // `perms` asks for DM reading. It gives nothing by itself.
+    const key = clientKey();
+    const perms = "sign_event,nip44_decrypt,nip04_decrypt";
+    const secret = secretOf(await bunkerUri(defaultTemplate));
+    expect(
+      await rawRequest(key, { method: "connect", params: [signerKey, secret, perms] }),
+    ).toMatchObject({ result: "ack" });
+    const grants = async () => (await current(d1.log)).permissionsV2?.(getPublicKey(key));
+    await expect
+      .poll(grants, { timeout: 15_000 })
+      .toEqual({ signKinds: [...templates.basic], crypto: [] });
+
+    // Each message comes from a key that nobody has seen, as every NIP-17 gift wrap does.
+    const wrapped = (text: string) => {
+      const sender = generateSecretKey();
+      const box = nip44.encrypt(text, nip44.utils.getConversationKey(sender, userKey));
+      return asked(async () => {
+        const params = [getPublicKey(sender), box];
+        return (await rawRequest(key, { method: "nip44_decrypt", params })).result;
+      });
+    };
+    const old = (text: string) => {
+      const sender = generateSecretKey();
+      return asked(async () => {
+        const params = [getPublicKey(sender), nip04.encrypt(sender, userKey, text)];
+        return (await rawRequest(key, { method: "nip04_decrypt", params })).result;
+      });
+    };
+    expect(await wrapped("before")).toEqual({ answer: "before", asked: ["nip44_decrypt"] });
+
+    const rowOn = async (device: Device) =>
+      required(
+        (await listClients(settings(device))).find((row) => row.client === getPublicKey(key)),
+        "client row",
+      );
+    await setDecryptAll(settings(d1), await rowOn(d1), true);
+    expect(await grants()).toEqual({
+      signKinds: [...templates.basic],
+      crypto: [],
+      decryptAll: true,
+    });
+    expect(await wrapped("first sender")).toEqual({ answer: "first sender", asked: [] });
+    expect(await wrapped("second sender")).toEqual({ answer: "second sender", asked: [] });
+    expect(await old("an old message")).toEqual({ answer: "an old message", asked: [] });
+
+    const stranger = getPublicKey(generateSecretKey());
+    const others = [
+      ["nip44_encrypt", [stranger, "text"]],
+      ["nip04_encrypt", [stranger, "text"]],
+      ["sign_event", [JSON.stringify({ ...draft("seal"), kind: 13 })]],
+      ["sign_event", [JSON.stringify({ ...draft("wrap"), kind: 1059 })]],
+      ["sign_event", [JSON.stringify({ ...draft("{}"), kind: 0 })]],
+    ] as const;
+    for (const [method, params] of others) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one client, one request at a time
+      const { asked: methods } = await asked(() => rawRequest(key, { method, params }));
+      expect(methods).toEqual([method]);
+    }
+
+    // A new connection of the same app is approved while an automatic answer is being made. The answer is not
+    // sent, and the user is asked until the app's next request finds that this connection has failed.
+    const jobId = opId();
+    let approved = false;
+    intercept = async (device, post) => {
+      const reply = await post.send();
+      if (!approved && device === 1 && stepOf(post.body) === "ecdh_partial") {
+        approved = true;
+        await append(backup.log, {
+          kind: "decision",
+          client: getPublicKey(key),
+          requestId: jobId,
+          requestHash: jobId,
+          jobId,
+          decision: { kind: "allow" },
+          effect: { kind: "connect", permissionsV2: expandTemplate("minimal", null) },
+          outbound: { executionFence: 1, jobDeadline: Math.floor(Date.now() / 1000) + 300 },
+        });
+      }
+      return reply;
+    };
+    try {
+      expect(await wrapped("not released")).toEqual({ answer: undefined, asked: [] });
+    } finally {
+      intercept = forwardJob;
+    }
+    expect(approved).toBe(true);
+    expect(await wrapped("asked")).toEqual({ answer: "asked", asked: ["nip44_decrypt"] });
+    failedJob = jobId;
+    expect(await wrapped("third sender")).toEqual({ answer: "third sender", asked: [] });
+    expect((await current(d1.log)).pending.has(jobId)).toBe(false);
+
+    await setDecryptAll(settings(backup), await rowOn(backup), false);
+    expect(await wrapped("after")).toEqual({ answer: "after", asked: ["nip44_decrypt"] });
+    expect(await old("after")).toEqual({ answer: "after", asked: ["nip04_decrypt"] });
+    expect(await grants()).toEqual({ signKinds: [...templates.basic], crypto: [] });
+  }, 120_000);
 
   test("t507: two apps use one URI at the same moment on two devices: one connects, the other gets an error, a resend repeats the answer", async () => {
     await ensureBackup();

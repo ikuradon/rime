@@ -13,9 +13,13 @@ import {
   type RequestState,
   type State,
 } from "./state.ts";
-import { readSharedCheckpoint, writeSharedCheckpoint } from "./shared-checkpoint.ts";
+import {
+  readSharedCheckpoint,
+  readUnreconciled,
+  writeSharedCheckpoint,
+} from "./shared-checkpoint.ts";
 import { carryBunker } from "./bunker.ts";
-import { isClientMetadata, isPermissionsV2 } from "./shared-wire.ts";
+import { isClientMetadata } from "./shared-wire.ts";
 import { assertScopeReservations, isProvisional } from "./scope.ts";
 import {
   decode,
@@ -24,6 +28,8 @@ import {
   invariant,
   isDecision,
   isPermissions,
+  isPermissionsUnder,
+  readsDecryptAll,
   readVersionedLogRecord,
   supportedVersion,
   u64,
@@ -114,7 +120,7 @@ export function readCheckpoint(
   for (const pair of raw["clients"] as unknown[]) {
     invariant(Array.isArray(pair) && pair.length === 2);
     const key: unknown = pair[0];
-    const client = readClient(pair[1], base.seq, version);
+    const client = readClient(pair[1], base.seq, version, rulesId);
     invariant(hex(key) && !state.clients.has(key));
     state.clients.set(key, client);
   }
@@ -134,9 +140,10 @@ export function readCheckpoint(
   else invariant(raw["shared"] === undefined);
   verifyPolicySigner(state, signerKey);
   const outboundAuthors = readOutboundAuthors(raw["outboundAuthors"], version);
-  readProvisional(state, opened, base.seq, version, outboundAuthors, signerKey);
+  const pieceRules = readsDecryptAll(rulesId) ? rulesId : undefined;
+  readProvisional(state, opened, base.seq, version, outboundAuthors, signerKey, pieceRules);
   invariant(outboundAuthors.size === 0);
-  readUnreconciled(state, raw["unreconciled"]);
+  readUnreconciled(state.shared, raw["unreconciled"]);
   assertScopeReservations(state.shared?.policy, state.pending);
   return state;
 }
@@ -151,15 +158,6 @@ export function verifyPolicySigner(state: State, signerKey: string | undefined):
   for (const row of policy.logout.values()) invariant(row.target.signerKey === signerKey);
 }
 
-function readUnreconciled(state: State, value: unknown): void {
-  if (value === undefined) return;
-  invariant(
-    state.shared !== undefined && Array.isArray(value) && value.every((id: unknown) => hex(id)),
-  );
-  state.shared.unreconciled = new Set(value);
-  invariant(state.shared.unreconciled.size === value.length);
-}
-
 function readProvisional(
   state: State,
   opened: Pick<OpenedCheckpoint, "provisionalCount" | "provisionalAt">,
@@ -167,6 +165,7 @@ function readProvisional(
   checkpointVersion: number,
   outboundAuthors: Map<string, string>,
   signerKey?: string,
+  rulesId?: string,
 ): void {
   const positions = new Set<number>();
   for (let i = 0; i < opened.provisionalCount; i += 1) {
@@ -174,7 +173,7 @@ function readProvisional(
     invariant(piece !== undefined);
     try {
       const originSeq = Number(piece.originSeq);
-      const { record, version } = readVersionedLogRecord(piece.content, signerKey);
+      const { record, version } = readVersionedLogRecord(piece.content, signerKey, rulesId);
       if (version > Math.max(1, checkpointVersion - 1)) throw updateRequired;
       invariant(
         u64(originSeq) && originSeq > 0 && originSeq <= baseSeq && !positions.has(originSeq),
@@ -217,7 +216,7 @@ function readOutboundAuthors(value: unknown, version: number): Map<string, strin
   return authors;
 }
 
-function readClient(value: unknown, base: number, version: number): ClientState {
+function readClient(value: unknown, base: number, version: number, rulesId?: string): ClientState {
   invariant(
     isRecord(value) &&
       typeof value["connected"] === "boolean" &&
@@ -236,7 +235,9 @@ function readClient(value: unknown, base: number, version: number): ClientState 
   const untargetedNarrowingSeq = value["untargetedNarrowingSeq"];
   const clientMetadata = value["clientMetadata"];
   invariant(narrowingSeq === undefined || (u64(narrowingSeq) && narrowingSeq <= base));
-  invariant(permissionsV2 === undefined || (version >= 3 && isPermissionsV2(permissionsV2)));
+  invariant(
+    permissionsV2 === undefined || (version >= 3 && isPermissionsUnder(rulesId, permissionsV2)),
+  );
   invariant(clientMetadata === undefined || (version === 4 && isClientMetadata(clientMetadata)));
   invariant(
     targetedLogoutSeq === undefined ||

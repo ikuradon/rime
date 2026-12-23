@@ -125,9 +125,9 @@ export interface TemplateCard {
  */
 function summaryOf(id: PermissionTemplate, count: number, declared: boolean): string {
   if (id === "minimal")
-    return "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。";
+    return "投稿のたびに確認したいとき。このテンプレートでは、自動署名の許可を追加しません。";
   if (count === 0) return "この申告には、このテンプレートで追加できる自動署名の許可がありません。";
-  return `${declared ? "申告された操作のうち、" : ""}このテンプレートで、次の自動署名の許可を追加します。`;
+  return `${declared ? "申告された操作のうち、" : ""}次の種類は、確認なしで署名します。`;
 }
 
 /** 接続のテンプレートのカード。付与される kind は `expandTemplate` から作る（表示と付与を同じ定義にする）。 */

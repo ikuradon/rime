@@ -75,11 +75,13 @@ test.each([
   render(Page);
   await open(uriFor("e"));
   const approve = await screen.findByRole<HTMLButtonElement>("button", {
-    name: /^つなぐ（最小）/u,
+    name: /^つなぐ（基本）/u,
   });
   await waitFor(() => {
     expect(approve.disabled).toBe(false);
   });
+  // どの範囲でも確認なしで署名する例外（Blossom）を、つなぐ前に書く。
+  expect(screen.getByTestId("nostrconnect-file-exception").textContent).toContain("Blossom");
   expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
   void fireEvent.click(approve);
   void fireEvent.click(approve);
@@ -95,7 +97,7 @@ test("an enabled v2 connection with confirmed different rules asks the user to u
   render(Page);
   await openByPaste(uriFor("e"));
   const approve = await screen.findByRole<HTMLButtonElement>("button", {
-    name: /^つなぐ（最小）/u,
+    name: /^つなぐ（基本）/u,
   });
   await waitFor(() => {
     expect(approve.disabled).toBe(false);
@@ -121,10 +123,10 @@ test("an expired attempt needs an authenticated current state and another approv
   render(Page);
   await openByPaste(uriFor("e"));
   const check = await screen.findByRole("button", { name: "接続一覧から今の状態を確認" });
-  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
   await fireEvent.click(check);
   expect(await screen.findByText("現在の接続状態を確認できません。")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
   await fireEvent.click(check);
   expect(await screen.findByText("接続一覧ではログアウト済みです。")).toBeTruthy();
   expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
@@ -182,16 +184,16 @@ test("editing the pasted code discards the confirmation so a different client ne
   await user.paste(uri("b", "Second"));
   // 差し替えたので、1 件目の表示と承認ボタンは消える。
   expect(screen.queryByText(/First/u)).toBeNull();
-  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
   await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
   expect(await screen.findByText(/Second/u)).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: /^つなぐ（最小）/u }));
+  await user.click(screen.getByRole("button", { name: /^つなぐ（基本）/u }));
   await waitFor(() => {
     expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
   });
   expect(mocks.connectOutbound.mock.calls[0]?.[0]).toBe(uri("b", "Second"));
-  // 初めは公開鍵を教えることだけ。
-  expect(legacyMethods(0)).toEqual(["get_public_key"]);
+  // 初めは、公開鍵を教えることと、「基本」の種類の署名。
+  expect(legacyMethods(0)).toEqual(["get_public_key", "sign_event"]);
 });
 
 test("a malformed code is refused with the signer's own rules", async () => {
@@ -260,7 +262,7 @@ test("a QR for another purpose is refused, the camera stops and the text is not 
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("接続用の QR コード");
   expect(document.body.textContent).not.toContain("not-a-connect-code");
-  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
   expect(camera.allStopped()).toBe(true);
 });
 
@@ -282,7 +284,7 @@ test("a double detection and a double tap start one outbound only after approval
   render(Page);
   await scan(text);
   camera.workers[0]?.detect(text);
-  const approve = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
+  const approve = await screen.findByRole("button", { name: /^つなぐ（基本）/u });
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
   await fireEvent.click(approve);
   await fireEvent.click(approve);
@@ -315,21 +317,21 @@ test("a scan after a pasted confirmation resets the permission choice to the def
   await user.click(screen.getByLabelText("nostrconnect://"));
   await user.paste(uriFor("a"));
   await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
-  await user.click(await screen.findByRole("radio", { name: /^基本/u }));
-  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^基本/u }).checked).toBe(true);
+  await user.click(await screen.findByRole("radio", { name: /^最小/u }));
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^最小/u }).checked).toBe(true);
   await scan(uriFor("b"));
   await screen.findByText(/Appb/u);
   expect(screen.getAllByRole<HTMLInputElement>("radio").map((radio) => radio.checked)).toEqual([
+    false,
     true,
     false,
-    false,
   ]);
-  await user.click(screen.getByRole("button", { name: /^つなぐ（最小）/u }));
+  await user.click(screen.getByRole("button", { name: /^つなぐ（基本）/u }));
   await waitFor(() => {
     expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
   });
   expect(mocks.connectOutbound.mock.calls[0]?.[0]).toBe(uriFor("b"));
-  expect(legacyMethods(0)).toEqual(["get_public_key"]);
+  expect(legacyMethods(0)).toEqual(["get_public_key", "sign_event"]);
 });
 
 test("the paste box is disabled while the camera is open", async () => {
@@ -362,17 +364,17 @@ describe.each([
       arrange();
       render(Page);
       await open(uriFor("f"));
-      const approve = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
+      const approve = await screen.findByRole("button", { name: /^つなぐ（基本）/u });
       void fireEvent.click(approve);
       void fireEvent.click(approve);
       await screen.findByRole("alert");
       void fireEvent.click(approve);
       expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
       // 承認は消費済み。確かめ直すまで承認のボタンは出ない。
-      expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
       const user = userEvent.setup();
       await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
-      await user.click(await screen.findByRole("button", { name: /^つなぐ（最小）/u }));
+      await user.click(await screen.findByRole("button", { name: /^つなぐ（基本）/u }));
       await waitFor(() => {
         expect(mocks.connectOutbound).toHaveBeenCalledTimes(2);
       });
@@ -416,10 +418,10 @@ test.each([
   const text = withPerms("a", perms);
   await openByPaste(text);
   expect(await screen.findByText(/未検証のアプリ/u)).toBeTruthy();
-  // 読んだだけでは接続しない。最小が選ばれている。
+  // 読んだだけでは接続しない。基本が選ばれている。
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
   const radios = screen.getAllByRole<HTMLInputElement>("radio");
-  expect(radios.map((radio) => radio.checked)).toEqual([true, false, false]);
+  expect(radios.map((radio) => radio.checked)).toEqual([false, true, false]);
   expect(screen.getByTestId("legacy-template-note").textContent).toContain("断ります");
   // 署名器と同じ原文（parseUri）で展開した kind と、カードの表示が一致する。
   const raw = parseUri(text).requestedPermissions;
