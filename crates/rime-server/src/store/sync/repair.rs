@@ -619,7 +619,7 @@ impl Database {
         [account],
       )?;
       if let Some(operation) = publication {
-        Self::abort_repair_intent(tx, operation)?;
+        Self::abort_log_intent(tx, operation)?;
         // The hold and retry count reference the publication with ON DELETE CASCADE.
         ensure!(
           tx.execute(

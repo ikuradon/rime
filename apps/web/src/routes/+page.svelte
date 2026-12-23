@@ -16,6 +16,7 @@
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
   import { countKits, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
+  import { SERVER_TROUBLE } from "../lib/ui/server-status.svelte.ts";
   import { createSheetController, type SheetGuard } from "../lib/ui/sheet/controller.svelte.ts";
 
   const self = $derived(
@@ -42,6 +43,10 @@
     guard: () => (sheets.sheet?.kind === "connect" ? connect.guard : (harnessGuard?.() ?? null)),
     available: (target) => (target.kind === "harness" ? "ok" : afterStartup(app.phase)),
   });
+  // サーバーが依頼を受け取れないあいだは、通知の状態より先にそれを言う。
+  const trouble = $derived(
+    app.server.trouble === undefined ? undefined : SERVER_TROUBLE[app.server.trouble],
+  );
   const activeBrowsers = $derived(
     app.list?.devices.filter((d) => d.kind === "browser" && d.state === "active").length ?? 0,
   );
@@ -60,7 +65,14 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "failed"}
-    <p class="error" role="alert">{app.failure}</p>
+    {#if trouble === undefined}
+      <p class="error" role="alert">{app.failure}</p>
+    {:else}
+      <p class="warning" role="alert">
+        <span class="note-title">{trouble.title}</span>
+        {trouble.body}
+      </p>
+    {/if}
   {:else if app.phase === "none"}
     <p>Nostr の署名を、この端末とサーバーで分け合って守る NIP-46 リモート署名器です。</p>
     {#if app.info?.registration === "closed"}
@@ -112,14 +124,19 @@
         このブラウザは保存データの保護（persist）を許可しませんでした。ブラウザの都合で、この端末の持ち分が消えることがあります。復旧キットを作って保管してください。
       </p>
     {/if}
-    <section class="hero" aria-labelledby="hero-title">
+    <section class="hero" aria-labelledby="hero-title" aria-live="polite">
       <img class="deco" src={asset("favicon.svg")} alt="" />
       <p class="big" id="hero-title">
-        <span class={app.push === "granted" ? "dot" : "dot warn"} aria-hidden="true"></span>
-        {app.push === "granted" ? "通知が届く状態です" : "通知がオフです"}
+        <span
+          class={app.push === "granted" && trouble === undefined ? "dot" : "dot warn"}
+          aria-hidden="true"
+        ></span>
+        {trouble?.title ?? (app.push === "granted" ? "通知が届く状態です" : "通知がオフです")}
       </p>
       <p class="sub">
-        {#if app.push === "granted"}
+        {#if trouble !== undefined}
+          {trouble.body}
+        {:else if app.push === "granted"}
           この端末（{self?.name ??
             "名前なし"}）に、署名の確認の通知が届きます。届かないときは、下の「通知の診断」で確かめられます。
         {:else}
@@ -162,7 +179,9 @@
       <h2 id="notify-title">通知</h2>
       {#if app.push === "granted"}
         <p class="success">
-          通知は有効です。要求が来るとロック画面に知らせます。
+          通知は有効です。{trouble === undefined
+            ? "要求が来るとロック画面に知らせます。"
+            : "元に戻ると、また要求をロック画面に知らせます。"}
           {#if app.account?.api.protocol !== 2}内容は開くまで表示しません。{/if}
         </p>
       {:else if app.push === "denied"}

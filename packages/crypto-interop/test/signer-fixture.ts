@@ -2,7 +2,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, createDecipheriv, createECDH, hkdfSync } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as httpsServer } from "node:https";
 import { connect as tcpConnect, type Server, type Socket } from "node:net";
@@ -228,16 +228,20 @@ function receiver(receive: ReceivePush) {
   };
 }
 
-/** Builds the library that makes every sync of the server's databases slow. */
-function slowStorage(directory: string) {
-  const library = join(directory, "slow-sync.so");
-  const source = fileURLToPath(new URL("slow-sync.c", import.meta.url));
+/** Builds the library that makes the storage of the server slow or full. */
+function faultyStorage(directory: string) {
+  const library = join(directory, "faulty-storage.so");
+  const source = fileURLToPath(new URL("faulty-storage.c", import.meta.url));
   execFileSync("cc", ["-shared", "-fPIC", "-O2", "-o", library, source, "-ldl"]);
-  const setting = join(directory, "slow-sync");
+  const setting = join(directory, "storage-fault");
+  const state = { slow: 0, full: 0, after: "" };
   return {
-    env: { LD_PRELOAD: library, SLOW_SYNC_FILE: setting },
-    set(ms: number) {
-      writeFileSync(setting, String(ms));
+    env: { LD_PRELOAD: library, STORAGE_FAULT_FILE: setting },
+    set(change: Partial<typeof state>) {
+      Object.assign(state, change);
+      // The server reads this at any moment, so it is replaced in one step.
+      writeFileSync(`${setting}.next`, `${state.slow} ${state.full} ${state.after}`);
+      renameSync(`${setting}.next`, setting);
     },
   };
 }
@@ -312,12 +316,14 @@ async function mockPush(key: Buffer, cert: Buffer) {
 /**
  * The server's job protocol is always explicit (I6 §6.1): the legacy C2 suite passes `legacy` with API 1
  * and the shared suite passes `shared` with API 2. `server.signed` builds a client of the same API.
- * With `slow`, `slowSync` sets how long the server waits after every sync of its databases (Linux only).
+ * With `faulty` (Linux only), `slowSync` sets how long the server waits after every sync of its databases, and
+ * `fullDisk` makes writes fail outside `local.db`.
  */
 export async function launchSignerFixture(
   loopbackRelayCa: boolean,
   protocol?: "legacy" | "shared",
-  slow = false,
+  faulty = false,
+  environment: { RIME_JSON_LOGS?: "1" } = {},
 ) {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
@@ -367,9 +373,10 @@ export async function launchSignerFixture(
     const builtin = secureOrigin(await listen(builtinTls.server));
     const push = await mockPush(key, cert);
     stops.push(() => push.close());
-    const storage = slow ? slowStorage(directory) : undefined;
+    const storage = faulty ? faultyStorage(directory) : undefined;
     const server = await launchDeviceServer(4, undefined, {
       ...storage?.env,
+      ...environment,
       RIME_RELAY_URL: builtin,
       RIME_JOB_PROTOCOL: protocol,
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: caDer,
@@ -400,8 +407,23 @@ export async function launchSignerFixture(
       ca,
       caFile,
       slowSync(ms: number) {
-        if (storage === undefined) throw new Error("Launch the fixture with slow storage");
-        storage.set(ms);
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ slow: ms });
+      },
+      /** With `after`, the disk is full only once this word was written to the log of `local.db`. */
+      fullDisk(full: boolean, after = "") {
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ full: full ? 1 : 0, after });
+      },
+      /** Not even `local.db` can be written. */
+      fullDiskForAll() {
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ full: 2, after: "" });
+      },
+      /** `local.db` cannot be written once `main.db` has stored the response with this content. */
+      fullDiskAfterResponse(content: string) {
+        if (storage === undefined) throw new Error("Launch the fixture with faulty storage");
+        storage.set({ full: 3, after: content.slice(0, 31) });
       },
     };
   } catch (error) {

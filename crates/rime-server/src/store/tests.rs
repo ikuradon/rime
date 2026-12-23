@@ -314,7 +314,8 @@ fn crash_worker() {
       .block_on(crash_transfer_via_http(root));
     panic!("transfer returned before reaching checkpoint {stage}");
   }
-  let protocol = if stage == "job_binding_intent_committed" {
+  let log = argument.as_deref() == Some("log");
+  let protocol = if log || stage == "job_binding_intent_committed" {
     JobProtocol::Shared
   } else {
     JobProtocol::Legacy
@@ -356,6 +357,11 @@ fn crash_worker() {
       device: DEVICE,
       pair: None,
       at: NOW,
+    })
+    .unwrap();
+  } else if log {
+    db.tracked(&[update(TARGET, CounterKind::LogHead, 1, b"head")], |_| {
+      Ok(())
     })
     .unwrap();
   } else if let Some(argument) = argument {
@@ -673,6 +679,58 @@ fn reconcile_intent_at_each_commit_boundary() {
     assert_eq!(sequence(&db.main).unwrap(), i64::from(committed));
     assert_eq!(count(&db.local, "counters"), if committed { 2 } else { 0 });
   }
+}
+
+#[test]
+fn an_interrupted_permission_log_write_is_settled_unless_a_restore_could_have_undone_it() {
+  let log = Scope {
+    subject: TARGET,
+    kind: CounterKind::LogHead,
+  };
+  let open = |files: &Files| {
+    Database::open_with_job_protocol(
+      &files.directory(),
+      &files.key(),
+      JobProtocol::Shared,
+      300,
+      &FixedClock,
+    )
+    .unwrap()
+  };
+  for (stage, committed) in [
+    ("intent_committed", false),
+    ("before_main_commit", false),
+    ("main_committed", true),
+  ] {
+    let files = Files::new();
+    open(&files).backup(&files.backup(), NOW).unwrap();
+    files.crash(stage, Some("log"));
+    let db = open(&files);
+    assert!(!db.scopes_closed(&[log]).unwrap());
+    assert_eq!(count(&db.local, "intent"), 0);
+    assert_eq!(count(&db.local, "shared_log_intents"), 0);
+    assert_eq!(sequence(&db.main).unwrap(), i64::from(committed));
+  }
+
+  let files = Files::new();
+  open(&files).backup(&files.backup(), NOW).unwrap();
+  files.restore();
+  assert!(open(&files).confirm_restore(NOW).unwrap());
+  files.crash("intent_committed", Some("log"));
+  // This intent carries the mark of the restore before it, so it is settled.
+  let db = open(&files);
+  assert_eq!(count(&db.local, "intent"), 0);
+  assert_eq!(count(&db.local, "intent_restore_marks"), 0);
+  drop(db);
+  files.crash("intent_committed", Some("log"));
+  // Without the mark it may be older than the restore.
+  Connection::open(files.directory().join("local.db"))
+    .unwrap()
+    .execute("DELETE FROM intent_restore_marks", [])
+    .unwrap();
+  let db = open(&files);
+  assert_eq!(count(&db.local, "intent"), 1);
+  assert!(db.scopes_closed(&[log]).unwrap());
 }
 
 #[test]
