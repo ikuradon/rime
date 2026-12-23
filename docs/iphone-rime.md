@@ -244,7 +244,8 @@ target/debug/rime-server              # "rime-server listening addr=127.0.0.1:80
 ターミナル 2: 同一オリジンのプロキシ。`rime-server` は WebApp の静的ファイルを配らない。`packages/crypto-interop/tools/rime-origin.ts` が
 1 つのポートで、`/v1/*`・`/healthz`・`/relay`（`/relay/` と WebSocket を含む）を rime-server へ、それ以外を `apps/web/build` に流す
 （存在しない拡張子なしのパス、たとえば `/confirm` は `index.html` に落とす）。`127.0.0.1` だけで待ち受け、`--listen` と `--upstream` は loopback 以外を指定すると起動しない。`/` で始まらない・
-`//` や `\` を含むリクエスト先は 400 で拒否する。
+`//` や `\` を含むリクエスト先は 400 で拒否する。HTML には `Cache-Control: no-store` を付ける（理由は
+[server-storage.md](server-storage.md#アプリのファイルのキャッシュ)）。
 
 ```sh
 node packages/crypto-interop/tools/rime-origin.ts          # http://127.0.0.1:8090（--listen / --upstream / --root で変えられる）
@@ -299,6 +300,7 @@ python3 -m http.server 8091 --bind 127.0.0.1 --directory apps/kit/build
 ```sh
 curl -s  $RIME_ORIGIN/v1/server                  # JSON。"relay_url" が wss://<host>/relay で、"registration":"invite"
 curl -sI $RIME_ORIGIN/ | head -1                 # HTTP/2 200（または 1.1 200）
+curl -sI $RIME_ORIGIN/confirm | grep -i '^cache-control'                  # cache-control: no-store
 curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' \
   -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 $RIME_ORIGIN/relay | head -1   # 101 Switching Protocols
 ```
@@ -310,7 +312,7 @@ curl -s $RIME_ORIGIN/v1/server | grep -o '"api_version":[0-9]*'   # "api_version
 curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":true,"environment":"iphone"}（Web の観測を使うときだけ。既定では確かめない）
 ```
 
-3 つとも通ること。**3 つめ（WebSocket。HTTP/2 では Upgrade が使えないので `--http1.1` を付けている）が通らなければ先へ進まない**（トンネルが WebSocket を通さない。クライアントの
+4 つとも通ること。**4 つめ（WebSocket。HTTP/2 では Upgrade が使えないので `--http1.1` を付けている）が通らなければ先へ進まない**（トンネルが WebSocket を通さない。クライアントの
 `connect` が必ず時間切れになる）。Tailscale Funnel と cloudflared が `/relay` の WebSocket を通すかは**未確認**（実際に
 トンネルを張って確かめていない）。
 

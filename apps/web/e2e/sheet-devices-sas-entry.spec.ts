@@ -156,12 +156,11 @@ test("F4: 閉じた後の精算中に、進む・開き直す・同じルート�
   // 進む: 閉じたシートの項目へ（入力の段階、旧ガードなし）。
   await page.goForward();
   const forward = addSheet(page);
-  if ((await forward.count()) > 0) {
-    await expect(forward.getByText(TEXT.waitStopping)).toBeVisible();
-    await expect(forward.getByRole("button", { name: "閉じる", exact: true })).toBeVisible();
-    await forward.getByRole("button", { name: "閉じる", exact: true }).click();
-    await expect(forward).toHaveCount(0);
-  }
+  await expect(forward).toBeVisible();
+  await expect(forward.getByText(TEXT.waitStopping)).toBeVisible();
+  await expect(forward.getByRole("button", { name: "閉じる", exact: true })).toBeVisible();
+  await forward.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(forward).toHaveCount(0);
   // 開き直す。
   const again = await openAdd(page);
   await expect(again.getByText(TEXT.waitStopping)).toBeVisible();

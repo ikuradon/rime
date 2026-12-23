@@ -28,7 +28,7 @@
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import { Connection } from "../lib/storage/connection.ts";
-  import { startStallJournal, startWriteMarks } from "../lib/storage/index.ts";
+  import { startHiddenPages, startStallJournal, startWriteMarks } from "../lib/storage/index.ts";
   import { recordAppState } from "../lib/ui/app-state.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
@@ -245,6 +245,8 @@
     diagnostics = new WorkerDiagnostics(db);
     // B1: 3 秒を超えて終わらない保存の処理を localStorage に控え、前の文書の分を記録へ写す。
     const stopStallJournal = startStallJournal(pageDocument, diagnostics, recordHolder);
+    // t534: 隠れるときに開いていた保存の取引を localStorage に控え、前の画面の分を記録へ写す。
+    const stopHiddenPages = startHiddenPages(pageDocument, diagnostics);
     // 承認待ちの発見と案内の時刻の診断（R1d-2）。版 2 だけ。
     const stopApprovalDiagnostics =
       jobProtocol === 2 ? startApprovalPageDiagnostics(diagnostics) : () => {};
@@ -284,6 +286,7 @@
       stop();
       stopLanding();
       stopApprovalDiagnostics();
+      stopHiddenPages();
       stopStallJournal();
       diagnostics = undefined;
       db.close();

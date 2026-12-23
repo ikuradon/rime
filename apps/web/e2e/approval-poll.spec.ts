@@ -421,6 +421,8 @@ test.describe("シートの上（iPhone の幅）", () => {
     expect(await held(page)).toBe(1);
     expect(await callsOf(page, "restrictClient")).toBe(1);
     await hook(page, "release");
+    // 操作が終わり、ガードが外れてから閉じる（「閉じる…」が「閉じる」に替わる）。
+    await expect(sheet.getByRole("button", { name: "閉じる", exact: true })).toBeVisible();
     // 閉じ確定で止めが外れ、見直し（照合）がすぐ走る。/clients は自動では移らず、タブのバナーを出す。
     const probes = await outcomeRequests(page);
     await closeClientSheet(page);
