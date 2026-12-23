@@ -13,6 +13,7 @@ import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
 import type { PendingApproval } from "../../lib/ui/client-pending.ts";
 import type * as ClientReapproval from "../../lib/ui/client-reapproval.ts";
 import { required } from "../../lib/ui/flow-support.ts";
+import { withDecryptAll } from "../../lib/ui/kind-grants.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
@@ -55,6 +56,7 @@ const mocks = vi.hoisted(() => ({
     >(),
   setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
   revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
+  setDecryptAll: vi.fn<(s: unknown, row: unknown, on: boolean) => Promise<void>>(),
   saveGrant: vi.fn<(s: unknown, row: unknown, next: unknown) => Promise<string>>(),
   revokeRange: vi.fn<(s: unknown, row: unknown, range: unknown) => Promise<string>>(),
 }));
@@ -104,6 +106,7 @@ vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
   ...(await original<typeof ClientPermissions>()),
   setSignKind: mocks.setSignKind,
   revokeScope: mocks.revokeScope,
+  setDecryptAll: mocks.setDecryptAll,
   saveGrant: mocks.saveGrant,
   revokeRange: mocks.revokeRange,
 }));
@@ -468,8 +471,8 @@ const sharedRow = {
     signKinds: [1, 7, 9802],
     legacyKindRanges: [{ from: 20, to: 22 }],
     crypto: [
-      { method: "nip44_encrypt", peer },
-      { method: "nip44_decrypt", peer: self },
+      { method: "nip44_encrypt" as const, peer },
+      { method: "nip44_decrypt" as const, peer: self },
     ],
   },
   lastUsed: { at: 1_800_000_000 - 60, method: "sign_event", eventKind: 7 },
@@ -507,7 +510,9 @@ test("shared (API 2): lists what is always confirmed and always denied, and expl
   expect(note).toContain("Blossom（kind 24242）");
   // 以前の注意（暗号の許可が消える）は、事実でなくなったので出さない。
   expect(document.body.textContent).not.toContain("相手ごとの暗号の許可は消え");
-  expect(screen.getByText(/相手ごとの暗号の許可と、旧版の範囲はそのまま残ります/u)).toBeTruthy();
+  expect(
+    screen.getByText(/DM の読み取りと相手ごとの暗号の許可、旧版の範囲はそのまま残ります/u),
+  ).toBeTruthy();
   expect(screen.getByTestId("legacy-ranges").textContent).toContain("kind 20-22");
 });
 
@@ -520,7 +525,7 @@ test("shared (API 2): one switch per kind reflects the grant and saves only that
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
-  const switches = screen.getAllByRole<HTMLInputElement>("switch");
+  const switches = screen.getAllByRole<HTMLInputElement>("switch", { name: /kind \d/u });
   // テンプレート（広め）の 10 種類と、すでに許可している通常の種類（9802）。
   expect(switches).toHaveLength(11);
   expect(state(/kind 1 /u)).toBe(true);
@@ -579,6 +584,84 @@ test("shared (API 2): each 今後自動 crypto grant is listed with its warning 
     });
   });
   expect(mocks.approveClient).not.toHaveBeenCalled();
+});
+
+const reads = () => screen.getByRole<HTMLInputElement>("switch", { name: /DM をすべて読む/u });
+
+test("t508: DM reading is off, is given only after the warning, and is taken back with one tap", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  expect(reads().checked).toBe(false);
+  await user.click(reads());
+  const warning = "DM の読み取りを許可しますか？";
+  expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
+  // 相手を決めた復号の許可があるので、まとめることと、切った後のことを、付ける前に言う。
+  expect(
+    screen.getByText(/この許可にまとめます。この許可を取り消した後は、どの相手の分も、もう一度/u),
+  ).toBeTruthy();
+  await confirmIn(user, warning, "やめる");
+  expect(mocks.setDecryptAll).not.toHaveBeenCalled();
+  expect(reads().checked).toBe(false);
+
+  await user.click(reads());
+  mocks.listClients.mockResolvedValue([
+    { ...sharedRow, permissionsV2: withDecryptAll(sharedRow.permissionsV2) },
+  ]);
+  await confirmIn(user, warning, "読み取りを許可する");
+  await waitFor(() => {
+    expect(mocks.setDecryptAll).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ client, permissionsV2: sharedRow.permissionsV2 }),
+      true,
+    );
+  });
+  await waitForListIdle();
+  expect(reads().checked).toBe(true);
+  await user.click(reads());
+  await waitFor(() => {
+    expect(mocks.setDecryptAll).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      false,
+    );
+  });
+  const done = await screen.findByText(/DM の読み取り.*取り消しました/u);
+  expect(done.textContent).not.toContain("残っています");
+});
+
+test("t508: without a decrypt grant for one peer, the warning says nothing about merging", async () => {
+  protocol.value = 2;
+  const permissionsV2 = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
+  mocks.listClients.mockResolvedValue([{ ...sharedRow, permissionsV2 }]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(reads());
+  expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
+  expect(screen.queryByText(/まとめます/u)).toBeNull();
+});
+
+// 二つの端末の操作が重なると、両方が残り得る。片方だけを取り消しても、もう片方で読める。
+test("t508: with DM reading and a decrypt grant for one peer, revoking either says that the other still reads", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([
+    { ...sharedRow, permissionsV2: { ...sharedRow.permissionsV2, decryptAll: true } },
+  ]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const grants = screen.getByRole("list", { name: "個別の許可の一覧" });
+  await user.click(within(grants).getByRole("button", { name: /^「復号/u }));
+  expect(await screen.findByText(/この相手の分も、まだ確認なしで読めます/u)).toBeTruthy();
+  await waitForListIdle();
+  await user.click(within(grants).getByRole("button", { name: /^「暗号化/u }));
+  expect(await screen.findByText(/次に頼まれたときに、また確認します/u)).toBeTruthy();
+  await waitForListIdle();
+  await user.click(reads());
+  expect(await screen.findByText(/相手を決めて許可した復号は残っています/u)).toBeTruthy();
 });
 
 test("shared (API 2): a conflicting concurrent change closes the panel and asks to re-check", async () => {

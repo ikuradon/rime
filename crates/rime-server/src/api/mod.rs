@@ -17,10 +17,10 @@ use axum::{
   Json, Router,
   body::{HttpBody as _, to_bytes},
   extract::{ConnectInfo, Request, State},
-  http::{Method, request::Parts},
+  http::{Method, StatusCode, request::Parts},
   middleware::{self, Next},
   response::{IntoResponse as _, Response},
-  routing::any,
+  routing::{any, get},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rime_api::{
@@ -175,6 +175,7 @@ impl Api {
       .merge(
         Router::new()
           .route("/v1", any(handle))
+          .route("/v1/ready", get(ready).fallback(handle))
           .route("/v1/{*target}", any(handle))
           .route("/v1/", any(handle))
           .fallback(fallback)
@@ -218,8 +219,11 @@ async fn restore_gate(
   if !notification_probe && request.uri().path() == push_probe::PATH {
     return Err(ErrorCode::NotFound.into());
   }
-  let public =
-    request.method() == Method::GET && matches!(request.uri().path(), "/healthz" | "/v1/server");
+  let public = match request.uri().path() {
+    "/healthz" | "/v1/server" => request.method() == Method::GET,
+    "/v1/ready" => matches!(*request.method(), Method::GET | Method::HEAD),
+    _ => false,
+  };
   if !public
     && store
       .run(|db| Ok(db.in_safe_mode()))
@@ -229,6 +233,14 @@ async fn restore_gate(
     return Err(ErrorCode::Unavailable.into());
   }
   Ok(next.run(request).await)
+}
+
+async fn ready(State(api): State<Api>) -> Response {
+  if api.store.ready() {
+    StatusCode::NO_CONTENT.into_response()
+  } else {
+    error::not_ready()
+  }
 }
 
 async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Failure> {

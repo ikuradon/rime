@@ -19,6 +19,7 @@ import {
   BODY_COMPARING,
   BODY_PREPARING,
   clickTab,
+  CODE,
   confirmWindow,
   expectWindow,
   listLine,
@@ -50,8 +51,11 @@ test("同じ文書の中の戻る: 照合中は確かめの窓で試行は続く
   expect(await sasPoint(page)).toBe("waiting");
   expect(await devicesLog(page)).toMatchObject({ aborted: 0 });
   // 照合コード・sid は URL・履歴に入れない（6.2 の 3）。
-  expect(page.url()).not.toContain(SID);
-  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain(SID);
+  const state = await page.evaluate(() => JSON.stringify(history.state));
+  for (const kept of [CODE, SID]) {
+    expect(page.url()).not.toContain(kept);
+    expect(state).not.toContain(kept);
+  }
   await devicesHook(page, "sasFail", "expired");
   await expect(sheet.getByRole("button", { name: "照合画面を閉じる" })).toBeVisible();
   await page.goBack();

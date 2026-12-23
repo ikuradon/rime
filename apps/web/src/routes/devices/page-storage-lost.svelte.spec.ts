@@ -37,6 +37,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     },
     publishedMembers: undefined,
     refreshDevices: () => Promise.resolve(),
+    refresh: () => Promise.resolve(mocks.list),
+    refreshMembership: () => Promise.resolve(),
     settleKit: mocks.settle,
   },
 }));

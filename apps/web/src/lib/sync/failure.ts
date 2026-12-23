@@ -23,6 +23,14 @@ export class PermissionLogStopped extends ApiFailure {
   }
 }
 
+/** The app holds more permissions than one record can carry. Nothing was written. */
+export class PermissionsTooLarge extends Error {
+  constructor() {
+    super("permissions too large");
+    this.name = "PermissionsTooLarge";
+  }
+}
+
 export class RequestError extends Error {
   constructor(readonly reason: InvalidRequest["reason"]) {
     super(reason);

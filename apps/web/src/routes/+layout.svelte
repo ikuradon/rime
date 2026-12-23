@@ -32,9 +32,10 @@
   import { recordAppState } from "../lib/ui/app-state.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
-  import { formatLogBasis } from "../lib/sync/log-basis.ts";
+  import { workerUpdates } from "../lib/ui/worker-update.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
+  import PermissionNotice from "../lib/ui/components/PermissionNotice.svelte";
   import RepairStatus from "../lib/ui/components/RepairStatus.svelte";
   import type { IconName } from "../lib/ui/icons.ts";
   import { allowedInSafariTab, unsupportedReason } from "../lib/platform/requirements.ts";
@@ -235,11 +236,9 @@
     const worker = navigator.serviceWorker;
     // SvelteKit の自動登録は使わない（機能の検査の前に登録されるため）。検査を通ったあとだけ登録する。
     // SvelteKit の自動登録と同じ時機（load のあと）に揃える。
-    const register = (): void => {
-      void worker.register("/service-worker.js", { type: "module" }).catch(() => {});
-    };
-    if (document.readyState === "complete") register();
-    else window.addEventListener("load", register, { once: true });
+    const updates = workerUpdates(worker);
+    if (document.readyState === "complete") void updates.register();
+    else window.addEventListener("load", updates.register, { once: true });
     const db = new Connection();
     // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
     const recordHolder = startWriteMarks(db, "page", pageDocument);
@@ -267,8 +266,8 @@
     if (jobProtocol === 2 || RIME_NOTIFICATION_PROBE) worker.startMessages?.();
     const clean = (): void => {
       if (document.visibilityState === "visible") {
-        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW
-        worker?.controller?.postMessage(CLEANUP_NOTIFICATIONS);
+        // t521: 入れ替わる途中の古い SW は起こさない。入れ替わったあとの controllerchange で、新しい SW に頼む。
+        void updates.tell(CLEANUP_NOTIFICATIONS);
         if (diagnostics !== undefined) void recordAppState(diagnostics);
       }
     };
@@ -280,7 +279,8 @@
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
-      window.removeEventListener("load", register);
+      window.removeEventListener("load", updates.register);
+      updates.stop();
       stop();
       stopLanding();
       stopApprovalDiagnostics();
@@ -309,31 +309,7 @@
       {#if app.phase === "ready" && app.list?.repair_target_count !== undefined && page.url.pathname !== "/devices"}
         <RepairStatus count={app.list.repair_target_count} mode="banner" />
       {/if}
-      {#if app.phase === "ready" && app.permissionDiagnostic}
-        {@const diagnostic = app.permissionDiagnostic}
-        <section class="notice">
-          <p role="alert">{app.permissionFailure}</p>
-          <button type="button" onclick={() => void app.refreshDevices().catch(() => {})}>
-            もう一度確認する
-          </button>
-          <details>
-            <summary>診断</summary>
-            <p>{diagnostic.origin} · API {diagnostic.protocol} · {diagnostic.reason}</p>
-            <p>{new Date(diagnostic.at).toLocaleString("ja-JP")}</p>
-            {#if diagnostic.verifiedHead}
-              <p>別の端末で追加や復旧を試す場合は、次の照合情報を使います。</p>
-              <textarea
-                readonly
-                rows="3"
-                aria-label="照合情報"
-                value={formatLogBasis({
-                  accountId: diagnostic.accountId,
-                  head: diagnostic.verifiedHead,
-                })}></textarea>
-            {/if}
-          </details>
-        </section>
-      {/if}
+      <PermissionNotice />
       {#if approvalBanner !== undefined && onTab}
         <a
           class="banner"

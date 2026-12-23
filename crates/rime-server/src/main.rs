@@ -16,7 +16,10 @@ use rime_server::{
   store::{Clock as _, LegacyJobsPending, Store, SystemClock},
 };
 use serde::Deserialize;
-use tokio::task::JoinHandle;
+use tokio::{
+  signal::unix::{SignalKind, signal},
+  task::JoinHandle,
+};
 use tracing_subscriber::EnvFilter;
 
 const KIT_ORIGIN_ENV: &str = "RIME_KIT_ORIGIN";
@@ -306,9 +309,17 @@ fn load_config() -> anyhow::Result<FileConfig> {
     .with_context(|| format!("invalid relay configuration in {}", path.display()))
 }
 
+/// Waits for SIGINT, or for SIGTERM, which service managers send.
 async fn shutdown_signal() {
-  if let Err(error) = tokio::signal::ctrl_c().await {
-    tracing::error!(%error, "failed to listen for ctrl-c");
+  let result = match signal(SignalKind::terminate()) {
+    Ok(mut terminate) => tokio::select! {
+      result = tokio::signal::ctrl_c() => result,
+      _ = terminate.recv() => Ok(()),
+    },
+    Err(error) => Err(error),
+  };
+  if let Err(error) = result {
+    tracing::error!(%error, "failed to listen for a stop signal");
   }
 }
 

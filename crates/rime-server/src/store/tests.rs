@@ -314,7 +314,8 @@ fn crash_worker() {
       .block_on(crash_transfer_via_http(root));
     panic!("transfer returned before reaching checkpoint {stage}");
   }
-  let protocol = if stage == "job_binding_intent_committed" {
+  let log = argument.as_deref() == Some("log");
+  let protocol = if log || stage == "job_binding_intent_committed" {
     JobProtocol::Shared
   } else {
     JobProtocol::Legacy
@@ -344,10 +345,12 @@ fn crash_worker() {
   } else if stage == "job_claim_local_committed" {
     jobs::crash_in_claim(&mut db);
   } else if stage == "job_t1" {
-    let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
-    jobs::crash_after_job_t1(&mut db, id);
+    jobs::crash_after_job_t1(&mut db);
   } else if stage.contains("nonce") {
-    let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
+    let id = db
+      .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
+      .unwrap();
+    db.backup(&root.join("backup.db"), NOW).unwrap();
     db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
       .unwrap();
   } else if stage == "tombstone_committed" {
@@ -356,6 +359,11 @@ fn crash_worker() {
       device: DEVICE,
       pair: None,
       at: NOW,
+    })
+    .unwrap();
+  } else if log {
+    db.tracked(&[update(TARGET, CounterKind::LogHead, 1, b"head")], |_| {
+      Ok(())
     })
     .unwrap();
   } else if let Some(argument) = argument {
@@ -676,6 +684,58 @@ fn reconcile_intent_at_each_commit_boundary() {
 }
 
 #[test]
+fn an_interrupted_permission_log_write_is_settled_unless_a_restore_could_have_undone_it() {
+  let log = Scope {
+    subject: TARGET,
+    kind: CounterKind::LogHead,
+  };
+  let open = |files: &Files| {
+    Database::open_with_job_protocol(
+      &files.directory(),
+      &files.key(),
+      JobProtocol::Shared,
+      300,
+      &FixedClock,
+    )
+    .unwrap()
+  };
+  for (stage, committed) in [
+    ("intent_committed", false),
+    ("before_main_commit", false),
+    ("main_committed", true),
+  ] {
+    let files = Files::new();
+    open(&files).backup(&files.backup(), NOW).unwrap();
+    files.crash(stage, Some("log"));
+    let db = open(&files);
+    assert!(!db.scopes_closed(&[log]).unwrap());
+    assert_eq!(count(&db.local, "intent"), 0);
+    assert_eq!(count(&db.local, "shared_log_intents"), 0);
+    assert_eq!(sequence(&db.main).unwrap(), i64::from(committed));
+  }
+
+  let files = Files::new();
+  open(&files).backup(&files.backup(), NOW).unwrap();
+  files.restore();
+  assert!(open(&files).confirm_restore(NOW).unwrap());
+  files.crash("intent_committed", Some("log"));
+  // This intent carries the mark of the restore before it, so it is settled.
+  let db = open(&files);
+  assert_eq!(count(&db.local, "intent"), 0);
+  assert_eq!(count(&db.local, "intent_restore_marks"), 0);
+  drop(db);
+  files.crash("intent_committed", Some("log"));
+  // Without the mark it may be older than the restore.
+  Connection::open(files.directory().join("local.db"))
+    .unwrap()
+    .execute("DELETE FROM intent_restore_marks", [])
+    .unwrap();
+  let db = open(&files);
+  assert_eq!(count(&db.local, "intent"), 1);
+  assert!(db.scopes_closed(&[log]).unwrap());
+}
+
+#[test]
 fn confirmed_rollback_removes_intent() {
   let files = Files::new();
   let mut db = files.open();
@@ -956,19 +1016,12 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
     "nonce_main_committed",
   ] {
     let files = Files::new();
-    let mut db = files.open();
-    let id = db
-      .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
-      .unwrap();
-    db.backup(&files.backup(), NOW).unwrap();
-    drop(db);
-    let encoded = Hex32::from_bytes(&id);
-    files.crash(stage, Some(encoded.as_str()));
+    files.crash(stage, None);
     let local = Connection::open(files.directory().join("local.db")).unwrap();
     let main = Connection::open(files.directory().join("main.db")).unwrap();
-    let consumed = main
-      .query_row("SELECT consumed FROM nonce_refs", [], |row| {
-        row.get::<_, bool>(0)
+    let (id, consumed): (Id, bool) = main
+      .query_row("SELECT nonce_id, consumed FROM nonce_refs", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
       })
       .unwrap();
     assert_eq!(consumed, stage == "nonce_main_committed");
@@ -1309,13 +1362,12 @@ async fn rotation_resumes_with_readable_old_backup_and_retires_after_overlap() {
 }
 
 #[test]
-fn key_rotation_rewraps_a_nonce_preserved_across_clean_shutdown() {
+fn key_rotation_rewraps_an_unused_nonce() {
   let files = Files::new();
-  let id = files
-    .open()
+  let mut db = files.open();
+  let id = db
     .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
     .unwrap();
-  let mut db = files.open();
   db.rotate_keys(&FixedClock).unwrap();
   let envelope: Vec<u8> = db
     .local

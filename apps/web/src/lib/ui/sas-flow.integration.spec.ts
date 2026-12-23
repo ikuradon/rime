@@ -18,6 +18,7 @@ import { freshFactory, tab } from "../storage/test-support.ts";
 import type { Account } from "./account-flow.ts";
 import { addDevice, pollJoining, startJoining } from "./device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
+import { shownSid } from "./sas-integration/integration-support.ts";
 import { Registration } from "./registration-flow.ts";
 import type { Runtime } from "./runtime.ts";
 import { joinSas, offerSas, type SasControls, type SasUi } from "./sas-flow.ts";
@@ -45,7 +46,7 @@ function comparison() {
       controls = value;
     },
     onView(view) {
-      if (view.phase === "waiting") code.resolve(view.sid);
+      if (view.code !== undefined) code.resolve(shownSid(view.code));
       if (view.phase === "comparing") ready.resolve(view);
     },
     sleep: (_ms, signal) => sleep(100, signal),

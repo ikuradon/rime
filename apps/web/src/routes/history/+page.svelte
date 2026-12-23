@@ -30,8 +30,10 @@
   let checked = $state.raw<CheckedHistory>();
   let checking = $state(false);
   let limit = HISTORY_PAGE;
-  // oxlint-disable-next-line svelte/prefer-svelte-reactivity -- a cache of final answers, never shown itself
-  const settled = new Map<string, JobOutcome>();
+  // 確かめている間に画面へ戻った。二つ目の確かめは始めず、終わってから一度だけ読み直す。
+  let returned = false;
+  // oxlint-disable-next-line svelte/prefer-svelte-reactivity -- a cache of the server's answers, never shown itself
+  const answers = new Map<string, JobOutcome>();
   let feed = $state.raw<AuditFeed>();
   let feedFailure = $state("");
   let feedDone = $state(false);
@@ -88,10 +90,16 @@
     if (account === undefined || shared === undefined) return;
     checking = true;
     try {
-      const result = await checkHistory(account, shared, limit, settled);
+      const result = await checkHistory(account, shared, limit, answers, (sign) => {
+        if (generation === signGeneration) checked = { unknown: 0, rest: 0, ...checked, sign };
+      });
       if (generation === signGeneration) checked = result;
     } finally {
       if (generation === signGeneration) checking = false;
+      if (returned) {
+        returned = false;
+        retrySign();
+      }
     }
   }
 
@@ -120,7 +128,9 @@
 
   // 開いたままの間に、裏や別の端末で処理した要求も出す。
   function wake(): void {
-    if (document.visibilityState === "visible") retrySign();
+    if (document.visibilityState !== "visible") return;
+    if (checking) returned = true;
+    else retrySign();
   }
 
   $effect(() => {
@@ -207,7 +217,12 @@
             </p>
           </section>
         {:else}
-          <SignHistory view={checked?.sign ?? loaded.sign} {now} {checking} />
+          <SignHistory
+            view={checked?.sign ?? loaded.sign}
+            {now}
+            {checking}
+            incomplete={checked !== undefined && checked.unknown + checked.rest > 0}
+          />
           {#if checked !== undefined && checked.unknown > 0}
             <p class="notice" role="status">
               結果を確かめられない要求が {checked.unknown} 件あります。成功には数えず、一覧にも出していません。
@@ -217,7 +232,7 @@
                 type="button"
                 class="secondary"
                 onclick={() => void checkSign()}
-                disabled={checking}
+                disabled={checking || signBusy}
               >
                 もう一度確かめる
               </button>
@@ -225,7 +240,12 @@
           {/if}
           {#if checked !== undefined && checked.rest > 0}
             <div class="actions">
-              <button type="button" class="secondary" onclick={readOlder} disabled={checking}>
+              <button
+                type="button"
+                class="secondary"
+                onclick={readOlder}
+                disabled={checking || signBusy}
+              >
                 さらに前の要求を読む（残り {checked.rest} 件）
               </button>
             </div>

@@ -13,7 +13,9 @@ import {
 } from "./real-entry.ts";
 
 export const TITLE = "端末を追加";
-export const SID = "ef".repeat(16);
+/** 照合コードの例（作った例）と、それが指す sid。 */
+export const CODE = "31415926";
+export const SID = "24fed5b38c0a0f0abb95a06382ef525c";
 
 /** 段階ごとの理由の一行（2.3）。 */
 export const REASON_BEFORE = "照合中は、下に引いても外を押しても閉じません。";
@@ -83,9 +85,9 @@ export async function openAdd(page: Page): Promise<Locator> {
 }
 
 /** 照合コードを入れて「絵文字で照合する」（作り物は P0 で止まる）。 */
-export async function begin(page: Page, sid = SID): Promise<Locator> {
+export async function begin(page: Page, code = CODE): Promise<Locator> {
   const sheet = addSheet(page);
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill(sid.toUpperCase());
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill(code);
   await sheet.getByRole("button", { name: "絵文字で照合する" }).click();
   await expect.poll(() => sasPoint(page)).toBe("P0");
   return sheet;

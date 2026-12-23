@@ -92,8 +92,8 @@ for (const [label, button] of [
 
 // 実機の確認（2026-12-06、iPhone）: 「絵文字で照合する」がキーボードの下に隠れ、スクロールしないと届かなかった。
 // キーボードが出た状態（visualViewport の差し替え）で、枠とボタンが、スクロールの操作なしに見える領域に入る。
-for (const scale of ["100%", "200%", "312%"]) {
-  test(`照合コードの欄: キーボードが出ても、スクロールなしで「絵文字で照合する」に届く（文字 ${scale}）`, async ({
+for (const scale of ["100%", "200%", "312%"] as const) {
+  test(`照合コードの枠: キーボードが出ても、スクロールなしで「絵文字で照合する」に届く（文字 ${scale}）`, async ({
     page,
   }, info) => {
     await useHarnessApp(page, { phase: "ready", devices: true });

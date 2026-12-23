@@ -416,7 +416,12 @@ export function harnessDeviceEnv(
   ): Promise<BrowserOffer> {
     return new Promise((resolve, reject) => {
       let at: SasPoint = "P0";
-      let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
+      let view: SasView = {
+        phase: "waiting",
+        code: undefined,
+        emoji: undefined,
+        reason: undefined,
+      };
       let ended = false;
       let unlock: (() => void) | undefined;
       let checks = 0;
@@ -609,7 +614,12 @@ export function harnessDeviceEnv(
       remember(signal);
       if (config.sas === "staged") return stagedSas(sid, name, ui, signal);
       return new Promise((resolve, reject) => {
-        let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
+        let view: SasView = {
+          phase: "waiting",
+          code: undefined,
+          emoji: undefined,
+          reason: undefined,
+        };
         let ended = false;
         const show = (next: SasView): void => {
           view = next;

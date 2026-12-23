@@ -364,7 +364,7 @@ async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immedi
   .await;
   let deadline = LeaseProbe::start(&files, &store, &app, &k2, true).await;
   // Seed a pending kit with a live lease, as could exist before lease
-  // closure at the start of grace. This isolates the deadline path.
+  // closure at the start of grace.
   sql(&files)
     .execute(
       "UPDATE devices SET state = 'revocation_pending', revocation_at = ?1 WHERE device_key = ?2",
@@ -395,7 +395,8 @@ async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immedi
       .await
       .unwrap()
   );
-  deadline.assert_requeued(&files, NOW + GRACE);
+  // The start already gave up the lease, and the job is due at once.
+  deadline.assert_requeued(&files, 0);
   timer.abort();
 }
 

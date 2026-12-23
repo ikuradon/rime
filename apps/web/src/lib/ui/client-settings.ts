@@ -27,6 +27,11 @@ export interface ClientSettings {
     fixedHead?: SyncHead;
     beforeSession(client: string): Promise<void>;
     logout(op: PendingLogout): void;
+    /**
+     * このアプリの、結果の出た新しい接続を片付ける（確定か取り消しを書く）。利用者の操作ではなく、アプリの次の依頼がするのと
+     * 同じことなので、写しは作らず、区間の外のログに書く。区間のログは、確定と取り消しを今も通さない。
+     */
+    settleConnections(): Promise<void>;
   };
 }
 

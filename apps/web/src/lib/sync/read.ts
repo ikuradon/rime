@@ -350,6 +350,7 @@ function openOrdinary(
         record.header.created_at,
         record.header.author_key,
         version,
+        record.header.rules_id,
       );
       if (version === 3) verifyPolicySigner(state, signerKey);
       if (plain.kind === "confirm") {

@@ -33,7 +33,7 @@ async function sendAndClose(page: Page, kind: "needs_input" | "checking"): Promi
   await expect(sheet).toBeVisible();
   await sheet.getByLabel("nostrconnect://").fill(code);
   await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-  await sheet.getByRole("button", { name: /^つなぐ（最小）/u }).click();
+  await sheet.getByRole("button", { name: /^つなぐ（基本）/u }).click();
   await finishConnect(page, kind);
   // シートの中（照会している間）は、今の文のまま。
   await expect(sheet.getByText(kind === "needs_input" ? NEEDS_INPUT : CHECKING)).toBeVisible();
@@ -102,7 +102,7 @@ test("差し戻し 3: 完了を出した後の照会が busy のまま閉じて�
   const sheet = connectSheet(page);
   await sheet.getByLabel("nostrconnect://").fill(code);
   await sheet.getByRole("button", { name: "内容を確かめる" }).click();
-  await sheet.getByRole("button", { name: /^つなぐ（最小）/u }).click();
+  await sheet.getByRole("button", { name: /^つなぐ（基本）/u }).click();
   await finishConnect(page, "completed");
   await expect(
     sheet.getByText("接続の応答を確認しました。クライアントの画面で確かめてください。"),

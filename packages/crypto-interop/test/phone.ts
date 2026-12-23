@@ -1,0 +1,166 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- one phone and one app against one real server
+/* A phone's Service Worker with its push subscription, and an app connected to it, against the real server. */
+import { setTimeout as delay } from "node:timers/promises";
+import { BunkerSigner, parseBunkerInput } from "nostr-tools/nip46";
+import { generateSecretKey } from "nostr-tools/pure";
+
+import { devices } from "../../../apps/web/src/lib/account/index.ts";
+import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
+import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
+import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
+import { fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
+import {
+  dispose,
+  owner,
+  rotate,
+  rotationVersion,
+} from "../../../apps/web/src/lib/sync/integration-support.ts";
+import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
+import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
+import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
+import { parsePushMessage } from "../../../apps/web/src/lib/worker/payload.ts";
+import { SharedMailbox } from "../../../apps/web/src/lib/worker/shared-mailbox.ts";
+import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts";
+import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
+import type { launchSignerFixture } from "./signer-fixture.ts";
+
+type Fixture = Awaited<ReturnType<typeof launchSignerFixture>>;
+
+interface Hooks {
+  /** How long the app waits for one answer. */
+  timeout: number;
+  /** The user was asked about a request with this method and presses 「今回だけ許可」 right after this returns. */
+  pressing: (method: string) => void;
+  /** Sees every request of the worker before it is sent. */
+  transport?: typeof fetch;
+  /** The app moves to this relay after it connected. By default it stays on the relay of the server. */
+  relay?: string;
+}
+
+/** The caller has made the fixture's CA trusted and `navigator.locks` available. */
+export async function connectPhone(fixture: Fixture, hooks: Hooks) {
+  const { server } = fixture;
+  const device = await owner(server, 0);
+  await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+  const keys = await devices(server.signed(device.key));
+  const account = {
+    accountId: device.account,
+    userKey: keys.user_key,
+    signerKey: keys.signer_key,
+    db: device.db,
+    relayCandidates: () => (hooks.relay === undefined ? [] : [hooks.relay]),
+  };
+  const identity = { key: device.key.publicKey, account: device.account };
+  const worker = new SharedWorker({
+    db: device.db,
+    origin: server.publicOrigin,
+    locks: new SharedLocks(),
+    notifier: new NotificationCleanup(
+      { getNotifications: () => Promise.resolve([]), showNotification: () => Promise.resolve() },
+      memoryCaches(),
+      server.publicOrigin,
+    ),
+    syncClock: () => Promise.resolve(true),
+    changed: () => Promise.resolve(),
+    open: async (signal, releaseSignal, release, writer) => {
+      const current = await observeCurrentDevice(device.db, server.publicOrigin, identity, signal);
+      if (
+        current === undefined ||
+        (writer !== undefined && !(await fenceJob(device.db, writer, current, signal)))
+      )
+        return null;
+      const held = writer === undefined ? {} : { jobWriter: writer };
+      const api = server.signed(
+        device.key,
+        gatedFetch(signal, releaseSignal, hooks.transport ?? fetch, release),
+      );
+      const log = openPermissionLog({
+        wasm: await wasmForSync(),
+        api,
+        db: device.db,
+        accountId: device.account,
+        signerKey: account.signerKey,
+        key: device.key,
+        anchor: device.anchor,
+        signal,
+        current,
+        ...held,
+      });
+      const signer = new Signer({ ...account, api, wasm: fixture.wasm, log, ...held });
+      return {
+        account: device.account,
+        device: device.key.publicKey,
+        jobs: new Jobs(api),
+        log,
+        current,
+        ...(writer === undefined ? {} : { writer }),
+        run: (outcome) => signer.handleShared(outcome),
+        close() {},
+      };
+    },
+  });
+
+  const mailbox = new SharedMailbox(device.db);
+  const decided = new Set<string>();
+  const disconnect = await fixture.push.subscribe(server.signed(device.key), async (value) => {
+    const push = parsePushMessage(value);
+    if (push?.type !== "job") return;
+    await worker.push(push);
+    const row = await mailbox.read({
+      account: device.account,
+      device: device.key.publicKey,
+      job: push.job_id,
+    });
+    if (row === undefined || decided.has(`${push.job_id}:${row.fence}`)) return;
+    decided.add(`${push.job_id}:${row.fence}`);
+    hooks.pressing(row.display.method);
+    // The page hands the saved choice to the worker once and is closed.
+    if (await mailbox.submit(row, { action: "once" }, server.signed().now()))
+      await worker.resume(device.account, push.job_id);
+  });
+  // The real server refreshes its local signer watch on its one-second tick.
+  await delay(1100);
+
+  const current = await observeCurrentDevice(device.db, server.publicOrigin, identity);
+  const page = new Signer({
+    ...account,
+    api: server.signed(device.key),
+    wasm: fixture.wasm,
+    log: device.log,
+    ...(current === undefined ? {} : { current }),
+  });
+  const pointer = await parseBunkerInput(await page.createBunkerUri(expandTemplate("broad", null)));
+  if (pointer === null) throw new Error("Unreadable bunker URI");
+  const app = BunkerSigner.fromBunker(generateSecretKey(), pointer, { timeout: hooks.timeout });
+  await app.connect();
+  if (hooks.relay !== undefined && !(await app.switchRelays()))
+    throw new Error("The app could not move to its relay");
+  return {
+    app,
+    device,
+    async close(): Promise<void> {
+      await app.close();
+      await disconnect();
+      dispose(device);
+    },
+  };
+}
+
+/** The worker's notification journal lives in the Cache API, which Node does not have. */
+function memoryCaches(): ConstructorParameters<typeof NotificationCleanup>[1] {
+  const journal = new Map<string, Response>();
+  return {
+    has: () => Promise.resolve(journal.size > 0),
+    open: () =>
+      Promise.resolve({
+        keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+        match: (url) => Promise.resolve(journal.get(url)?.clone()),
+        put: (url, response) => {
+          journal.set(url, response.clone());
+          return Promise.resolve();
+        },
+        delete: (url) => Promise.resolve(journal.delete(url)),
+      }),
+  };
+}

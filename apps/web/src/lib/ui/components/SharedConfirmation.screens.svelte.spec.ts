@@ -116,31 +116,31 @@ const button = async (name: string | RegExp) => {
 
 // ───── 接続（テンプレートのカード） ─────
 
-test("connect: three template cards from the real definitions, minimal preselected, choose then connect", async () => {
+test("connect: three template cards from the real definitions, basic preselected, minimal still selectable", async () => {
   const mailbox = await setup(connect());
   const title = await screen.findByText("アプリがつなぐことを求めています");
   expect(title.tagName).toBe("H1");
   const radios = screen.getAllByRole<HTMLInputElement>("radio");
   expect(radios.map((radio) => radio.value)).toEqual(["minimal", "basic", "broad"]);
-  expect(radios.map((radio) => radio.checked)).toEqual([true, false, false]);
+  expect(radios.map((radio) => radio.checked)).toEqual([false, true, false]);
   // 各カードの「追加する自動署名」は、署名器が付与する kind（テンプレートの定義）と同じ。
   const grants = [...document.querySelectorAll(".choice .grants")].map((node) => node.textContent);
   expect(grants[0]).toBe("追加する自動署名: なし");
   expect(grants[1]).toContain("kind 1、6、7、16、1111");
   expect(grants[2]).toContain("kind 1、6、7、16、20、21、22、1063、1111、30023");
   expect(screen.getByText("おすすめ")).toBeTruthy();
-  // 選ぶまで、押すボタンは最小。
-  expect(await button(/^つなぐ（最小）/u)).toBeTruthy();
+  // 選ばなくても、押すボタンが、確認なしで署名する種類を言う。
+  expect((await button(/^つなぐ（基本）/u)).textContent).toContain("kind 1、6、7、16、1111");
   const user = userEvent.setup();
-  await user.click(screen.getByRole("radio", { name: /^基本/u }));
-  const connectButton = await button(/^つなぐ（基本）/u);
-  expect(connectButton.textContent).toContain("kind 1、6、7、16、1111");
-  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  await user.click(screen.getByRole("radio", { name: /^最小/u }));
+  const connectButton = await button(/^つなぐ（最小）/u);
+  expect(connectButton.textContent).toContain("追加する自動署名: なし");
+  expect(screen.queryByRole("button", { name: /^つなぐ（基本）/u })).toBeNull();
   await user.click(connectButton);
   await vi.waitFor(async () => {
     const row = await mailbox.read(ids);
     expect(row?.phase).toBe("submitted");
-    expect(row?.selection).toEqual({ action: "once", template: "basic" });
+    expect(row?.selection).toEqual({ action: "once", template: "minimal" });
   });
   expect(mocks.wake).toHaveBeenCalledTimes(1);
 });
@@ -155,12 +155,13 @@ test("connect: the cards follow what the app asked for, and the unverified clien
   // カード全体の文面が、実際の付与（expandTemplate）と一致する。静的な例示（リポスト・画像など）は出さない。
   const cardText = [...document.querySelectorAll(".choice")].map((node) => node.textContent);
   expect(cardText.join("\n")).not.toMatch(/リポスト|コメント|画像|動画|ファイル情報|長文/u);
-  expect(cardText[1]).toContain(
-    "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
-  );
+  expect(cardText[1]).toContain("申告された操作のうち、次の種類は、確認なしで署名します。");
   // 求めた操作（自己申告）と、初回確認の暗号メソッド
   expect(screen.getByText("署名 kind 1、7")).toBeTruthy();
   expect(screen.getByText("復号する（NIP-44）（初回確認）")).toBeTruthy();
+  // DM を読む申告は、選ぶ場所への案内だけ。ここには選ぶ欄を出さない。
+  expect(screen.getByTestId("dm-claim").textContent).toContain("ここでは許可しません");
+  expect(screen.queryByRole("switch")).toBeNull();
   // 未検証の名前・サイト・鍵（5.5）
   expect(screen.getByText("未検証のアプリ")).toBeTruthy();
   // 共有の確認の行（表示 v2）には名前・サイトが入らない。鍵だけを出し、名前は作らない。
@@ -193,12 +194,12 @@ const picked = () =>
 test("the chosen card is named in words, not only by colour (bug 2)", async () => {
   await setup(connect());
   await screen.findByText("アプリがつなぐことを求めています");
-  expect(picked()).toEqual([true, false, false]);
-  await userEvent.setup().click(screen.getByRole("radio", { name: /^基本/u }));
   expect(picked()).toEqual([false, true, false]);
+  await userEvent.setup().click(screen.getByRole("radio", { name: /^最小/u }));
+  expect(picked()).toEqual([true, false, false]);
   // 文字の「選択中」は読み上げに重ねない（ラジオの checked が状態を伝える）。
   expect(document.querySelector(".picked")?.getAttribute("aria-hidden")).toBe("true");
-  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^基本/u }).checked).toBe(true);
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^最小/u }).checked).toBe(true);
 });
 
 // ───── 署名の初めての種類 ─────
@@ -279,6 +280,18 @@ test("encrypting data addressed to me needs no strong warning", async () => {
   expect(screen.queryByRole("group", { name: /強めの警告|慎重/u })).toBeNull();
   expect(screen.queryByRole("checkbox")).toBeNull();
 });
+
+test.each([
+  ["other", 1],
+  ["self", 0],
+] as const)(
+  "t508: the way to DM reading is offered for another person's message only (%s)",
+  async (recipient, hints) => {
+    await setup(crypto("nip44_decrypt", recipient));
+    await button("今回だけ");
+    expect(screen.queryAllByTestId("dm-hint")).toHaveLength(hints);
+  },
+);
 
 // ───── 常に確認する種類 ─────
 

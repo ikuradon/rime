@@ -1,9 +1,9 @@
-/* oxlint-disable eslint/max-lines-per-function, import/max-dependencies -- The test walks both devices through their real account, relay and enrollment flows. */
-// oxlint-disable vitest/no-conditional-in-test -- The modes share one enrollment flow with different input fixtures.
+/* oxlint-disable eslint/max-lines-per-function, import/max-dependencies, vitest/no-conditional-in-test -- The test walks both devices through their real account, relay and enrollment flows. */
+import { readFileSync } from "node:fs";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer } from "../account/integration-support.ts";
-import type { AccountWasm, DeviceKey, SasAttempt, SasMessage } from "../account/wasm.ts";
-import { deriveSasSid, normalizeSasCode } from "../pairing/sas-code.ts";
+import { checkSasOrigin, type RecipientStart } from "../pairing/sas-start.ts";
+import { rawGet } from "../storage/test-support.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
 import { offerSas, type SasControls } from "./sas-flow.ts";
 import {
@@ -12,61 +12,47 @@ import {
   observed,
   receiver,
   records,
+  shownSid,
 } from "./sas-integration/integration-support.ts";
+import type { AppWasm } from "./runtime.ts";
 import { sleep } from "./time.ts";
-
-type RecipientFixture = AccountWasm["SasAttempt"] & {
-  startRecipient(key: DeviceKey, origin: string, sid: string): [SasAttempt, SasMessage];
-};
+import { initSyncWasm } from "../sync/signed-record-support.ts";
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-test.skipIf(!available).each(["numeric", "legacy"] as const)(
-  "SAS-C %s entry reaches real WASM comparison and saves both pairs",
-  async (mode) => {
+test.skipIf(!available)(
+  "the eight digits D2 shows reach real WASM comparison and save both pairs",
+  async () => {
     stubStorage();
     const relay = await launchDeviceServer(2);
     const network = observed(relay);
     const owner = await registerOwner(relay, 0, await browser(relay, network.transport));
     const rt = await browser(relay);
     const controller = new AbortController();
-    const testCode = "01234567";
-    const matchingSid = required(deriveSasSid(testCode), "derived sid");
     await expect(
-      offerSas(owner, matchingSid, "C2", { onView: () => {}, onControls: () => {} }),
+      offerSas(owner, shownSid("01234567"), "C2", { onView: () => {}, onControls: () => {} }),
     ).rejects.toMatchObject({ reason: "missing", slotReturned: true });
     expect(await records(owner.rt)).toBe(0);
-    if (mode === "numeric") {
-      // Use the existing WASM entry point with a test SID. The shipped D2 still generates hex.
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The generated module exposes this existing WASM method to the test.
-      const wasm = rt.wasm.SasAttempt as RecipientFixture;
-      vi.spyOn(wasm, "startRecipientRecorded").mockImplementation(async (key, origin, record) => {
-        await record(matchingSid);
-        return wasm.startRecipient(key, origin, matchingSid);
-      });
-    }
     const d2 = receiver(rt);
     try {
-      const published = await d2.code;
-      const input = normalizeSasCode(
-        mode === "numeric" ? "０１２３−４５６７" : published.toUpperCase(),
-      );
-      const sid =
-        input.kind === "code"
-          ? deriveSasSid(input.digits)
-          : input.kind === "legacy"
-            ? input.sid
-            : null;
-      expect(sid).toBe(published);
+      const shown = await d2.digits;
+      expect(shown).toMatch(/^[0-9]{8}$/u);
+      const sid = shownSid(`${shown.slice(0, 4)}−${shown.slice(4)}`);
+      // D2's own records hold the sid only.
+      expect(await records(rt)).toBe(1);
+      expect(await rawGet(rt.db, "meta", `sas:${rt.origin}:sid:${sid}`)).toMatchObject({
+        role: "d2",
+        sid,
+      });
       const comparing = Promise.withResolvers<void>();
       const controls = Promise.withResolvers<SasControls>();
       network.sent.length = 0;
       const offer = offerSas(
         owner,
-        required(sid, "input sid"),
+        sid,
         "C2",
         {
           onView(view) {
@@ -108,3 +94,56 @@ test.skipIf(!available).each(["numeric", "legacy"] as const)(
   },
   40_000,
 );
+
+/** Origins at the edges of both checks: core's own fixtures, and the ones the Web check names. */
+function originsToCompare(): string[] {
+  const path = new URL(
+    "../../../../../crates/rime-core/tests/fixtures/sas-v1.json",
+    import.meta.url,
+  );
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- core's checked-in fixture
+  const fixture = JSON.parse(readFileSync(path, "utf8")) as Record<
+    "browserOrigins" | "rejectedOrigins",
+    string[]
+  >;
+  return [
+    ...fixture.browserOrigins,
+    ...fixture.rejectedOrigins,
+    "https://rime.example",
+    "https://rime.example:8443",
+    "https://192.0.2.1",
+    "https://255.255.255.255:1",
+    "https://1a.example",
+    "https://a--b.example",
+    `https://${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(61)}`,
+  ];
+}
+
+function acceptedByWeb(origin: string): boolean {
+  try {
+    checkSasOrigin(origin);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Core checks the origin only after D2 has recorded a start, so a stricter core would waste the start.
+test.skipIf(!available)("core accepts every origin that the Web check accepts", async () => {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- one wasm module, several views
+  const wasm = (await initSyncWasm()) as unknown as AppWasm;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wasm-pack generated export
+  const sas = wasm.SasAttempt as RecipientStart;
+  const key = wasm.DeviceKey.generate();
+  const accepted = originsToCompare().filter((origin) => acceptedByWeb(origin));
+  expect(accepted.length).toBeGreaterThan(8);
+  try {
+    for (const origin of accepted) {
+      const [attempt, commit2] = sas.startRecipient(key, origin, shownSid("01234567"));
+      attempt.free();
+      commit2.free();
+    }
+  } finally {
+    key.free();
+  }
+});

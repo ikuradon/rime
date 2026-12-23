@@ -22,14 +22,13 @@
   import {
     addedAfter,
     hasKit,
-    LIST_READ_MS,
-    LIST_STALE_MS,
     liveOthers,
     pendingBefore,
     revokedAfter,
     sameDevices,
   } from "../recovery-steps.ts";
-  import { storageWatchdog, within } from "../storage-stall.ts";
+  import { LIST_OLD, LIST_READING, ListReading } from "../list-reading.svelte.ts";
+  import { storageWatchdog } from "../storage-stall.ts";
   import { afterStartup } from "../sheet/availability.ts";
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
@@ -40,36 +39,28 @@
   const LIST_UNREAD =
     "端末の一覧を読めませんでした。失くした端末が今も有効かどうかは、確かめられていません。";
 
-  const LIST_READING = "端末の一覧を読み直しています…";
-
   /** 保存が応答しない。書き込みは後から済むこともあるので、保存していないとは言わない。 */
   const ANSWER_STALLED =
     "この端末の保存が応答しません。答えを保存できたかは確認できていません。この画面では、このまま次へ進めます。保存できていなければ、次に開いたときにもう一度たずねます。";
 
   /** 保存した答えの読み取り。失効と問いはこれを待たない（読めるまでは、まだ答えていないとみなす）。 */
-  let reading: Promise<RecoveryFollowup | undefined> | undefined;
+  let savedAnswer: Promise<RecoveryFollowup | undefined> | undefined;
   /** 答えた（保存してあるか、保存が応答しないまま、この画面だけで次へ進んだ）。 */
   let answered = $state(false);
   let failure = $state("");
   let changed = $state(false);
   let busy = $state(false);
-  let unread = $state(false);
-  /** 一覧を読み直している。待つ間も失効はできる（`busy` にしない）。 */
-  let refreshing = $state(false);
+  /** 一覧をいつ読めたか。読み直しを待つ間も失効はできる（`busy` にしない）。 */
+  const reading = new ListReading();
   /** 「失くした端末はない」を押して、一覧を待っている。失くした端末を選んだら取り下げる。 */
   let answering = $state(false);
-  /** 開いたときにあった一覧。前のページが読んだもので、いつのものか分からないので、読めたとはみなさない。 */
-  const inherited = app.list;
-  /** このページを開いてから、一覧を最後に読めた時刻。 */
-  let readAt = $state<number>();
-  let clock = $state(Date.now());
   const message = $state({ error: "", notice: "" });
   const life = new AbortController();
 
   const list = $derived(app.list);
   const self = $derived(app.account?.key.publicKey ?? "");
   const now = $derived.by(() => {
-    void clock;
+    void reading.clock;
     return app.account?.api.now() ?? 0;
   });
   const others = $derived(list === undefined ? [] : liveOthers(list, self, now));
@@ -78,7 +69,7 @@
   const some = $derived(
     revoked.length > 0 || others.some((device) => device.state === "revocation_pending"),
   );
-  const stale = $derived(unread || readAt === undefined || clock - readAt > LIST_STALE_MS);
+  const stale = $derived(reading.stale);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
 
@@ -106,43 +97,17 @@
 
   onMount(() => {
     void app.init();
-    if (inherited !== undefined) void reload();
-    const timer = setInterval(() => {
-      clock = Date.now();
-    }, 5000);
+    if (reading.inherited !== undefined) void reading.reload();
     return () => {
-      clearInterval(timer);
       life.abort();
     };
   });
-
-  // 一覧が新しくなるのは、読めたときだけ（`app.refresh`）。
-  $effect(() => {
-    if (list !== undefined && list !== inherited) untrack(markRead);
-  });
-
-  function markRead(): void {
-    readAt = Date.now();
-    clock = readAt;
-    unread = false;
-  }
-
-  /** 保存が応答しないと、この読み取りも終わらない。待つのをやめても、後から読めれば上の `$effect` が受け取る。 */
-  async function reload(): Promise<boolean> {
-    refreshing = true;
-    const reply = app.refresh().then((fresh) => fresh !== undefined);
-    const read = await within(reply, LIST_READ_MS, false);
-    refreshing = false;
-    if (read) markRead();
-    else unread = true;
-    return read;
-  }
 
   $effect(() => {
     const rt = app.phase === "ready" ? app.account?.rt : undefined;
     if (rt === undefined || life.signal.aborted) return;
     const saved = recoveryFollowup(rt.db, rt.origin);
-    reading = saved;
+    savedAnswer = saved;
     void untrack(async () => {
       try {
         if ((await saved)?.answered === true) answered = true;
@@ -176,7 +141,7 @@
 
   async function store(): Promise<boolean> {
     const db = app.account?.rt.db;
-    const followup = await reading;
+    const followup = await savedAnswer;
     // 保存した答えの読み取りを待つ間に離れたときも、保存しない。
     if (db === undefined || followup === undefined || life.signal.aborted) return false;
     return followup.answered || answerRecovery(db, followup);
@@ -210,7 +175,7 @@
     changed = false;
     failure = "";
     answering = true;
-    const read = await reload();
+    const read = await reading.reload();
     // ページを離れた後に届いた一覧は、利用者が見ていない。
     const kept = answering && sheets.sheet === null && !life.signal.aborted;
     answering = false;
@@ -282,21 +247,19 @@
     <!-- 送信の後に対象が一覧から外れてシートが閉じても、失敗の文を残す。 -->
     <p class="error" role="alert">{message.error}</p>
   {/if}
-  {#if refreshing && (stale || !answering)}
+  {#if reading.refreshing && (stale || !answering)}
     <p role="status">{LIST_READING}</p>
   {/if}
-  {#if stale && (unread || readAt !== undefined)}
+  {#if stale && (reading.unread || reading.readAt !== undefined)}
     <p class="warning" role="alert">
-      {unread
-        ? LIST_UNREAD
-        : "端末の一覧をしばらく読み直せていません。下の表示は、今の状態と違うことがあります。"}
+      {reading.unread ? LIST_UNREAD : LIST_OLD}
     </p>
     <div class="actions">
       <button
         type="button"
         class="secondary"
-        disabled={busy || refreshing}
-        onclick={() => void reload()}
+        disabled={busy || reading.refreshing}
+        onclick={() => void reading.reload()}
       >
         もう一度読む
       </button>
@@ -361,13 +324,13 @@
           <button
             type="button"
             class="secondary"
-            disabled={busy || refreshing}
+            disabled={busy || reading.refreshing}
             onclick={() => nothingLost()}
           >
             {some ? "ほかにはない" : "失くした端末はない（すべて手元にある）"}
           </button>
         </div>
-        {#if refreshing && answering}<p role="status">{LIST_READING}</p>{/if}
+        {#if reading.refreshing && answering}<p role="status">{LIST_READING}</p>{/if}
       {/if}
     </section>
   {:else if current === 2}

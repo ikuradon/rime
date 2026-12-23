@@ -7,27 +7,33 @@ import { deriveSasSid } from "../../pairing/sas-code.ts";
 
 afterEach(cleanup);
 
-test("passes the lower-case sid of an upper-case code with spaces; only the sid leaves the field", async () => {
+const LABEL = "照合コード（8 桁の数字）";
+
+test("the only field is the eight boxes: the old 32-character form does not go in", async () => {
   const onSubmit = vi.fn<(sid: string) => void>();
   render(SasCodeEntry, { disabled: false, onSubmit });
-  const code = screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）");
-  const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
-  expect(code.id).toBe("sas-code");
-  expect(code.getAttribute("autocapitalize")).toBe("off");
-  expect(submit.disabled).toBe(true);
+  const code = screen.getByRole<HTMLInputElement>("textbox", { name: LABEL });
+  expect(screen.getAllByRole("button")).toHaveLength(1);
   const user = userEvent.setup();
   await user.click(code);
-  await user.paste(`  ${"AB".repeat(16)}  `);
-  expect(submit.disabled).toBe(false);
-  await fireEvent.click(submit);
-  expect(onSubmit.mock.calls).toEqual([["ab".repeat(16)]]);
+  await user.paste("3f0a".repeat(8));
+  expect(
+    screen.getByText(
+      "数字だけを入力してください。追加する端末に 32 桁の英数字が出ているときは、その画面が古いので、開き直してください。",
+    ),
+  ).toBeDefined();
+  await user.paste("01234567".repeat(4));
+  expect(screen.getByText("8 桁より多い数字が貼り付けられました。")).toBeDefined();
+  expect(code.value).toBe("");
+  await fireEvent.submit(screen.getByRole("form", { name: "照合コード" }));
+  expect(onSubmit).not.toHaveBeenCalled();
 });
 
 test("disabled (busy, full, or a stopping attempt) refuses even a direct submit", async () => {
   const onSubmit = vi.fn<(sid: string) => void>();
   render(SasCodeEntry, { disabled: true, onSubmit });
-  const code = screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）");
-  await fireEvent.input(code, { target: { value: "cd".repeat(16) } });
+  const code = screen.getByLabelText<HTMLInputElement>(LABEL);
+  await fireEvent.input(code, { target: { value: "01234567" } });
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" }).disabled).toBe(
     true,
   );
@@ -52,7 +58,7 @@ test("F2: typing a ninth digit preserves the eight digits and the ability to sub
 test("F3: describes one field and announces each transition to eight digits", async () => {
   const onSubmit = vi.fn<(sid: string) => void>();
   render(SasCodeEntry, { disabled: false, onSubmit });
-  const code = screen.getByRole<HTMLInputElement>("textbox", { name: "照合コード（8 桁の数字）" });
+  const code = screen.getByRole<HTMLInputElement>("textbox", { name: LABEL });
   const user = userEvent.setup();
   expect(screen.getAllByRole("textbox")).toEqual([code]);
   expect(code.getAttribute("inputmode")).toBe("numeric");
@@ -84,10 +90,6 @@ test("F3: describes one field and announces each transition to eight digits", as
   expect(onSubmit).not.toHaveBeenCalled();
   await user.click(button);
   expect(onSubmit).toHaveBeenCalledExactlyOnceWith(deriveSasSid("01234568"));
-  await user.click(
-    screen.getByRole("button", { name: "32 桁の英数字のコードを入力する（古い形）" }),
-  );
-  expect(announcement.textContent).toBe("");
 });
 
 test("handles normalized clipboard and selection, preserves valid digits when rejecting a paste", async () => {
@@ -101,7 +103,9 @@ test("handles normalized clipboard and selection, preserves valid digits when re
   expect(input.selectionStart).toBe(8);
   input.setSelectionRange(2, 5);
   await user.paste("⑦");
-  expect(screen.getByText("数字だけを入力してください。").getAttribute("aria-live")).toBe("polite");
+  expect(screen.getByText(/^数字だけを入力してください。/u).getAttribute("aria-live")).toBe(
+    "polite",
+  );
   expect(input.value).toBe("01234567");
   expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
   await user.paste("123456789");
@@ -114,26 +118,6 @@ test("handles normalized clipboard and selection, preserves valid digits when re
   expect(input.value).toBe("00000000");
   await user.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   expect(onSubmit).toHaveBeenCalledExactlyOnceWith(deriveSasSid("00000000"));
-});
-
-test("explicit legacy entry supports typing and refuses a zero sid", async () => {
-  const onSubmit = vi.fn<(sid: string) => void>();
-  render(SasCodeEntry, { disabled: false, onSubmit });
-  const user = userEvent.setup();
-  await user.click(
-    screen.getByRole("button", { name: "32 桁の英数字のコードを入力する（古い形）" }),
-  );
-  const code = screen.getByRole<HTMLInputElement>("textbox", {
-    name: "照合コード（32 桁の英数字）",
-  });
-  expect(code.getAttribute("inputmode")).toBe("text");
-  await user.paste("0".repeat(32));
-  expect(code.value).toBe("");
-  await fireEvent.submit(screen.getByRole("form", { name: "照合コード" }));
-  expect(onSubmit).not.toHaveBeenCalled();
-  await user.type(code, "Ab".repeat(16));
-  await user.click(screen.getByRole("button", { name: "絵文字で照合する" }));
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith("ab".repeat(16));
 });
 
 function must<T>(value: T | null): T {
@@ -202,15 +186,9 @@ test("the compare button follows the boxes and is kept in view with them while t
   const form = screen.getByRole("form", { name: "照合コード" });
   const code = screen.getByRole<HTMLInputElement>("textbox");
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
-  const toggle = screen.getByRole("button", { name: "32 桁の英数字のコードを入力する（古い形）" });
   const cells = must(form.querySelector<HTMLElement>(".cells"));
-  // Order: boxes, then the compare button, then the switch to the old form.
+  // Order: boxes, then the compare button.
   expect(cells.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(submit.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect([...form.querySelectorAll("button")].map((button) => button.textContent?.trim())).toEqual([
-    "絵文字で照合する",
-    "32 桁の英数字のコードを入力する（古い形）",
-  ]);
 
   // The scroll container is the sheet body: 100..400 on screen. Only its own scrollTop moves.
   let scrollTop = 0;

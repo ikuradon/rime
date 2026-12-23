@@ -37,6 +37,7 @@ import { EventScopes, type EventScope } from "../lib/worker/event-scope.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
+import { TAKE_OVER } from "../lib/ui/worker-update.ts";
 import { webOrigin } from "../lib/account/recovery-runtime.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
 import { SharedWorker } from "../lib/worker/shared-worker.ts";
@@ -402,6 +403,10 @@ export function start(): void {
 
   self.addEventListener("message", (event) => {
     if (!event.isTrusted) return;
+    if (event.data === TAKE_OVER) {
+      event.waitUntil(self.skipWaiting());
+      return;
+    }
     // A scope only for a message that starts work (most messages start none).
     let scope: EventScope | undefined;
     const lifetime = {

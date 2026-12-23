@@ -20,6 +20,13 @@ export function writeSharedCheckpoint(shared: SharedState | undefined, version: 
   };
 }
 
+export function readUnreconciled(shared: SharedState | undefined, value: unknown): void {
+  if (value === undefined) return;
+  invariant(shared !== undefined && Array.isArray(value) && value.every((id: unknown) => hex(id)));
+  shared.unreconciled = new Set(value);
+  invariant(shared.unreconciled.size === value.length);
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- validates positions and their carried dependencies
 export function readSharedCheckpoint(raw: unknown, base: number, version: 2 | 3): SharedState {
   invariant(

@@ -61,6 +61,9 @@ export function payload(
   }
 }
 
+/** The most bytes of one record. Every checkpoint has to carry a decision that waits for a confirmation. */
+export const recordLimit = (provisional: boolean): number => (provisional ? 4096 : 32 * 1024);
+
 export function validAppend(
   state: State,
   decision: LogRecord,
@@ -75,7 +78,7 @@ export function validAppend(
   const provisional =
     decision.kind === "approve_session" ||
     (decision.kind === "decision" && isProvisional(decision));
-  requireRequest(size <= (provisional ? 4096 : 32 * 1024), "size");
+  requireRequest(size <= recordLimit(provisional), "size");
   return (
     decision.kind !== "decision" ||
     decision.consumeSecret === undefined ||
@@ -99,7 +102,7 @@ export function validateFold(
     "decision",
   );
   try {
-    applyRecord(structuredClone(state), decision, seq, createdAt, author, version);
+    applyRecord(structuredClone(state), decision, seq, createdAt, author, version, rulesId);
   } catch (error) {
     if (error instanceof InvalidLog) requireRequest(false, "decision");
     throw error;

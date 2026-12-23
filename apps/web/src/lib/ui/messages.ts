@@ -10,7 +10,7 @@ import {
   RepairAnchorMissing,
   RepairMovedDuringAdd,
 } from "../account/offer-anchor.ts";
-import { PermissionLogStopped } from "../sync/failure.ts";
+import { PermissionLogStopped, PermissionsTooLarge } from "../sync/failure.ts";
 import { BunkerClockMismatch } from "../signer/bunker-clock.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
@@ -65,6 +65,8 @@ export function describeError(error: unknown): string {
       : "前の追加がまだ終わっていません。時間をおいて、もう一度状態を確認してください。";
   }
   if (error === updateRequired) return permissionLogUpdateMessage;
+  if (error instanceof PermissionsTooLarge)
+    return "このアプリへの許可が多すぎて、一つの記録に収まらないため、保存しませんでした。今の許可は変わっていません。「今後自動」にした個別の許可のうち、いらないものをいくつか取り消してから、もう一度お試しください。";
   if (error instanceof BunkerClockMismatch)
     return "この端末の時計とサーバーの時刻が合わないため、使える bunker URI を作れません。端末の時計を自動設定にして、もう一度お試しください。";
   if (error instanceof RegistrationUnverified) return registrationStopped;

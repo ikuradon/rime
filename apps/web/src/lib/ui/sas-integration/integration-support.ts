@@ -6,6 +6,7 @@ import { vi } from "vite-plus/test";
 import { devices } from "../../account/index.ts";
 import { requestUrl, type DeviceServer } from "../../account/integration-support.ts";
 import { isRecord } from "../../api/error.ts";
+import { deriveSasSid, normalizeSasCode } from "../../pairing/sas-code.ts";
 import { rawGet } from "../../storage/test-support.ts";
 import type { Account } from "../account-flow.ts";
 import { pollJoining } from "../device-flow.ts";
@@ -146,10 +147,17 @@ export function counts(log: Sent[]) {
 
 // ---- 二台 ----
 
+/** 新しい端末の画面に出た 8 桁を D1 の欄に入れたとき、欄が渡す sid。 */
+export function shownSid(code: string): string {
+  const input = normalizeSasCode(code);
+  if (input.kind !== "code") throw new Error("expected eight digits");
+  return required(deriveSasSid(input.digits), "a sid for the shown code");
+}
+
 /** 照合コードを持つ D2（`joinSas`）。 */
 export function receiver(rt: Runtime) {
   const control = new AbortController();
-  const code = Promise.withResolvers<string>();
+  const shown = Promise.withResolvers<string>();
   const ready = Promise.withResolvers<void>();
   let controls: SasControls | undefined;
   const ui: SasUi = {
@@ -157,20 +165,23 @@ export function receiver(rt: Runtime) {
       controls = value;
     },
     onView(view) {
-      if (view.phase === "waiting") code.resolve(view.sid);
+      if (view.code !== undefined) shown.resolve(view.code);
       if (view.phase === "comparing") ready.resolve();
     },
     sleep: (_ms, signal) => sleep(100, signal),
   };
   const join = joinSas(rt, ui, undefined, control.signal);
   void join.catch(() => {});
+  /** 画面に出た 8 桁。 */
+  const digits = Promise.race([
+    shown.promise,
+    join.then(() => {
+      throw new Error("receiver ended before publication");
+    }),
+  ]);
   return {
-    code: Promise.race([
-      code.promise,
-      join.then(() => {
-        throw new Error("receiver ended before publication");
-      }),
-    ]),
+    digits,
+    code: digits.then(shownSid),
     ready: ready.promise,
     join,
     confirm: () => required(controls, "D2 controls").confirm(),

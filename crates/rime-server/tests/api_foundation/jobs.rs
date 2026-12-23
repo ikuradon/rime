@@ -877,6 +877,53 @@ async fn restored_main_and_relay_are_gated_and_consumed_nonce_never_returns() {
   assert_ne!(next.lease.lease_id, claim.lease.lease_id);
 }
 
+// The copy cannot know whether the original has already used the nonce, so neither may use it.
+#[tokio::test]
+async fn a_copy_of_both_databases_never_signs_twice_with_one_nonce() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("copied").await;
+  let claim = f.claim(id).await;
+  let access = f.access(&claim);
+  let offer = f.offer(&access, SignPurpose::Response).await;
+  let pairs = f.pairs();
+  let Fixture {
+    files, app, store, ..
+  } = f;
+  drop((app, store));
+  let copy = files.copy();
+  let mut released = Vec::new();
+  for (files, message) in [(&files, [18; 32]), (&copy, [19; 32])] {
+    let store = files.store();
+    let clock = files.clock.clone();
+    let intent = intent(SignPurpose::Response, &offer, message);
+    match store
+      .begin_job_signature(access.clone(), intent, clock.clone())
+      .await
+    {
+      Ok(_) => released.push(message),
+      Err(error) => {
+        assert!(matches!(error, JobError::LeaseLost), "{error:?}");
+        // The job is still there for the next claim, with a nonce of its own.
+        let next = store
+          .claim_job(id, access.account, access.device, pairs, clock.clone())
+          .await
+          .unwrap();
+        assert_eq!(next.lease.fence, claim.lease.fence + 1);
+        let access = JobAccess {
+          lease: LeaseRef {
+            lease_id: next.lease.lease_id,
+            fence: next.lease.fence,
+          },
+          ..access.clone()
+        };
+        let fresh = offer_nonce(&store, &access, SignPurpose::Response, clock).await;
+        assert_ne!(fresh.commitment, offer.commitment);
+      }
+    }
+  }
+  assert_eq!(released, [] as [Id; 0], "messages signed with one nonce");
+}
+
 #[tokio::test]
 async fn outbound_operation_replays_by_body_and_is_not_scheduled_for_push() {
   let f = Fixture::new().await;

@@ -75,7 +75,8 @@ const CLOSED_REASONS: Record<AbortReason, string> = {
   "local-incomplete":
     "この端末で照合を完了できませんでした。登録には進んでいません。最初からやり直してください。",
   expired: "10 分が過ぎました。最初からやり直してください。",
-  "relay-closed": "中継の受け渡しが終わりました（時間切れ、または見つかりません）。",
+  "relay-closed":
+    "中継の受け渡しが終わりました（時間切れ、または見つかりません）。新しい照合コードで最初からやり直すか、QR の招待コードで追加してください。",
   "local-preparation-failed":
     "この端末で照合の準備を終えられませんでした。新しい照合コードを作ってください。",
   "local-failed":
@@ -524,7 +525,7 @@ export interface D1RunSteps {
   ) => Promise<BrowserOffer>;
   /** `offerSas` の前の確かめ（停止した端末の照合情報）。 */
   before?: (signal: AbortSignal) => Promise<void>;
-  /** 成功の前の後片付け（成否を成功の根拠にしない。2.5）。 */
+  /** 追加が済んだ後の後片付け（始めるだけで待たず、成否を成功の根拠にしない。2.5）。 */
   after?: () => Promise<unknown>;
   /** `completed()` の確かめの間隔（ページは 3 秒）。 */
   pollMs: number;
@@ -552,7 +553,8 @@ export async function runD1Sas(
     while (!signal.aborted) {
       if (await job.completed()) {
         signal.throwIfAborted();
-        await steps.after?.().catch(ignore);
+        // 追加はもう済んだ。後片付け（許可の公開など、通信が遅いと 1 分近くかかる）は待たずに「追加されました」と言う。
+        void steps.after?.().catch(ignore);
         break;
       }
       await sleep(steps.pollMs, signal);

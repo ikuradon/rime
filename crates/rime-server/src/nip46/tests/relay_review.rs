@@ -41,7 +41,12 @@ async fn prepared_outbound(fixture: &Fixture, client: &Keys) -> (OutboundJob, Jo
       rejected: vec![],
     }
   );
-  let completion = fixture.completion(
+  let completion = outbound_completion(fixture, client, &job);
+  (job, completion)
+}
+
+fn outbound_completion(fixture: &Fixture, client: &Keys, job: &OutboundJob) -> JobCompletion {
+  fixture.completion(
     client,
     &job.lease,
     &job.signer_commitment,
@@ -52,8 +57,7 @@ async fn prepared_outbound(fixture: &Fixture, client: &Keys) -> (OutboundJob, Jo
       }),
       ..relay_list(&[LOCAL])
     }),
-  );
-  (job, completion)
+  )
 }
 
 #[tokio::test]
@@ -278,6 +282,14 @@ async fn outbound_after_restart_requires_new_preparation_and_keeps_confirmed_rou
   fixture.reconcile().await;
   assert_eq!(hub.active(SECOND), 1);
   assert_eq!(hub.active(LOCAL), 0);
+  // The start gave up the lease and its nonce, so the user connects again.
+  failure(
+    fixture.job(&job.job_id, "complete", &completion).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let job = fixture.outbound(&client).await;
+  let completion = outbound_completion(&fixture, &client, &job);
   failure(
     fixture.job(&job.job_id, "complete", &completion).await,
     StatusCode::BAD_REQUEST,

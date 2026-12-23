@@ -111,6 +111,13 @@ impl Store {
 
 type Point = (i64, Vec<u8>);
 
+pub(super) struct LogIntent {
+  operation: Id,
+  base: i64,
+  account: Id,
+  old: Option<Point>,
+}
+
 pub(super) fn point(db: &Connection, scope: Scope) -> Result<Option<Point>> {
   Ok(
     db.query_row(
@@ -129,7 +136,7 @@ const UPSERT_COUNTER: &str = "
 
 const ADVANCE: &str = "UPDATE ratchet SET commit_seq = max(commit_seq, ?1) WHERE singleton = 1";
 
-fn ratchet_seq(db: &Connection) -> Result<i64> {
+pub(super) fn ratchet_seq(db: &Connection) -> Result<i64> {
   Ok(db.query_row(
     "SELECT commit_seq FROM ratchet WHERE singleton = 1",
     [],
@@ -320,6 +327,7 @@ impl Database {
       "INSERT INTO intent VALUES (?1, ?2)",
       params![operation, base_seq],
     )?;
+    super::storage::mark_intent(&intent, operation)?;
     for update in updates {
       let old = point(&self.main, update.scope)?;
       ensure!(
@@ -495,7 +503,108 @@ impl Database {
       )?;
     }
     local.execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
+    local.execute(
+      "DELETE FROM intent_restore_marks WHERE operation = ?1",
+      [operation],
+    )?;
     local.commit()?;
+    Ok(())
+  }
+
+  /// Intents that cover only the permission log of an account without a pending log repair, if no
+  /// restore can have undone their write.
+  pub(super) fn pending_log_intents(&self) -> Result<Vec<LogIntent>> {
+    let mut stmt = self.local.prepare(
+      "SELECT i.op_uuid, i.base_seq, t.subject, t.old_version, t.old_value
+       FROM intent i JOIN intent_targets t USING (op_uuid)
+       WHERE t.kind = ?1
+         AND NOT EXISTS (SELECT 1 FROM intent_targets o WHERE o.op_uuid = i.op_uuid AND o.kind <> ?1)
+         AND NOT EXISTS (SELECT 1 FROM log_repair_publish_intents p
+                         WHERE p.operation = i.op_uuid OR p.account_id = t.subject)",
+    )?;
+    let intents = stmt
+      .query_map([CounterKind::LogHead as i64], |row| {
+        Ok(LogIntent {
+          operation: row.get(0)?,
+          base: row.get(1)?,
+          account: row.get(2)?,
+          old: row
+            .get::<_, Option<i64>>(3)?
+            .map(|version| Ok::<_, rusqlite::Error>((version, row.get(4)?)))
+            .transpose()?,
+        })
+      })?
+      .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut pending = Vec::new();
+    for intent in intents {
+      if super::storage::unrestored(&self.local, intent.operation)? {
+        pending.push(intent);
+      }
+    }
+    Ok(pending)
+  }
+
+  /// Opens the permission logs that an interrupted append or publication closed.
+  ///
+  /// The reply to a device, reads of the log and its pushes all wait until `advance_intent` has
+  /// removed the intent. So nobody has been told that a write with an intent succeeded. If the main
+  /// database has the operation, the write is completed. If it has not, the intent is retired, but
+  /// only if the log is where the write found it.
+  /// The caller has made a commit on the main database.
+  pub(super) fn settle_log_intents(&mut self) -> Result<usize> {
+    let mut settled = 0;
+    for intent in self.pending_log_intents()? {
+      let applied: Option<i64> = self
+        .main
+        .query_row(
+          "SELECT seq FROM applied_ops WHERE op_uuid = ?1",
+          [intent.operation],
+          |row| row.get(0),
+        )
+        .optional()?;
+      if let Some(seq) = applied {
+        ensure!(
+          intent.base.checked_add(1) == Some(seq),
+          "invalid applied operation sequence"
+        );
+        self.advance_intent(&intent.operation, seq)?;
+      } else if sequence(&self.main)? >= intent.base
+        && point(
+          &self.main,
+          Scope {
+            subject: intent.account,
+            kind: CounterKind::LogHead,
+          },
+        )? == intent.old
+      {
+        let local = self.local.transaction()?;
+        Self::abort_log_intent(&local, intent.operation)?;
+        local.commit()?;
+      } else {
+        continue;
+      }
+      settled += 1;
+    }
+    Ok(settled)
+  }
+
+  /// Keeps intents closed for good if the main database is behind the point where they were written.
+  /// It was replaced by hand, and later writes would hide that.
+  pub(super) fn hold_intents_ahead_of_main(&self) -> Result<()> {
+    self.local.execute(
+      "INSERT OR REPLACE INTO intent_restore_marks SELECT op_uuid, X'' FROM intent WHERE base_seq > ?1",
+      [sequence(&self.main)?],
+    )?;
+    Ok(())
+  }
+
+  pub(super) fn warn_unfinished_intents(&self) -> Result<()> {
+    let count: u64 = self
+      .local
+      .query_row("SELECT count(*) FROM intent", [], |row| row.get(0))?;
+    if count > 0 {
+      tracing::warn!(count, "unfinished writes keep their accounts closed");
+    }
     Ok(())
   }
 
@@ -525,13 +634,13 @@ impl Database {
         return Err(super::Rejection(rime_api::ErrorCode::Conflict, None).into());
       }
       let tx = self.local.transaction()?;
-      Self::abort_repair_intent(&tx, *operation)?;
+      Self::abort_log_intent(&tx, *operation)?;
       tx.commit()?;
     }
     Ok(())
   }
 
-  pub(super) fn abort_repair_intent(local: &Connection, operation: Id) -> Result<()> {
+  pub(super) fn abort_log_intent(local: &Connection, operation: Id) -> Result<()> {
     super::audit::abort(local, operation)?;
     local.execute(
       "DELETE FROM shared_log_intents WHERE operation = ?1",
@@ -690,6 +799,12 @@ impl Database {
     super::jobs::invalidate_leases(&main)?;
     main.execute("DELETE FROM nonce_refs", [])?;
     main.commit()?;
+    Ok(())
+  }
+
+  /// Confirms that the main database has reached its present sequence. Intents stay as they are.
+  pub(super) fn confirm_main_commits(&self) -> Result<()> {
+    self.local.execute(ADVANCE, [sequence(&self.main)?])?;
     Ok(())
   }
 
@@ -987,6 +1102,10 @@ fn retire_unapplied_intent(local: &Connection, operation: Id) -> Result<()> {
     [operation],
   )?;
   local.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+  local.execute(
+    "DELETE FROM intent_restore_marks WHERE operation = ?1",
+    [operation],
+  )?;
   Ok(())
 }
 

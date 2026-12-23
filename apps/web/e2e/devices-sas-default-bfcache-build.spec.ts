@@ -63,6 +63,6 @@ test("照合の途中で文書を離れて戻ると、復元でも通常の読�
   ])
     await expect(page.getByRole("main").getByText(text, { exact: true })).toHaveCount(0);
   // 新しい照合コードで始められる。
-  await sheet.getByLabel("照合コード（8 桁の数字）").fill("cd".repeat(16));
+  await sheet.getByLabel("照合コード（8 桁の数字）").fill("12345678");
   await expect(sheet.getByRole("button", { name: "絵文字で照合する" })).toBeEnabled();
 });

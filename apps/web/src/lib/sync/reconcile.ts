@@ -101,6 +101,7 @@ export async function reconcileForCheckpoint(
   original: State,
   jobs: Jobs,
   now: number,
+  rulesId?: string,
 ): Promise<State> {
   const state = structuredClone(original);
   const shared = state.shared;
@@ -178,7 +179,7 @@ export async function reconcileForCheckpoint(
       const result = outboundResolution(state, pending, outcomes.get(id), now);
       if (result === "unreconciled") shared.unreconciled.add(id);
       if (result === "confirm" || result === "cancel")
-        resolve(state, id, "decision", result === "confirm");
+        resolve(state, id, "decision", result === "confirm", undefined, rulesId);
       continue;
     }
     if (shared.unreconciled.has(id) || pending.record.outbound !== undefined) continue;
@@ -187,7 +188,7 @@ export async function reconcileForCheckpoint(
       const confirm =
         successfulHistory(shared, id) &&
         (pending.record.effect?.kind !== "connect" || history.sessionApplied);
-      resolve(state, id, "decision", confirm);
+      resolve(state, id, "decision", confirm, undefined, rulesId);
     } else if (outcomes.has(id) && !openOutcome(outcomes.get(id))) {
       resolve(state, id, "decision", false);
     }
