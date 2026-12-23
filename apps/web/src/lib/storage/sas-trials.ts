@@ -7,6 +7,7 @@ import {
   scheduleWriterDeadline,
   writerState,
   type Writer,
+  type WriterState,
 } from "./writer-source.ts";
 
 const DAY = 86_400_000;
@@ -23,7 +24,6 @@ export function isSid(sid: string): boolean {
   return /^[a-f0-9]{32}$/u.test(sid) && sid !== "0".repeat(32);
 }
 
-/** Spend a slot and claim a previously unused sid before generating a commitment. */
 export class SasStartRejected extends Error {
   constructor(
     readonly reason: "used" | "budget" | "clock" | "mailboxes",
@@ -33,33 +33,86 @@ export class SasStartRejected extends Error {
   }
 }
 
-/** Spend a slot and claim a sid. D1 gets one way to return this exact record. */
-// oxlint-disable-next-line eslint/max-lines-per-function -- The SID, budget and mailbox checks share a transaction.
-export async function recordSasStart(
+type StartRow = Readonly<Record<string, string | number>> & { readonly startedAt: number };
+
+interface SpentStart {
+  budget: string;
+  sidKey: string;
+  row: StartRow;
+}
+
+/**
+ * D1: spend a slot and claim the sid of the typed code. Gives one way to return this exact record.
+ */
+export async function recordSasStart(writer: Writer, sid: string): Promise<() => Promise<boolean>> {
+  return returnSasStart(writer, await spendStart(writer, "d1", sid));
+}
+
+/**
+ * D2: spend a slot and claim the sid of a new code. A code whose sid this browser has used is
+ * replaced in the same transaction. Only the sid is stored.
+ */
+export async function recordNewSasStart<T extends { readonly sid: string }>(
   writer: Writer,
+  create: () => T,
+): Promise<T> {
+  let chosen = create();
+  await spendStart(writer, "d2", chosen.sid, () => {
+    chosen = create();
+    return chosen.sid;
+  });
+  return chosen;
+}
+
+function startRow(
+  state: WriterState,
+  role: "d1" | "d2",
+  key: string,
   sid: string,
-): Promise<(() => Promise<boolean>) | undefined> {
+  startedAt: number,
+): StartRow {
+  const { generation, owner } = state;
+  return { v: 5, mode: "sas", role, generation, owner, key, startedAt, sid };
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- The SID, budget and mailbox checks share a transaction.
+async function spendStart(
+  writer: Writer,
+  role: "d1" | "d2",
+  first: string,
+  replace?: () => string,
+): Promise<SpentStart> {
   const state = writerState(writer);
-  if (state?.sas !== "selected" || state.current.key === null || !isSid(sid))
+  if (
+    state?.sas !== "selected" ||
+    state.current.key === null ||
+    state.kind !== (role === "d1" ? "offer" : "join")
+  )
     throw new ApiFailure("invalid_request");
   const key = state.current.key;
   const prefix = sasPrefix(state.origin);
   const budget = prefix + "starts";
   const sidPrefix = prefix + "sid:";
-  const sidKey = sidPrefix + sid;
-  const role = state.kind === "offer" ? "d1" : "d2";
-  const returnSlot = await write<(() => Promise<boolean>) | undefined>(
+  const spent = await write<SpentStart | undefined>(
     writer,
     "sas-start",
     undefined,
     (tx, done, fail) => {
       if (state.sas !== "selected") throw new ApiFailure("invalid_request");
       const meta = tx.objectStore(STORES.meta);
-      onSuccess(meta.count(sidKey), (count) => {
-        if (count !== 0) {
-          fail(new SasStartRejected("used"));
+      const claim = (sid: string): void => {
+        if (!isSid(sid)) {
+          fail(new ApiFailure("invalid_request"));
           return;
         }
+        const sidKey = sidPrefix + sid;
+        onSuccess(meta.count(sidKey), (count) => {
+          if (count === 0) spend(sid, sidKey);
+          else if (replace === undefined) fail(new SasStartRejected("used"));
+          else claim(replace());
+        });
+      };
+      const spend = (sid: string, sidKey: string): void => {
         onSuccess<unknown>(meta.get(budget), (saved) => {
           const now = Date.now();
           let starts: number[];
@@ -70,48 +123,36 @@ export async function recordSasStart(
             fail(error);
             return;
           }
-          const spend = () => {
+          const record = () => {
             meta.put([...starts, now], budget);
-            const row = {
-              v: 5,
-              mode: "sas",
-              role,
-              generation: state.generation,
-              owner: state.owner,
-              key,
-              startedAt: now,
-              sid,
-            };
+            const row = startRow(state, role, key, sid, now);
             meta.add(row, sidKey);
-            if (role === "d1") done(returnSasStart(writer, budget, sidKey, row));
+            done({ budget, sidKey, row });
           };
           if (role === "d1" || starts.length < LIVE_PER_D2) {
-            spend();
+            record();
             return;
           }
           const range = IDBKeyRange.bound(sidPrefix, sidPrefix + "\uFFFF");
           onSuccess<unknown[]>(meta.getAll(range), (rows) => {
             const wait = mailboxWait(rows, key, now);
-            if (wait > 0) {
-              fail(new SasStartRejected("mailboxes", wait));
-              return;
-            }
-            spend();
+            if (wait > 0) fail(new SasStartRejected("mailboxes", wait));
+            else record();
           });
         });
-      });
+      };
+      claim(first);
     },
   );
+  if (spent === undefined) throw new ApiFailure("storage_failed");
   state.sas = "comparison";
-  return returnSlot;
+  return spent;
 }
 
 /** The origin is part of both keys. The ordinary writer checks cover ownership and lease expiry. */
 function returnSasStart(
   writer: Writer,
-  budget: string,
-  sidKey: string,
-  recorded: Readonly<Record<string, string | number>> & { startedAt: number },
+  { budget, sidKey, row: recorded }: SpentStart,
 ): () => Promise<boolean> {
   let tried = false;
   return async () => {

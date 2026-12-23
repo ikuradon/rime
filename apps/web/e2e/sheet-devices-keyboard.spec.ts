@@ -3,7 +3,6 @@
 // 招待コード・名前・照合コードの欄に焦点があり見える高さが縮むと、シートの下端がキーボードの上に合い、欄が見え、
 // 本文の中のボタンへ本文のスクロールだけで届く（後ろのページは動かない）。
 import { expect, test, type Page } from "@playwright/test";
-import { openBoxes } from "./devices-sas-support.ts";
 import { dialog, iPhone, useHarnessApp } from "./real-entry.ts";
 
 async function viewport(
@@ -49,7 +48,7 @@ test.beforeEach(async ({ page }) => {
 for (const [label, button] of [
   ["招待コード", "追加する"],
   ["名前", "追加する"],
-  ["照合コード（32 桁の英数字）", "絵文字で照合する"],
+  ["照合コード（8 桁の数字）", "絵文字で照合する"],
 ] as const) {
   test(`${label}の欄: キーボードの上に欄が見え、「${button}」へ本文のスクロールで届く。閉じたら戻る`, async ({
     page,
@@ -83,7 +82,7 @@ for (const [label, button] of [
     const shifted = await sheet.boundingBox();
     expect(Math.round((shifted?.y ?? 0) + (shifted?.height ?? 0))).toBe(520);
     await viewport(page, 420, 0, "scroll");
-    await field.fill(label === "照合コード（32 桁の英数字）" ? "0a".repeat(16) : "rime-pair:x");
+    await field.fill(label === "照合コード（8 桁の数字）" ? "01234567" : "rime-pair:x");
     await field.blur();
     await viewport(page, 844, 0, "resize");
     await expect(sheet).not.toHaveAttribute("data-keyboard", "open");
@@ -92,14 +91,9 @@ for (const [label, button] of [
 }
 
 // 実機の確認（2026-12-06、iPhone）: 「絵文字で照合する」がキーボードの下に隠れ、スクロールしないと届かなかった。
-// キーボードが出た状態（visualViewport の差し替え）で、欄（8 桁なら枠）とボタンが、スクロールの操作なしに見える領域に入る。
-for (const [scale, boxed] of [
-  ["100%", false],
-  ["100%", true],
-  ["200%", true],
-  ["312%", true],
-] as const) {
-  test(`照合コードの${boxed ? "枠" : "欄"}: キーボードが出ても、スクロールなしで「絵文字で照合する」に届く（文字 ${scale}）`, async ({
+// キーボードが出た状態（visualViewport の差し替え）で、枠とボタンが、スクロールの操作なしに見える領域に入る。
+for (const scale of ["100%", "200%", "312%"] as const) {
+  test(`照合コードの枠: キーボードが出ても、スクロールなしで「絵文字で照合する」に届く（文字 ${scale}）`, async ({
     page,
   }, info) => {
     await useHarnessApp(page, { phase: "ready", devices: true });
@@ -110,18 +104,14 @@ for (const [scale, boxed] of [
     await page.getByRole("main").getByRole("button", { name: "端末を追加する" }).click();
     const sheet = dialog(page, "端末を追加");
     await expect(sheet).toBeVisible();
-    if (boxed) await openBoxes(sheet);
-    const field = sheet.getByLabel(
-      boxed ? "照合コード（8 桁の数字）" : "照合コード（32 桁の英数字）",
-      { exact: true },
-    );
+    const field = sheet.getByLabel("照合コード（8 桁の数字）", { exact: true });
     const submit = sheet.getByRole("button", { name: "絵文字で照合する", exact: true });
     await field.click();
     await field.pressSequentially("0123");
     await viewport(page, 420, 0, "resize");
     await expect(sheet).toHaveAttribute("data-keyboard", "open");
     const body = sheet.locator(".sheet-body");
-    const cells = boxed ? sheet.locator(".cells") : field;
+    const cells = sheet.locator(".cells");
     // 利用者はスクロールしない。本文のスクロールの位置が落ち着いてから、見える範囲を確かめる。
     const visible = async () => {
       const [port, button, boxes] = await Promise.all([

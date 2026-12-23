@@ -8,14 +8,12 @@ const SID_BYTES = 16;
 const DOMAIN = new TextEncoder().encode("rime/sas/code/v1");
 const ZERO_SID = "00".repeat(SID_BYTES);
 const NON_DIGIT = /[^0-9]/u;
-const EIGHT_DIGITS = /^[0-9]{8}$/u;
 const SEPARATORS = /[ \u3000\t\n\r\u002D\u2010\u2212\uFF0D\u30FC]/gu;
-const FULLWIDTH = /[０-９ａ-ｆＡ-Ｆ]/gu;
+const FULLWIDTH = /[０-９]/gu;
 
 export type SasCodeInput =
   | { kind: "partial" | "code"; digits: string }
-  | { kind: "legacy"; sid: string }
-  | { kind: "invalid"; reason: "digits_only" | "too_many_digits" | "zero_sid" };
+  | { kind: "invalid"; reason: "digits_only" | "too_many_digits" };
 
 export function foldSasCode(input: string): string {
   return input.replaceAll(SEPARATORS, "").replaceAll(FULLWIDTH, (char) => {
@@ -25,29 +23,11 @@ export function foldSasCode(input: string): string {
 }
 
 /** An invalid result carries no replacement value for the input field. */
-export function normalizeSasCode(input: string, legacyEntry?: false): SasCodeInput;
-export function normalizeSasCode(
-  input: string,
-  legacyEntry: boolean,
-): SasCodeInput | { kind: "legacy-partial"; sid: string };
-export function normalizeSasCode(
-  input: string,
-  legacyEntry = false,
-): SasCodeInput | { kind: "legacy-partial"; sid: string } {
-  const ascii = foldSasCode(input);
-  if (/[^0-9a-fA-F]/u.test(ascii)) return { kind: "invalid", reason: "digits_only" };
-  const value = ascii.toLowerCase();
-  if (value.length === SID_BYTES * 2) {
-    return value === ZERO_SID
-      ? { kind: "invalid", reason: "zero_sid" }
-      : { kind: "legacy", sid: value };
-  }
-  // A field that takes both forms: exactly eight digits are the whole short code, anything else goes on to 32.
-  if (legacyEntry && value.length < SID_BYTES * 2 && !EIGHT_DIGITS.test(value))
-    return { kind: "legacy-partial", sid: value };
-  if (NON_DIGIT.test(value)) return { kind: "invalid", reason: "digits_only" };
-  if (value.length > CODE_LENGTH) return { kind: "invalid", reason: "too_many_digits" };
-  return { kind: value.length === CODE_LENGTH ? "code" : "partial", digits: value };
+export function normalizeSasCode(input: string): SasCodeInput {
+  const digits = foldSasCode(input);
+  if (NON_DIGIT.test(digits)) return { kind: "invalid", reason: "digits_only" };
+  if (digits.length > CODE_LENGTH) return { kind: "invalid", reason: "too_many_digits" };
+  return { kind: digits.length === CODE_LENGTH ? "code" : "partial", digits };
 }
 
 function requireCode(code: string): void {
@@ -70,7 +50,13 @@ export function deriveSasSid(code: string): string | null {
   return sid === ZERO_SID ? null : sid;
 }
 
-export function generateSasCode(): { code: string; sid: string } {
+/** The code D2 shows and the sid it stands for. The code never leaves the memory of its attempt. */
+export interface SasCode {
+  readonly code: string;
+  readonly sid: string;
+}
+
+export function generateSasCode(): SasCode {
   const sample = new Uint32Array(1);
   for (;;) {
     const [value] = crypto.getRandomValues(sample);
@@ -80,9 +66,4 @@ export function generateSasCode(): { code: string; sid: string } {
     const sid = deriveSasSid(code);
     if (sid !== null) return { code, sid };
   }
-}
-
-export function groupSasCode(code: string): readonly [string, string] {
-  requireCode(code);
-  return [code.slice(0, 4), code.slice(4)];
 }

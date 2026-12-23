@@ -280,31 +280,26 @@ test("a refused camera leaves QR paste and explicit SAS selection available", as
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" }).disabled).toBe(
     true,
   );
-  expect(screen.getByLabelText<HTMLInputElement>("照合コード（32 桁の英数字）").disabled).toBe(
-    false,
-  );
+  expect(screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）").disabled).toBe(false);
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
 });
 
-test("SAS accepts a pasted upper-case code with surrounding spaces and submits lower-case hex", async () => {
+test("SAS accepts pasted digits with surrounding spaces and hands on only the sid they stand for", async () => {
   mocks.list = listWith(kit("active", 0));
   mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
   render(Page);
   await openAdd();
-  const code = screen.getByLabelText<HTMLInputElement>("照合コード（32 桁の英数字）");
+  const code = screen.getByLabelText<HTMLInputElement>("照合コード（8 桁の数字）");
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
-  expect(code.getAttribute("autocapitalize")).toBe("off");
-  expect(code.getAttribute("autocorrect")).toBe("off");
   const user = userEvent.setup();
   await user.click(code);
-  await user.paste(`  ${"AB".repeat(16)}  `);
-  expect(code.value).toBe("ab".repeat(16));
-  expect(code.getAttribute("inputmode")).toBe("text");
+  await user.paste("  3141 5926  ");
+  expect(code.value).toBe("31415926");
   expect(submit.disabled).toBe(false);
   expect(mocks.offerSas).not.toHaveBeenCalled();
   await fireEvent.click(submit);
   await waitFor(() => {
-    expect(mocks.offerSas.mock.calls[0]?.[1]).toBe("ab".repeat(16));
+    expect(mocks.offerSas.mock.calls[0]?.[1]).toBe("24fed5b38c0a0f0abb95a06382ef525c");
   });
 });
 

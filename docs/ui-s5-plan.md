@@ -396,7 +396,8 @@ SAS-C の C2（`docs/sas-code.md:433`。D1 の入力欄・読み上げ・文、8
   照合コードの欄は「入力」の段階の中で、今の位置（招待コードの後、種類が「ブラウザ」で QR の処理が無いとき。
   S4 の `+page.svelte:868-900`）のまま。
 - S5b で、今の欄とボタン（S4 の `:869-899`）を新しい部品 `apps/web/src/lib/ui/components/SasCodeEntry.svelte` に
-  切り出す。S5 の中身は今のまま（32 桁の hex の一つの欄、`isSid`、今の文）。部品の約束:
+  切り出す。S5 の時点の中身は、前の欄のまま（32 桁の hex の一つの欄、`isSid`、当時の文）だった。
+  今は下の「形」のとおり 8 桁だけ。部品の約束:
   - 出口は `onSubmit(sid: string)` だけ。**部品が sid を作って渡す**（C2 は `sas-code.ts` の `normalizeSasCode`・
     `deriveSasSid` で 8 桁から sid を作る。`apps/web/src/lib/pairing/sas-code.ts:20`・`:44`）。8 桁の数字はページにも
     試行にも渡さない（`docs/sas-code.md:324-328`。台帳・URL・診断に出さない）。
@@ -404,9 +405,7 @@ SAS-C の C2（`docs/sas-code.md:433`。D1 の入力欄・読み上げ・文、8
     `addSheetClosed`、S4 の `:242-251`）。URL に入れない（`docs/ui-sheets.md:183-184`）。
   - 引数 `disabled`（今の `busy`・`load?.full`）。誤りの文は部品の中（C2 の `aria-live="polite"` の領域、
     `docs/sas-code.md:293-295`）。
-  - **形の切り替え**（t519 から、既定の欄は 32 桁と 8 桁の両方を受け、「8 桁の数字を枠に入力する」で枠を開く。
-    `docs/sas-code.md` 7.1）は C2 が部品の中、欄の下に置く。切り替えの
-    状態は部品の中だけ（URL・試行に持たない）。閉じると消える。
+  - 形は 8 桁の数字の枠だけ（SAS-C の C3 から。`docs/sas-code.md` 7.1）。32 桁の英数字の欄と切り替えは無い。
   - キーボード: シートの規則（`docs/ui-sheets.md:144-149`）。開いた直後は見出しに焦点（キーボードを出さない）。
 - 入力の段階はガードにしない（送っていない入力。閉じると捨てる）。
 
