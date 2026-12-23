@@ -769,20 +769,25 @@ async fn giving_up_a_kit_ends_only_that_attempt() {
   assert_eq!(member(&roster, &other).state, DeviceState::Enrolling);
   assert_eq!(member(&roster, &tab).state, DeviceState::Enrolling);
 
-  // The untouched attempts still finish, and a kit that became active first is not cancelled.
-  for (key, offered) in [(&tab, &joining), (&other, &running)] {
-    for (ticket, share) in offered {
-      activate(&app, key, ticket, share).await;
-      failure(
-        &cancel(&app, &owner, ticket).await,
-        StatusCode::CONFLICT,
-        ErrorCode::Conflict,
-      );
-    }
+  // The other kit still finishes, and an active enrollment is not cancelled.
+  for (ticket, share) in &running {
+    activate(&app, &other, ticket, share).await;
+    failure(
+      &cancel(&app, &owner, ticket).await,
+      StatusCode::CONFLICT,
+      ErrorCode::Conflict,
+    );
   }
   let roster = list(&app, &owner, NOW).await;
   assert_eq!(member(&roster, &other).state, DeviceState::Active);
-  assert_eq!(member(&roster, &tab).state, DeviceState::Active);
+  assert_eq!(member(&roster, &tab).state, DeviceState::Enrolling);
+  // Additions started from one share list cannot both become active, so the browser shows that it was still open.
+  for (ticket, _) in &joining {
+    assert_eq!(
+      ok::<Reply>(&cancel(&app, &owner, ticket).await),
+      Reply::Cancelled {}
+    );
+  }
 }
 
 #[tokio::test]

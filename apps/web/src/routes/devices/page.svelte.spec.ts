@@ -82,6 +82,7 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
 const { SAFARI_TAB_NOTICE } = await import("../../lib/platform/requirements.ts");
 
 // UI-S4（docs/ui-sheets.md 1 章）: 端末の追加と、端末の詳細（失効・失効の取り消し）はシートに移った。試験は、
@@ -115,6 +116,8 @@ afterEach(() => {
   cleanup();
   restoreDialog();
   document.body.removeAttribute("style");
+  // The app outlives the page: a kit left waiting by one test would be resumed in the next.
+  app.kitWait = undefined;
   mocks.members = undefined;
   mocks.reason = null;
   mocks.unreachable = false;

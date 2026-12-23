@@ -98,6 +98,7 @@ vi.mock("../../lib/ui/sas-flow.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
 
 let restoreDialog = (): void => {};
 let stall: TransactionStall | undefined;
@@ -124,6 +125,8 @@ afterEach(() => {
   document.body.removeAttribute("style");
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the connection made in beforeEach
   (mocks.db as Connection).close();
+  // The app outlives the page: a kit left waiting by one test would be resumed in the next.
+  app.kitWait = undefined;
   vi.clearAllMocks();
   mocks.addDevice.mockReset();
   mocks.offerSas.mockReset();
