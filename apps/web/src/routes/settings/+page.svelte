@@ -4,7 +4,10 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import { pushState } from "../../lib/ui/notification-settings.ts";
+  import { isAppleHomeScreenApp } from "../../lib/platform/requirements.ts";
 
+  // iPhone のホーム画面のアプリでは、キットのページが Rime の上に重なる。開き方のあるシートへ送る。
+  const kitPage = isAppleHomeScreenApp(globalThis) ? resolve("/devices?sheet=kit") : kitOrigin;
   const push = $derived(pushState(app.push));
   const kitCount = $derived(
     app.list?.devices.filter(
@@ -64,7 +67,7 @@
       </li>
       <li class="linked">
         <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <a class="rowlink" href={kitOrigin} rel="noopener noreferrer">
+        <a class="rowlink" href={kitPage} rel="noopener noreferrer">
           <span class="ic"><Icon name="lock" /></span>
           <span class="tx">
             <b>復旧キットのページ</b>

@@ -45,6 +45,8 @@ const HOLD_REFRESH = "rimeUiHarnessHoldRefresh";
 const SAS_LEDGER = "rimeUiHarnessSasLedger";
 /** 登録のリースの代わりの Web Lock の名前。試験用のビルドの印（`check-ui-harness.mjs`）を兼ねる。 */
 const SAS_LOCK = "rime-ui-harness:sas";
+/** 作り物の、復旧キットの組の id（目的ごと）。 */
+const KIT_PAIRS = { user: "5".repeat(64), signer: "4".repeat(64) } as const;
 /** 作り物の、照合の試行の組の id（目的ごと）。 */
 export const SAS_PAIRS = { user: "7".repeat(64), signer: "6".repeat(64) } as const;
 /** 閉じた後の読み直しの作り物の答え。 */
@@ -328,7 +330,8 @@ export function harnessDeviceEnv(
       releaseAll(kits, true);
     },
     publish: (result: "published" | "expired") => {
-      if (result === "published") change(KIT_KEY, { state: "active" });
+      if (result === "published")
+        change(KIT_KEY, { state: "active", pairs: activePairs(KIT_PAIRS) });
       publish();
       releaseAll(publications, result);
     },
@@ -591,6 +594,7 @@ export function harnessDeviceEnv(
       if (kind === "recovery_kit") {
         await held(signal, kits);
         return {
+          pairs: KIT_PAIRS,
           finish: () => {
             log.finishCalls += 1;
             return Promise.resolve();

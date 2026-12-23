@@ -26,6 +26,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId: "aa".repeat(32),
       api: { now: () => 2_000_000, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
       get rt() {
@@ -54,6 +55,7 @@ vi.mock("../../lib/ui/device-flow.ts", () => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
 
 const LOST_COPY =
   "この端末の保存領域に接続できませんでした。キットの権限ログを公開できたかは、まだ確認できていません。再読み込みして、もう一度お試しください。";
@@ -79,6 +81,8 @@ afterEach(() => {
   cleanup();
   restoreDialog();
   document.body.removeAttribute("style");
+  // The app outlives the page: a kit left waiting by one test would be resumed in the next.
+  app.kitWait = undefined;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });

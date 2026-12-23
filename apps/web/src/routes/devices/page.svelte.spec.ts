@@ -1,12 +1,15 @@
 // oxlint-disable eslint/max-lines -- The device route tests share the account, SAS and camera fixtures.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
+import { StorageStalledError } from "../../lib/storage/index.ts";
 import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
+import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const now = 2_000_000;
+type Offer = { finish: () => Promise<void>; giveUp?: () => Promise<string> };
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   settle: vi.fn<() => Promise<string>>(),
@@ -14,7 +17,7 @@ const mocks = vi.hoisted(() => ({
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
   invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
-  addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
+  addDevice: vi.fn<(...args: unknown[]) => Promise<Offer>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
   unreachable: false,
@@ -37,6 +40,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId: "aa".repeat(32),
       api: { now: () => now, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
       get rt() {
@@ -81,6 +85,7 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
+const { app } = await import("../../lib/ui/app.svelte.ts");
 const { SAFARI_TAB_NOTICE } = await import("../../lib/platform/requirements.ts");
 
 // UI-S4（docs/ui-sheets.md 1 章）: 端末の追加と、端末の詳細（失効・失効の取り消し）はシートに移った。試験は、
@@ -114,6 +119,8 @@ afterEach(() => {
   cleanup();
   restoreDialog();
   document.body.removeAttribute("style");
+  // The app outlives the page: a kit left waiting by one test would be resumed in the next.
+  app.kitWait = undefined;
   mocks.members = undefined;
   mocks.reason = null;
   mocks.unreachable = false;
@@ -210,6 +217,137 @@ test("a kit's publication failure remains retryable without offering the kit aga
   expect(screen.queryByText(/キットのページで/u, { selector: '[role="status"]' })).toBeNull();
   expect(mocks.settle).toHaveBeenCalledTimes(2);
   expect(mocks.finish).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  {
+    name: "the kit became active first",
+    outcome: () => Promise.resolve("active"),
+    text: /このキットは有効で、取り消していません/u,
+  },
+  {
+    name: "the answer is lost",
+    outcome: () => Promise.reject(new Error("offline")),
+    text: /やめられたか、確かめられませんでした/u,
+  },
+])("giving up a kit when $name keeps the attempt and says so", async ({ outcome, text }) => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  const giveUp = vi.fn<() => Promise<string>>(outcome);
+  mocks.addDevice.mockResolvedValue({ finish: mocks.finish, giveUp });
+  render(Page);
+  await openAdd();
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "このキットをやめる" }));
+  const question = await screen.findByRole("alertdialog", { name: "このキットをやめますか？" });
+  expect(giveUp).not.toHaveBeenCalled();
+  await fireEvent.click(within(question).getByRole("button", { name: "このキットをやめる" }));
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(giveUp).toHaveBeenCalledTimes(1);
+  // Nothing is presented as ended: the attempt can still be continued or given up.
+  expect(screen.getByRole("button", { name: "このキットをやめる" })).toBeTruthy();
+});
+
+const attempt = { user: "44".repeat(32), signer: "55".repeat(32) };
+/** This page's attempt, kept while the user was on another page. */
+function keepWaiting(account = "aa".repeat(32)): void {
+  app.kitWait = {
+    account,
+    key: "11".repeat(32),
+    pairs: attempt,
+    finish: mocks.finish,
+    giveUp: () => Promise.resolve("given-up"),
+  };
+}
+
+async function giveUpInSheet(): Promise<void> {
+  await openAdd();
+  await fireEvent.click(await screen.findByRole("button", { name: "このキットをやめる" }));
+  const question = await screen.findByRole("alertdialog", { name: "このキットをやめますか？" });
+  await fireEvent.click(within(question).getByRole("button", { name: "このキットをやめる" }));
+  await screen.findByText(/この画面で始めた、このキットの作成をやめました。/u);
+}
+
+// Both offers of this page had closed, and the same code was pasted in a second registered page: the row is that page's
+// attempt, and the file the user has just saved can be its working kit.
+test("ending this page's attempt says nothing against a kit that another page is making", async () => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  keepWaiting();
+  render(Page);
+  await giveUpInSheet();
+  const notice = screen.getByText(/このキットの作成をやめました。/u).textContent;
+  expect(notice).toContain("一覧で「有効」と出るキットのファイルだけ");
+  expect(notice).toContain("一覧で確かめてから削除");
+  expect(notice).not.toMatch(/ファイルは使えない/u);
+  // The other attempt's row stays, with nothing said about whose it is.
+  expect(screen.getByText(/^まだ使えません。キットのページが開いていれば/u)).toBeTruthy();
+});
+
+test("another attempt's success is not reported as this page's", async () => {
+  mocks.list = listWith(kit("active", 0));
+  mocks.settle.mockResolvedValueOnce("other");
+  keepWaiting();
+  render(Page);
+  expect(
+    await screen.findByText(/^この画面で始めたキットの追加の待ちを終えました。/u),
+  ).toBeTruthy();
+  expect(screen.queryByText(/復旧キットが有効になりました|復旧キットを登録しました/u)).toBeNull();
+  expect(app.kitWait).toBeUndefined();
+});
+
+test("a kit that another account was making is not resumed", async () => {
+  mocks.list = listWith(kit("active", 0));
+  keepWaiting("bb".repeat(32));
+  render(Page);
+  await screen.findByRole("button", { name: "端末を追加する" });
+  expect(mocks.settle).not.toHaveBeenCalled();
+  expect(app.kitWait).toBeUndefined();
+});
+
+test.each(["user", "signer"] as const)(
+  "a kit given up after only its %s half was registered is shown as unusable, not as being made",
+  async (purpose) => {
+    const pair = {
+      pair_id: attempt[purpose],
+      purpose,
+      state: "active",
+      device_share: "02".padEnd(66, "1"),
+    };
+    mocks.list = {
+      ...listWith(kit("active", 0)),
+      devices: [{ ...kit("active", 0), state: "enrolling", pairs: [pair] }],
+    };
+    mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+    keepWaiting();
+    render(Page);
+    await giveUpInSheet();
+    expect(screen.getByText(/復旧キット・片方だけ登録（使えません）/u)).toBeTruthy();
+    expect(screen.getByText(/15 分ほどで自動的に「未完了」に変わります/u)).toBeTruthy();
+    expect(screen.queryByText(/追加中|作成中|そこで続けてください/u)).toBeNull();
+  },
+);
+
+test("a wait that ends because the storage stopped answering says so and keeps the attempt", async () => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockRejectedValueOnce(new StorageStalledError("main-db-probe", "readwrite"));
+  keepWaiting();
+  render(Page);
+  expect(await screen.findByText(READ_STALLED_NOTICE)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "作成中のキットを開く" })).toBeTruthy();
 });
 
 test("an activated kit appears as awaiting publication until its key is in a verified checkpoint", async () => {

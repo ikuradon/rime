@@ -53,6 +53,24 @@ test("on the devices page with kits: counts them and points at this page's add f
   expect(within(sheet).queryByText(/端末のページの「端末を追加する」/u)).toBeNull();
 });
 
+test("in the iPhone home-screen app: shows the address to open in Safari instead of a link over Rime", () => {
+  vi.stubGlobal("navigator", {
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)",
+    standalone: true,
+  });
+  try {
+    render(RecoveryKitSheet, { controller, count: 0, onDevicesPage: true });
+    const sheet = screen.getByRole("dialog", { name: "復旧キット" });
+    expect(within(sheet).queryByRole("link")).toBeNull();
+    expect(within(sheet).getByText("https://kit.example")).toBeTruthy();
+    expect(within(sheet).getByRole("button", { name: "アドレスをコピー" })).toBeTruthy();
+    expect(within(sheet).getByText(/タブを閉じると、新しいコードで最初からやり直し/u)).toBeTruthy();
+    expect(within(sheet).getByText(/パソコンのブラウザで/u)).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("when the kit count cannot be read, says neither 'none yet' nor a count (L73)", () => {
   render(RecoveryKitSheet, { controller, count: undefined });
   const sheet = screen.getByRole("dialog", { name: "復旧キット" });

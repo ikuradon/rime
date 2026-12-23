@@ -111,40 +111,6 @@ export const ADD_PREPARING_WATCHDOG_MS = 60_000;
 export const ADD_PREPARING_UNCONFIRMED_NOTICE =
   "追加の準備が終わっていません。登録が始まったかは、まだ確認できていません。アプリを終了して開き直し、端末の一覧を確かめてください。";
 
-/** 復旧キットの登録の準備（`addDevice` の非同期）。中止の手段は無い（「閉じますか？」）。 */
-export const KIT_PREPARING_GUARD: SheetGuard = {
-  stage: "kit-preparing",
-  reason: "キットの登録の準備中は、下に引いても外を押しても閉じません。",
-  closeLabel: "閉じる…",
-  title: "閉じますか？",
-  body: "閉じても、この画面（端末）を開いている間は、キットの登録の準備を続けます。結果はこの画面の一覧の上に出ます。約 1 分たっても終わらないときは、終わっていないことを一覧の上に出します。",
-  stay: "シートに戻る",
-  leave: "閉じる",
-};
-
-/** 復旧キットの登録と公開の待ちの、今の文（`devices/+page.svelte` の文のまま）。 */
-export const KIT_WAITING_NOTICE =
-  "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
-
-/** キットが一覧で有効になり、権限ログの公開だけを待つ間の文（利用者がキットのページですることはもう無い）。 */
-export const KIT_REGISTERED_NOTICE =
-  "復旧キットを登録しました。権限ログの公開を待っています。このページを閉じた場合は、開き直すと公開を再開します。";
-
-/** キットが有効で、公開も済んだ文。次の操作は求めない。 */
-export const KIT_ACTIVE_NOTICE =
-  "復旧キットが有効になりました。保存したファイルは安全な場所に保管してください。";
-
-/** 復旧キットの登録と公開の待ち（`settleKit` が走っている間）。公開はページで続く（「閉じますか？」）。 */
-export const KIT_PUBLISHING_GUARD: SheetGuard = {
-  stage: "kit-publishing",
-  reason: "キットの公開を待っている間は、下に引いても外を押しても閉じません。",
-  closeLabel: "閉じる…",
-  title: "閉じますか？",
-  body: `閉じても、この画面を開いている間は公開を続けます。${KIT_WAITING_NOTICE}`,
-  stay: "シートに戻る",
-  leave: "閉じる",
-};
-
 /** D1 の照合の試行の段階（docs/ui-s5-plan.md 2.1）。前にしか進まない。 */
 export type SasStage =
   | "preparing"

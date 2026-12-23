@@ -4,7 +4,7 @@
 // 通知を照合した文を出さず、確かめた事実だけを言う（L73）。
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { afterEach, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { DeviceList, LogRepairRound } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import {
@@ -110,6 +110,10 @@ async function settle() {
   }
 }
 
+beforeEach(() => {
+  // jsdom has no scrolling.
+  Element.prototype.scrollIntoView = () => {};
+});
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();

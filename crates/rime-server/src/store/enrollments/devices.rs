@@ -162,6 +162,15 @@ impl Database {
         }
       };
       let kit_generation = row.get::<_, Option<u64>>(5)?;
+      // Every enrollment of this kit has closed: it holds no slot (`kits::admit`) and is not being
+      // added any more. A kit with a revoked pair stays, because the share ledger needs that pair.
+      if kit_generation.is_some()
+        && state == DeviceState::Enrolling
+        && pairs.is_empty()
+        && !kits::enrollment_open(&self.main, &id, now)?
+      {
+        continue;
+      }
       devices.push(DeviceInfo {
         device_key: hex(id),
         name: row.get(1)?,
