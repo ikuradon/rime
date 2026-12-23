@@ -14,6 +14,7 @@ import { PermissionLogStopped, PermissionsTooLarge } from "../sync/failure.ts";
 import { BunkerClockMismatch } from "../signer/bunker-clock.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 import { REPAIR_REREGISTER } from "./repair-text.ts";
+import { openedAgainInVain } from "./opened-again.ts";
 import { isStorageStalled } from "../storage/index.ts";
 import { KIT_STORAGE_LOST, storageLost } from "./storage-lost.ts";
 import { READ_STALLED_NOTICE } from "./storage-stall.ts";
@@ -52,6 +53,10 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 export const newVersionMessage =
   "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。";
 
+/** 開き直した画面でも、規則の違いが残っているとき（t542）。サーバの言う規則は確かめられないので、原因は言い切らない。 */
+export const updateUnfinishedMessage =
+  "画面を開き直しても、Rime の更新が終わりませんでした。署名と設定の変更は止めたままです。時間をおいてから、もう一度お試しください。続くときは、「診断」の内容をサーバーの管理者に伝えてください。";
+
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
@@ -59,7 +64,8 @@ export function describeError(error: unknown): string {
   if (error instanceof RepairMovedDuringAdd) return REPAIR_MOVED_DURING_ADD;
   if (error instanceof PermissionLogStopped && error.reason === "reregister")
     return REPAIR_REREGISTER;
-  if (error instanceof SyncRulesMismatch) return newVersionMessage;
+  if (error instanceof SyncRulesMismatch)
+    return openedAgainInVain() ? updateUnfinishedMessage : newVersionMessage;
   if (error instanceof PermissionLogStopped && error.reason !== "protocol_mismatch") {
     const stopped = "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
     return (

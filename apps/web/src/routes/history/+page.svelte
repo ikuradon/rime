@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 履歴のページの入口。読み取りと表示の部品の import がある
   import type { JobOutcome } from "@rime/api-types";
   import { untrack } from "svelte";
   import { page } from "$app/state";
@@ -16,6 +17,7 @@
     type HistoryLoad,
   } from "../../lib/ui/history.ts";
   import { describeError } from "../../lib/ui/messages.ts";
+  import { OLD_BELOW, READ_STALLED_NOTICE, tellStall } from "../../lib/ui/storage-stall.ts";
 
   type View = "sign" | "security";
   let chosen = $state<View>();
@@ -39,6 +41,8 @@
   let feedDone = $state(false);
   let feedBusy = $state(false);
   let now = $state(0);
+  // 端末の記録を待つ間に、保存が応答しなくなった。
+  let stalled = $state(false);
 
   const held = $derived<HeldSecurity>(loaded?.held ?? NO_HELD);
   const names = $derived(
@@ -67,7 +71,9 @@
     const generation = signGeneration;
     signBusy = true;
     try {
-      const result = await loadHistory(account);
+      const result = await tellStall(loadHistory(account), (silent) => {
+        stalled = silent;
+      });
       if (generation !== signGeneration) return;
       loaded = result;
       loadFailure = "";
@@ -170,9 +176,15 @@
   <title>履歴 | Rime</title>
 </svelte:head>
 
+{#snippet waiting()}
+  <p role="status">{stalled ? READ_STALLED_NOTICE : "読み込んでいます…"}</p>
+{/snippet}
+
 <main>
   <h1>履歴</h1>
-  {#if app.phase !== "ready"}
+  {#if app.phase === "loading"}
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <div class="seg" role="tablist" aria-label="履歴の種類">
@@ -198,6 +210,9 @@
       </button>
     </div>
 
+    {#if stalled && (view === "sign" ? loaded !== undefined : feedDone)}
+      <p class="error" role="alert">{READ_STALLED_NOTICE}{OLD_BELOW}</p>
+    {/if}
     {#if view === "sign"}
       <div role="tabpanel" id="panel-sign" aria-labelledby="tab-sign">
         {#if loadFailure !== ""}
@@ -208,7 +223,7 @@
             </button>
           </div>
         {:else if loaded === undefined}
-          <p role="status">読み込んでいます…</p>
+          {@render waiting()}
         {:else if !loaded.recorded}
           <section class="card">
             <h2>この形式のアカウントでは、署名の履歴を出せません</h2>
@@ -255,7 +270,7 @@
     {:else}
       <div role="tabpanel" id="panel-security" aria-labelledby="tab-security">
         {#if !feedDone}
-          <p role="status">読み込んでいます…</p>
+          {@render waiting()}
         {:else}
           <SecurityEvents
             {feed}

@@ -142,7 +142,7 @@
       確認のリンクが正しくありません。通知からもう一度開いてください。
     </p>
   {:else if app.phase === "loading"}
-    <p role="status">読み込んでいます…</p>
+    <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready" || app.account?.accountId !== query.accountId}
     <p class="notice">この端末は登録されていないか、失効しています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>

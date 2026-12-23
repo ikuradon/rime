@@ -111,13 +111,15 @@ export async function addKit(
       /**
        * Closes the two enrollments of this attempt by their ids, never by the kit's key: a cancel cannot reach another
        * attempt, and the server refuses it for an active enrollment. A kit needs both, so it can no longer become
-       * active once either is closed. Safe to repeat after a lost answer, and after the lease has ended.
+       * active once either is closed. Safe to repeat after a lost answer, and after the lease has ended. `closed` runs as
+       * soon as the server has answered both, before the local clean-up, which can take seconds.
        */
-      async giveUp(): Promise<KitGiveUp> {
+      async giveUp(closed?: () => void): Promise<KitGiveUp> {
         const request = client.withRequestTimeout(10_000).interruptOnAbort();
         const user = await closeEnrollment(request, pairs.user.enrollmentId);
         const signer = await closeEnrollment(request, pairs.signer.enrollmentId);
         if (!user && !signer) return "active";
+        closed?.();
         await release(true);
         return "given-up";
       },

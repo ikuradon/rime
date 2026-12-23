@@ -49,7 +49,7 @@ export interface BrowserOffer {
   completed(): Promise<boolean>;
   retryingSigner?: true;
   /** Recovery kits only: ends exactly this attempt (`addKit`). */
-  giveUp?: () => Promise<KitGiveUp>;
+  giveUp?: (closed?: () => void) => Promise<KitGiveUp>;
   /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for telling it from another attempt. */
   readonly pairs?: { readonly user: string; readonly signer: string };
 }

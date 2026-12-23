@@ -24,7 +24,9 @@
 
 <main>
   <h1>設定</h1>
-  {#if app.phase !== "ready"}
+  {#if app.phase === "loading"}
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <h2 class="section">通知</h2>

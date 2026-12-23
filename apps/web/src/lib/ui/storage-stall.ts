@@ -3,7 +3,7 @@
  * installed iOS PWA). Restarting the app cleared it on the device; reloading the page is not enough, because a
  * new connection behaves the same until the process that holds the stuck transaction ends.
  */
-import { StorageStalledError } from "../storage/index.ts";
+import { Connection, probeMainDatabase, StorageStalledError } from "../storage/index.ts";
 import { sleep } from "./time.ts";
 
 /**
@@ -19,6 +19,9 @@ export const SAVE_STALLED_NOTICE =
   "この端末の保存が応答しません。判断を保存できたかは確認できていません。アプリを終了して開き直してください。";
 export const READ_STALLED_NOTICE =
   "この端末の保存が応答しません。アプリを終了して開き直してください。";
+
+/** Beside a list that was read before the storage stopped answering. */
+export const OLD_BELOW = "下の表示は、今の状態と違うことがあります。";
 
 /**
  * How long the confirmation waits for the signature-expiry classification of a completed job (a read of the local
@@ -81,3 +84,57 @@ export async function whileAnswering<T>(
 
 /** How long 「URI を作る」 waits for the bunker URI before it asks whether the main database still answers. */
 export const BUNKER_URI_MS = 4000;
+
+/** How long a page waits for what it shows before it asks whether the main database still answers (`tellStall`). */
+export const PAGE_READ_MS = 4000;
+
+/**
+ * Settles with `work`, which this never stops. While `work` runs, `show` is told whether the main database answers: a
+ * page that stands at 「読み込んでいます…」 then says why. The wait alone proves nothing, because `work` may wait for the
+ * server. The question goes through a connection of its own, so that ending it ends nothing of the page, and only while
+ * the page is visible (a hidden or freezing page starts no readwrite). One without an answer waits on until
+ * the storage answers, `work` ends or the page is hidden: ending it at its timeout would close the connection (t544),
+ * and the next one would follow every few seconds. Unlike `DecisionGuard`, it is not replaced after a pause.
+ */
+export function tellStall<T>(work: Promise<T>, show: (stalled: boolean) => void): Promise<T> {
+  const over = new AbortController();
+  void ask(over.signal, show);
+  return work.finally(() => {
+    over.abort();
+    show(false);
+  });
+}
+
+async function ask(over: AbortSignal, show: (stalled: boolean) => void): Promise<void> {
+  let db: Connection | undefined;
+  /* oxlint-disable eslint/no-await-in-loop -- never a second question behind an unanswered one */
+  for (;;) {
+    await sleep(PAGE_READ_MS, over);
+    if (over.aborted) break;
+    if (document.visibilityState !== "visible") continue;
+    const until = new AbortController();
+    const withdraw = (): void => {
+      if (over.aborted || document.visibilityState !== "visible") until.abort();
+    };
+    over.addEventListener("abort", withdraw, { once: true });
+    document.addEventListener("visibilitychange", withdraw);
+    const probe = await probeMainDatabase((db ??= new Connection()), until.signal);
+    // A withdrawn question says nothing about the storage.
+    if (!until.signal.aborted) show(probe.result === "timeout");
+    await Promise.race([probe.settled, aborted(over)]);
+    over.removeEventListener("abort", withdraw);
+    document.removeEventListener("visibilitychange", withdraw);
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  db?.close();
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve();
+    else
+      signal.addEventListener("abort", () => {
+        resolve();
+      });
+  });
+}

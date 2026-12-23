@@ -1,6 +1,8 @@
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { freshFactory, holdReadwrites } from "../../lib/storage/test-support.ts";
+import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 import {
   fact,
   feedPage,
@@ -202,4 +204,23 @@ test("R1: the security list shares the same single read and shows no stale failu
   slow.settle({ result: "current", snapshot: { shared: fixtures.shared } });
   expect(await screen.findByText("nsec を取り込みました")).toBeTruthy();
   expect(screen.queryByText("この端末の記録を読めませんでした")).toBeNull();
+});
+
+test("t542: a device log that waits for a storage without an answer is not only 読み込んでいます…", async () => {
+  vi.stubGlobal("indexedDB", freshFactory());
+  const stall = holdReadwrites("rime");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  fixtures.catchUpHook = () => new Promise(() => {});
+  try {
+    render(History);
+    expect(screen.getByRole("status").textContent).toBe("読み込んでいます…");
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screen.getByRole("status").textContent).toBe(READ_STALLED_NOTICE);
+    });
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    stall.restore();
+  }
 });

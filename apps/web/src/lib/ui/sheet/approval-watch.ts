@@ -5,6 +5,7 @@
  * - シートの開き始めから閉じる確定まで、自動遷移を止める（`held`）。
  * - 最後の止めが外れたら、外の出来事を待たずに一度見直す（`recheck`）。
  * - 承認待ちの件数と確認ページの問い合わせを、シートの上の帯に写す（今のバナーと同じ数と URL）。
+ * - 承認待ちの箱が時間内に答えなければ、件数も依頼も出さず、保存の文に替える（`approvals.stalled`。t542）。
  * - 前面に戻ったときの着地（t541）は、離れると何かを失うページでは行わない（`pageKept`）。
  * - 見張りが動いている間は、シートが帯の枠を先に確保する（`approvals.watching`。R1d-2）。
  */
@@ -53,6 +54,9 @@ export function watchApprovalsForSheets(
       waiting: (rows) => {
         approvals.waiting = rows;
       },
+      stalled: (now) => {
+        approvals.stalled = now;
+      },
     },
   );
   const stopRelease = onAutoNavigationRelease(() => {
@@ -65,6 +69,7 @@ export function watchApprovalsForSheets(
       watcher.stop();
       setPendingApprovals(undefined);
       approvals.waiting = [];
+      approvals.stalled = false;
       endWatching();
     },
   };

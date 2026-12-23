@@ -19,7 +19,9 @@
 <main>
   <p class="small"><a href={resolve("/settings")}>‹ 設定</a></p>
   <h1>nsec の移管について</h1>
-  {#if app.phase !== "ready"}
+  {#if app.phase === "loading"}
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <p class="lead">{TRANSFER_SCOPE.lead}</p>

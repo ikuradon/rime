@@ -108,9 +108,15 @@
           </p>
         </div>
       {:else if status.kind === "expired"}
-        <p class="notice">この URI は期限が切れました。使うときは、作り直してください。</p>
+        <p class="notice">
+          この URI
+          は期限が切れました。使うときは、作り直してください。期限の後に貼ると、つながったように見えても、つながっているアプリの許可は替わりません。
+        </p>
       {:else if flow.bunkerCancelled}
-        <p class="notice">この URI を取り消しました。</p>
+        <p class="notice">
+          この URI
+          を取り消しました。この後に貼ると、つながったように見えても、つながっているアプリの許可は替わりません。
+        </p>
       {:else}
         <p class="notice">
           この URI はもう使えません。つないだアプリは「接続アプリ」で確かめられます。

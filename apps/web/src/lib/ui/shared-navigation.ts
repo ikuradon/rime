@@ -4,6 +4,7 @@ import { Jobs } from "../signer/jobs.ts";
 import { current } from "../signer/ledger.ts";
 import { requestExpiredNotice } from "../signer/shared-proposal.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
+import type { PermissionSnapshot } from "../sync/types.ts";
 import {
   SHARED_APPROVAL_CHANNEL,
   SharedMailbox,
@@ -11,7 +12,7 @@ import {
   type SharedApprovalRow,
 } from "../worker/shared-mailbox.ts";
 import { WorkerDiagnostics, type DiagnosticFields } from "../worker/diagnostics.ts";
-import { settleOnStall } from "../storage/index.ts";
+import { isStorageStalled, settleOnStall } from "../storage/index.ts";
 import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
 import {
   pageDocument,
@@ -240,7 +241,10 @@ const MAX_APPROVAL_LIFETIME_SEC = 3600;
  * The time the request spent between the app and the server is not known.
  */
 export async function requestArrivedAt(account: Account, job: string): Promise<number | undefined> {
-  const { shared } = await current(account.log);
+  return arrivedAt(await current(account.log), job);
+}
+
+function arrivedAt({ shared }: PermissionSnapshot, job: string): number | undefined {
   const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) => {
     if (record.kind !== "approval_pending" || record.jobId !== job) return [];
     const firstWait = record.validUntilMax - createdAt > MAX_APPROVAL_LIFETIME_SEC;
@@ -249,6 +253,41 @@ export async function requestArrivedAt(account: Account, job: string): Promise<n
     ];
   });
   return times.length === 0 ? undefined : Math.min(...times);
+}
+
+/**
+ * What the confirmation page tells about one wait of a request, from a single read of the ledger. `reconnected`: the user
+ * was asked before, and a connection of the app was approved between that wait and this one, so the earlier answer does
+ * not count (4.4.7). It is absent while the ledger does not have this wait. A checkpoint can drop the earlier wait; then
+ * the page does not know, and says nothing.
+ */
+export async function requestRecord(
+  account: Account,
+  job: string,
+  fence: number,
+): Promise<{ arrivedAt: number | undefined; reconnected?: boolean }> {
+  const snapshot = await current(account.log);
+  const waits = [...(snapshot.shared?.pendingApprovals.values() ?? [])].filter(
+    ({ record }) => record.jobId === job,
+  );
+  const wait = waits.find(({ record }) => record.approvalFence === fence);
+  const arrived = arrivedAt(snapshot, job);
+  if (wait === undefined) return { arrivedAt: arrived };
+  const { client } = wait.record;
+  const connections = [...snapshot.pending.values()].flatMap(({ originSeq, record }) =>
+    record.kind === "decision" && record.client === client && record.effect?.kind === "connect"
+      ? [originSeq]
+      : [],
+  );
+  connections.push(snapshot.connectionSeq?.(client) ?? 0);
+  return {
+    arrivedAt: arrived,
+    reconnected: waits.some(
+      ({ originSeq, record }) =>
+        record.approvalFence < fence &&
+        connections.some((seq) => originSeq < seq && seq < wait.originSeq),
+    ),
+  };
 }
 
 /** The newest other request that still waits for this device's decision, by the mailbox and the server. */
@@ -315,6 +354,11 @@ export interface SharedApprovalWatchOptions {
   stay?: () => boolean;
   /** Every request that waits for this device, newest first, on each change (the line on the confirmation). */
   waiting?: (rows: readonly WaitingApproval[]) => void;
+  /**
+   * The mailbox did not answer in its time (`true`): what was shown before is taken back, because newer requests may
+   * wait. `false` with the next read that succeeds.
+   */
+  stalled?: (now: boolean) => void;
   /** The mailbox the check reads. Defaults to the account's; the sheet harness passes a fixed one. */
   mailbox?: Pick<SharedMailbox, "list" | "read">;
   /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
@@ -347,8 +391,9 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  */
 export const RETURN_WAIT_MS = 1000;
 /**
- * Until then after the return, a request that shows up late can still open, and one without an answer is asked about
- * again. One that got a "no" is not.
+ * Until then after the return, a request that shows up late can still open, and one the server gave no answer about is
+ * asked about again. One that got a "no" is not, and neither is a late one that the log could not confirm (the read
+ * failed, or took longer than `CHECK_STEP_MS`): it stays in the line of waiting requests.
  */
 export const RETURN_WINDOW_MS = 10_000;
 /** The parts of a check that have no limit of their own (the ledger, the browser's worker) get this one. */
@@ -394,6 +439,7 @@ export function watchSharedApprovals(
     held = () => false,
     stay = () => false,
     waiting = () => {},
+    stalled = () => {},
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
     home = isHome,
@@ -566,6 +612,14 @@ export function watchSharedApprovals(
     );
   }
 
+  /** No number and no request from an earlier read is shown as the current state. */
+  function takeBack(): void {
+    showBanner([]);
+    // Whatever the next read finds is shown again.
+    shownBanner = undefined;
+    stalled(true);
+  }
+
   /**
    * `wake`: send `approval.tick` first. `probe`: ask for the outcome (and offer the automatic navigation); a read
    * without it still probes when it finds a new job/fence.
@@ -625,6 +679,7 @@ export function watchSharedApprovals(
       read = true;
       // A read from before a hidden interval is not shown or followed; the return reads again.
       if (!visible() || readInterval !== interval) return;
+      stalled(false);
       const ordered = rows.toSorted(newestFirst);
       const active = ordered.filter((row) => row.deadline > api.now());
       const ready = active.filter((row) => row.phase === "ready");
@@ -684,7 +739,8 @@ export function watchSharedApprovals(
           await open(target, can);
       }
       retry = 5000;
-    } catch {
+    } catch (error) {
+      if (!read && isStorageStalled(error) && visible() && readInterval === interval) takeBack();
       if (probing) {
         retry = Math.min(retry + 5000, 15000);
         pending = true;

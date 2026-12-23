@@ -18,12 +18,14 @@
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
   import {
+    approvalMayWait,
     approvals,
     autoNavigation,
     enrolling,
     pageKept,
     provideLandingProbe,
   } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { READ_STALLED_NOTICE } from "../lib/ui/storage-stall.ts";
   import {
     pageDocument,
     reportApprovalSurface,
@@ -265,9 +267,8 @@
     const newer = followNewerVersion({
       ask: updates.ask,
       stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
-      underWay: () =>
-        focused ? approvals.pending !== undefined : enrolling() || app.kitWait !== undefined,
-      busy: () => pageKept() || approvals.pending !== undefined || app.kitWait !== undefined,
+      underWay: () => (focused ? approvalMayWait() : enrolling() || app.kitWait !== undefined),
+      busy: () => pageKept() || approvalMayWait() || app.kitWait !== undefined,
     });
     const db = new Connection();
     // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
@@ -374,6 +375,8 @@
             <span>タップして、内容を確かめてください</span>
           </span>
         </a>
+      {:else if approvals.stalled && !focused}
+        <p class="error" role="alert">承認待ちを確かめられません。{READ_STALLED_NOTICE}</p>
       {/if}
       {@render children()}
     </div>

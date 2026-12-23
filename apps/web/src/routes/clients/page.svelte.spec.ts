@@ -14,6 +14,8 @@ import type { PendingApproval } from "../../lib/ui/client-pending.ts";
 import type * as ClientReapproval from "../../lib/ui/client-reapproval.ts";
 import { required } from "../../lib/ui/flow-support.ts";
 import { withDecryptAll } from "../../lib/ui/kind-grants.ts";
+import { OLD_BELOW, READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
+import { holdReadwrites } from "../../lib/storage/test-support.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
@@ -424,6 +426,45 @@ test("a failed list refresh keeps the rows, so the user can still block an app",
   await waitFor(() => {
     expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
   });
+});
+
+test("t542: a list that waits for a storage without an answer says so, and that the rows are old", async () => {
+  render(Page);
+  await screen.findByRole("button", { name: "権限" });
+  await waitForListIdle();
+  mocks.listClients.mockReturnValue(new Promise(() => {}));
+  const stall = holdReadwrites("rime");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    screen.getByRole("button", { name: "一覧を更新する" }).click();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screen.getByRole("alert").textContent).toBe(READ_STALLED_NOTICE + OLD_BELOW);
+    });
+  } finally {
+    vi.useRealTimers();
+    stall.restore();
+  }
+});
+
+test("t542: an empty list has nothing below that could be old", async () => {
+  mocks.listClients.mockResolvedValue([]);
+  render(Page);
+  await screen.findByText(/まだアプリはありません/u);
+  await waitForListIdle();
+  mocks.listClients.mockReturnValue(new Promise(() => {}));
+  const stall = holdReadwrites("rime");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    screen.getByRole("button", { name: "一覧を更新する" }).click();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      expect(screen.getByRole("alert").textContent).toBe(READ_STALLED_NOTICE);
+    });
+  } finally {
+    vi.useRealTimers();
+    stall.restore();
+  }
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
