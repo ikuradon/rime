@@ -109,7 +109,7 @@ export async function c3Client(uri: string, relayUrl: string) {
   ) {
     throw new Error("The product did not issue a bunker invite for the local Relay");
   }
-  const { pubkey: signer, secret: bunkerSecret } = pointer;
+  const { pubkey: signer } = pointer;
   const secret = generateSecretKey();
   const key = getPublicKey(secret);
   const conversation = nip44.utils.getConversationKey(secret, signer);
@@ -141,9 +141,13 @@ export async function c3Client(uri: string, relayUrl: string) {
       transport = await subscribeReplies(relayUrl, signer, key, conversation, replies);
       await transport.ready;
     },
-    /** `perms`: what the app asks for; null leaves it out. */
-    connect: (perms: string | null = "sign_event:1") =>
-      send("connect", [signer, bunkerSecret, ...(perms === null ? [] : [perms])]),
+    /** `perms`: what the app asks for; null leaves it out. `from`: a URI other than the first one. */
+    connect: (perms: string | null = "sign_event:1", from: string = uri) =>
+      send("connect", [
+        signer,
+        new URL(from).searchParams.get("secret") ?? "",
+        ...(perms === null ? [] : [perms]),
+      ]),
     /** Asks for a signature of any kind; the answer may need an approval. */
     async askKind(kind: number) {
       await send("sign_event", [JSON.stringify(kindDraft(kind))]);

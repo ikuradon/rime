@@ -7,7 +7,7 @@
   import { app } from "../app.svelte.ts";
   import { BUNKER_PENDING_NOTICE, type ConnectFlow } from "../connect-flow.svelte.ts";
   import { templateCards } from "../confirm-view.ts";
-  import { FILE_EXCEPTION } from "../scope-text.ts";
+  import { FILE_EXCEPTION, REPLACES_SCOPE } from "../scope-text.ts";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import BunkerUri from "./BunkerUri.svelte";
   import ConnectPreview from "./ConnectPreview.svelte";
@@ -170,6 +170,7 @@
           />
         {/key}
         {#if flow.shared}
+          <p class="muted small" data-testid="nostrconnect-replaces">{REPLACES_SCOPE}</p>
           <p class="muted small" data-testid="nostrconnect-file-exception">{FILE_EXCEPTION}</p>
         {/if}
         {#if flow.shared && flow.canReview(flow.targetStatus)}

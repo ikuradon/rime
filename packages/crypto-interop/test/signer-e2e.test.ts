@@ -1003,7 +1003,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       const outcome = await fixture.server
         .signed(d1.key)
         .request<JobOutcome>("GET", `/v1/jobs/${id}/outcome`);
-      expect(outcome).toMatchObject({ state: "completed", session_applied: false });
+      expect(outcome).toMatchObject({ state: "completed", session_applied: true });
       expect((await current(d1.log)).clients.get(clientKey)?.connected).toBe(false);
       await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
     } finally {
