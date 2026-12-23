@@ -81,6 +81,7 @@ import {
   freshFactory,
   rawCommit,
   rawDb,
+  rawGet,
   rawPut,
   tab,
 } from "../../../apps/web/src/lib/storage/test-support.ts";
@@ -306,6 +307,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let failedJob: string | undefined;
   let syncFault: ((device: number, page: SyncRecords) => void) | undefined;
   let beforeAppend: ((device: number) => Promise<void>) | undefined;
+  /** The server has already answered a read of the log. The device gets the answer after this. */
+  let afterRead: ((device: number) => Promise<void>) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
   const units = new Map<
@@ -321,6 +324,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   const arrivals: { device: number; push: JobPush }[] = [];
   const posts: { device: number; id: string; action: string; step?: string; status?: number }[] =
     [];
+  /** What each device asked of the log and of its jobs, in order. `refused`: another record or head was first. */
+  const trail: { device: number; at: string; refused?: boolean }[] = [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
   const decided = new Set<string>();
@@ -373,6 +378,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return async (input, init) => {
       const send = () => fetch(input, init);
       const path = new URL(requestUrl(input)).pathname;
+      if (path.startsWith("/v1/sync/records/after/")) trail.push({ device: index, at: "read" });
+      if (afterRead !== undefined && path.startsWith("/v1/sync/records/after/")) {
+        const reply = await send();
+        await afterRead(index);
+        return reply;
+      }
       if (syncFault !== undefined && path.startsWith("/v1/sync/records/after/")) {
         const reply = await send();
         if (!reply.ok) return reply;
@@ -381,7 +392,15 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         syncFault(index, records);
         return Response.json(records);
       }
-      if (path === "/v1/sync/records") await beforeAppend?.(index);
+      if (path === "/v1/sync/records") {
+        const entry: (typeof trail)[number] = { device: index, at: "append" };
+        trail.push(entry);
+        await beforeAppend?.(index);
+        const reply = await send();
+        const result: unknown = await reply.clone().json();
+        entry.refused = !isRecord(result) || result["result"] !== "appended";
+        return reply;
+      }
       const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(path);
       if (failedJob !== undefined && match?.[1] === failedJob && match[2] === "outcome")
         return Response.json({ job_id: failedJob, state: "closed", session_applied: false });
@@ -393,6 +412,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const step = stepOf(body);
       if (step !== undefined) entry.step = step;
       posts.push(entry);
+      const passed: (typeof trail)[number] = { device: index, at: step ?? match[2] };
+      trail.push(passed);
       // The client wipes its buffer once it stops waiting. Bytes that are already on their way stay as they are.
       const sent = { ...init, body: bytes.slice() };
       const reply = await intercept(index, {
@@ -402,6 +423,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         send: () => fetch(input, sent),
       });
       entry.status = reply.status;
+      passed.refused = reply.status === 409;
       return reply;
     };
   }
@@ -2877,6 +2899,477 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     },
     60_000,
   );
+
+  // ───── t555: a job does not read the log again where the server compares the head anyway ─────
+
+  const JUDGED = ["bind_request", "read", "append", "read", "authorize"];
+  const ANSWERED = ["append", "read", "authorize", "complete"];
+
+  test.each(["sign_user_event", "ecdh_partial"])(
+    "t555: one automatic answer with %s reads the log three times",
+    async (effect) => {
+      const key = clientKey();
+      const peer = getPublicKey(generateSecretKey());
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      try {
+        const from = trail.length;
+        await (effect === "ecdh_partial"
+          ? client.nip44Encrypt(peer, "counted")
+          : client.signEvent(draft("counted")));
+        const steps = trail.slice(from).map(({ at }) => at);
+        expect(steps.slice(0, steps.indexOf("complete") + 1)).toEqual([
+          "claim",
+          ...JUDGED,
+          effect,
+          ...ANSWERED,
+        ]);
+      } finally {
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  /** Every place where a read was dropped, as the call after it: its name, and which of them in one automatic answer. */
+  const DROPPED = [
+    ["append", 1],
+    ["authorize", 1],
+    ["effect", 1],
+    ["append", 2],
+    ["authorize", 2],
+  ] as const;
+
+  /** Runs `change` right before `device` sends its `nth` call of that name. */
+  function arriveBefore(
+    device: number,
+    [name, nth]: readonly [string, number],
+    change: () => Promise<unknown>,
+  ) {
+    const arrival: { at?: number } = {};
+    let seen = 0;
+    const pass = async (index: number, call: string) => {
+      const named =
+        call === "sign_user_event" || call === "ecdh_partial" ? [call, "effect"] : [call];
+      if (index !== device || !named.includes(name)) return;
+      seen += 1;
+      if (seen !== nth) return;
+      arrival.at = trail.length - 1;
+      await change();
+    };
+    beforeAppend = (index) => pass(index, "append");
+    intercept = async (index, post) => {
+      await pass(index, stepOf(post.body) ?? post.action);
+      return post.send();
+    };
+    return arrival;
+  }
+
+  /** The call that the change overtook is refused, and that device then reads the log before anything else. */
+  function expectReadAgain(device: number, { at }: { at?: number }): void {
+    const [overtaken, next] = trail
+      .slice(required(at, "arrival"))
+      .filter((e) => e.device === device);
+    expect(overtaken).toMatchObject({ refused: true });
+    expect(next).toMatchObject({ at: "read" });
+  }
+
+  test.each(
+    (
+      [
+        ["block", "sign_user_event"],
+        ["logout", "ecdh_partial"],
+      ] as const
+    ).flatMap(([kind, effect]) => DROPPED.map(([name, nth]) => [kind, name, nth, effect] as const)),
+  )(
+    "t555: a %s right before %s %i of an automatic %s is obeyed, and the app gets the refusal",
+    async (kind, name, nth, effect) => {
+      const key = clientKey();
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      // The device records the finished connection after its answer. That append is not the one to overtake.
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      const seen = seenJobs();
+      const arrival = arriveBefore(1, [name, nth], () => restrictApp(key, kind));
+      try {
+        const { answer, ms } = await timed(
+          answerOf(
+            effect === "ecdh_partial"
+              ? client.nip44Decrypt(peer, box)
+              : client.signEvent(draft("overtaken")),
+          ),
+        );
+        const recorded = kind === "block" ? "blocked" : "not_connected";
+        expect(answer).toBe(name === "append" && nth === 1 ? recorded : "permission_changed");
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        expectReadAgain(1, arrival);
+        const job = required(newJobs(seen)[0]);
+        const effects = jobPosts(job).filter(({ step }) => step === effect);
+        // Only what the server had carried out before the change, and it never reaches the app.
+        const before = nth === 2 ? 1 : 0;
+        expect(effects.filter(({ status }) => status === 200)).toHaveLength(before);
+        expect((await jobOutcome(job)).user_signature === undefined).toBe(
+          before === 0 || effect === "ecdh_partial",
+        );
+      } finally {
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  /** A device of its own for one case, which ends with its revocation. */
+  async function guest() {
+    const device = await pair(fixture.server, d1.account, d1, (await current(d1.log)).anchor);
+    await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+    await addDevice(GUEST, device);
+    return {
+      revoke: async () => {
+        await revokeDevice(fixture.server.signed(d1.key), device.key.publicKey);
+        await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      },
+      leave: async () => {
+        await deviceUnit(GUEST).disconnect();
+        units.delete(GUEST);
+        dispose(device);
+      },
+    };
+  }
+  const GUEST = 5;
+
+  // The server alone refuses a revoked device: at the log's route, and at the job's steps. So one place of each is
+  // enough, and of the steps the one that would give a signature.
+  test.each([
+    ["append", 1],
+    ["effect", 1],
+  ] as const)(
+    "t555: a device revoked right before its %s %i does nothing more, and another device answers",
+    async (name, nth) => {
+      const key = clientKey();
+      const client = await bunker(key);
+      const { revoke, leave } = await guest();
+      const seen = seenJobs();
+      const arrival = arriveBefore(GUEST, [name, nth], revoke);
+      let work: Promise<void> | undefined;
+      let started = false;
+      route = (device, push) => {
+        if (device !== GUEST || seen.has(push.job_id)) return false;
+        started = true;
+        work ??= deviceUnit(GUEST).worker.push(push);
+        return false;
+      };
+      try {
+        const signing = client.signEvent(draft("another device answers"));
+        void signing.catch(() => {});
+        const job = await nextJob(seen);
+        await expect.poll(() => started, { timeout: 8_000 }).toBe(true);
+        await work;
+        const after = trail.slice(required(arrival.at)).filter(({ device }) => device === GUEST);
+        expect(after.some(({ at }) => at === "complete")).toBe(false);
+        expect(
+          jobPosts(job, GUEST).filter(
+            ({ step, status }) => step === "sign_user_event" && status === 200,
+          ),
+        ).toHaveLength(0);
+        await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        expect(verifyEvent({ ...(await signing) })).toBe(true);
+        expect(signSteps(job)).toBe(1);
+        expect(
+          jobPosts(job, 1).filter(({ action, status }) => action === "complete" && status === 200),
+        ).toHaveLength(1);
+      } finally {
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        await leave();
+      }
+    },
+    60_000,
+  );
+
+  test.each(DROPPED)(
+    "t555: the device whose press allowed a signature is revoked right before %s %i: nothing is signed for it",
+    async (name, nth) => {
+      approver = holdRequests;
+      const client = await bunker();
+      const { revoke, leave } = await guest();
+      const seen = seenJobs();
+      route = (device, push) => !seen.has(push.job_id) && device === GUEST;
+      try {
+        const answered = answerOf(client.signEvent(draft("pressed on the other device")));
+        const job = await nextJob(seen);
+        await expect.poll(async () => (await jobOutcome(job)).state).toBe("awaiting_approval");
+        await expect.poll(() => approvals.some((entry) => entry.job === job)).toBe(true);
+        route = () => false;
+        // The press enters the log on that device, and this one carries it out.
+        const { mailbox, account, device, worker } = deviceUnit(GUEST);
+        const ids = { account: account.id, device: device.key.publicKey, job };
+        const form = required(await mailbox.read(ids));
+        expect(await mailbox.submit(form, { action: "once" }, fixture.server.signed().now())).toBe(
+          true,
+        );
+        intercept = (index, post) =>
+          index === GUEST && post.action === "claim" ? stopDevice() : post.send();
+        await worker.resume(account.id, job);
+        // The permit for a repeated request is recorded first, so the decision is the second record.
+        const arrival = arriveBefore(1, [name, name === "append" ? nth + 1 : nth], revoke);
+        approver = denyAll;
+        await deviceUnit(1).worker.resume(accountId, job);
+        expectReadAgain(1, arrival);
+        // Before the decision was recorded, the user is asked again.
+        if (name === "append" && nth === 1) await settle(1, job);
+        expect(await answered).toBe(
+          name === "append" && nth === 1 ? "approval_denied" : "permission_changed",
+        );
+        expect(signSteps(job)).toBe(nth === 2 ? 1 : 0);
+      } finally {
+        approver = approveOnce;
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        await leave();
+      }
+    },
+    60_000,
+  );
+
+  /** The first delivery of the next job goes to device 1, and no later one. */
+  function oneDelivery(): void {
+    const seen = seenJobs();
+    let taken = false;
+    route = (device, push) => {
+      if (device !== 1 || taken || seen.has(push.job_id)) return false;
+      taken = true;
+      return true;
+    };
+  }
+
+  /** Whether device 1 has sent `nth` records since `from`, and the read that confirms the last one. */
+  function readBack(from: number, nth: number): boolean {
+    const steps = trail.slice(from).filter(({ device }) => device === 1);
+    return steps.filter(({ at }) => at === "append").length === nth && steps.at(-1)?.at === "read";
+  }
+
+  test.each([
+    ["block", 1],
+    ["logout", 2],
+  ] as const)(
+    "t555: a %s that ends the session while the device reads back its record %i refuses the confirmation of that session at once",
+    async (kind, nth) => {
+      const other = await ensureBackup();
+      const key = clientKey();
+      const client = getPublicKey(key);
+      await (await bunker(key)).close();
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(client)?.connected)
+        .toBe(true);
+      const api = fixture.server.signed(other.key);
+      const session = async () =>
+        required(
+          (await api.request<ClientSessionList>("GET", "/v1/sessions")).sessions.find(
+            (row) => row.client_key === client,
+          ),
+        );
+      const { generation } = await session();
+      const from = trail.length;
+      let ended = false;
+      afterRead = async (device) => {
+        if (device !== 1 || ended || !readBack(from, nth)) return;
+        ended = true;
+        // On another device, as the page does it: first the log, then the session.
+        const operationId = opId();
+        await append(other.log, { kind: "restrict", client, effect: { kind }, operationId });
+        await api.request("POST", "/v1/sessions/end", {
+          op_id: operationId,
+          account_id: accountId,
+          client_key: client,
+          end: kind,
+          expected_generation: generation,
+        });
+      };
+      const seen = seenJobs();
+      oneDelivery();
+      try {
+        const { answer, ms } = await timed(
+          rawRequest(key, { method: "connect", params: [userKey] }),
+        );
+        expect(ended).toBe(true);
+        expect(answer).toMatchObject({ error: "permission_changed" });
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        expect(await jobOutcome(required(newJobs(seen)[0]))).toMatchObject({ state: "completed" });
+        expect((await session()).state).not.toBe("known");
+        expect((await current(d1.log)).clients.get(client)?.connected).not.toBe(true);
+      } finally {
+        afterRead = undefined;
+        route = primaryOnly;
+      }
+    },
+    60_000,
+  );
+
+  /**
+   * The page or another worker of `device` saves a newer log right after the worker saved the one that it goes on with:
+   * its `nth` record as read back, or right after the server authorized it for the `nth` time. The server knows nothing of
+   * it and accepts the older head, as a server that lies would. `undo` brings the row of the worker back.
+   */
+  function newerRow(device: Device, point: "read-back" | "authorize", nth: number) {
+    const row = [fixture.server.publicOrigin, accountId, device.key.publicKey, "log"];
+    const from = trail.length;
+    const saved: { at?: number; before?: { head: { seq: number } } } = {};
+    const newer = (log: { head: { seq: number } }) => {
+      saved.at = trail.length;
+      saved.before = log;
+      return { ...log, head: { seq: log.head.seq + 1, hash: "ee".repeat(32) } };
+    };
+    // oxlint-disable-next-line typescript/unbound-method -- called with its own store below
+    const { put } = IDBObjectStore.prototype;
+    const puts = vi.spyOn(IDBObjectStore.prototype, "put");
+    if (point === "read-back")
+      puts.mockImplementation(function save(
+        this: IDBObjectStore,
+        value: { head: { seq: number } },
+        key,
+      ) {
+        const done = put.call(this, value, key);
+        if (
+          saved.at === undefined &&
+          JSON.stringify(key) === JSON.stringify(row) &&
+          readBack(from, nth)
+        )
+          put.call(this, newer(value), key);
+        return done;
+      });
+    let authorized = 0;
+    intercept = async (index, post) => {
+      const reply = await post.send();
+      if (point === "authorize" && index === 1 && stepOf(post.body) === "authorize") {
+        authorized += 1;
+        if (authorized === nth) {
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the row that the worker saved
+          const log = (await rawGet(device.db, STORES.permissionLog, row)) as {
+            head: { seq: number };
+          };
+          await rawPut(device.db, STORES.permissionLog, row, newer(log));
+        }
+      }
+      return reply;
+    };
+    return {
+      saved,
+      undo: async () => {
+        puts.mockRestore();
+        intercept = forwardJob;
+        if (saved.before !== undefined)
+          await rawPut(device.db, STORES.permissionLog, row, saved.before);
+      },
+    };
+  }
+
+  test.each([
+    ["sign_user_event", "read-back", 1],
+    ["sign_user_event", "authorize", 1],
+    ["sign_user_event", "read-back", 2],
+    ["sign_user_event", "authorize", 2],
+    ["ecdh_partial", "read-back", 1],
+    ["ecdh_partial", "authorize", 1],
+    ["ecdh_partial", "read-back", 2],
+  ] as const)(
+    "t555: with %s, a newer log saved on this device right after %s %i stops the job, although the server accepts the older one",
+    async (effect, point, nth) => {
+      const key = clientKey();
+      const peer = getPublicKey(generateSecretKey());
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      const seen = seenJobs();
+      oneDelivery();
+      const { saved, undo } = newerRow(d1, point, nth);
+      try {
+        const answer = answerOf(
+          effect === "ecdh_partial"
+            ? client.nip44Encrypt(peer, "stopped once")
+            : client.signEvent(draft("stopped once")),
+        );
+        const job = await nextJob(seen);
+        const released = () => jobPosts(job, 1).some(({ action }) => action === "release");
+        await expect.poll(released, { timeout: 8_000 }).toBe(true);
+        const after = trail.slice(required(saved.at)).filter(({ device }) => device === 1);
+        expect(after.map(({ at }) => at).filter((at) => at !== "read")).toEqual(["release"]);
+        await undo();
+        await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        expect(await answer).toBe("answered without an error");
+        if (effect === "sign_user_event") expect(signSteps(job)).toBe(1);
+      } finally {
+        await undo();
+        route = primaryOnly;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  test("t555: a removal of this device that only its storage knows stops a signature that the user pressed here", async () => {
+    approver = holdRequests;
+    const client = await bunker();
+    const { revoke, leave } = await guest();
+    const { device, mailbox, worker } = deviceUnit(GUEST);
+    const seen = seenJobs();
+    route = (index, push) => index === GUEST && !seen.has(push.job_id);
+    try {
+      const signing = client.signEvent(draft("pressed on a removed device"));
+      void signing.catch(() => {});
+      const job = await nextJob(seen);
+      await expect.poll(async () => (await jobOutcome(job)).state).toBe("awaiting_approval");
+      await expect.poll(() => approvals.some((entry) => entry.job === job)).toBe(true);
+      route = () => false;
+      intercept = async (index, post) => {
+        const reply = await post.send();
+        if (index === GUEST && stepOf(post.body) === "authorize")
+          await rawPut(
+            device.db,
+            STORES.permissionLog,
+            [fixture.server.publicOrigin, accountId, device.key.publicKey, "revoked"],
+            true,
+          );
+        return reply;
+      };
+      const ids = { account: accountId, device: device.key.publicKey, job };
+      const form = required(await mailbox.read(ids));
+      const now = fixture.server.signed().now();
+      expect(await mailbox.submit(form, { action: "once" }, now)).toBe(true);
+      await worker.resume(accountId, job).catch(() => {});
+      const steps = jobPosts(job, GUEST).map(({ step, action }) => step ?? action);
+      expect(steps).toContain("authorize");
+      expect(steps).not.toContain("sign_user_event");
+      expect(steps).not.toContain("complete");
+      // The press is in the log, so another device carries it out.
+      intercept = forwardJob;
+      await deviceUnit(1).worker.resume(accountId, job);
+      expect(verifyEvent({ ...(await signing) })).toBe(true);
+      expect(signSteps(job)).toBe(1);
+    } finally {
+      approver = approveOnce;
+      intercept = forwardJob;
+      route = primaryOnly;
+      await client.close();
+      await revoke();
+      await leave();
+    }
+  }, 60_000);
 
   test("L79 (A): with the server row still known, a logged block and narrowing stop a new job on the other device before A signs", async () => {
     const backup = await ensureBackup();
