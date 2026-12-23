@@ -92,9 +92,9 @@ export const PAGE_READ_MS = 4000;
  * Settles with `work`, which this never stops. While `work` runs, `show` is told whether the main database answers: a
  * page that stands at 「読み込んでいます…」 then says why. The wait alone proves nothing, because `work` may wait for the
  * server. The question goes through a connection of its own, so that ending it ends nothing of the page, and only while
- * the page is visible (a hidden or freezing page starts no readwrite). One without an answer waits on, as in
- * `DecisionGuard`, until the storage answers, `work` ends or the page is hidden: ending it at its timeout would close
- * the connection (t544), and the next one would follow every few seconds.
+ * the page is visible (a hidden or freezing page starts no readwrite). One without an answer waits on until
+ * the storage answers, `work` ends or the page is hidden: ending it at its timeout would close the connection (t544),
+ * and the next one would follow every few seconds. Unlike `DecisionGuard`, it is not replaced after a pause.
  */
 export function tellStall<T>(work: Promise<T>, show: (stalled: boolean) => void): Promise<T> {
   const over = new AbortController();
