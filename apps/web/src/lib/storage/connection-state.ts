@@ -6,6 +6,12 @@ interface ConnectionState {
   open(this: void): Promise<IDBDatabase>;
   close(this: void): void;
   lifetime(this: void): AbortSignal;
+  /**
+   * t544: the browser ended a transaction of `db`, which therefore serves none any more. Close it now; the next `open`
+   * makes a new one. The lifetime goes on: every transaction checks the rows it depends on again anyway.
+   */
+  replace(this: void, db: IDBDatabase): void;
+  replaced(this: void, db: IDBDatabase): boolean;
   lockName?: string;
 }
 
@@ -32,6 +38,8 @@ export function connect(
   onBlocked?: () => void,
 ): ConnectionState {
   let opened: Promise<IDBDatabase> | undefined;
+  let held: IDBDatabase | undefined;
+  const replaced = new WeakSet<IDBDatabase>();
   let lifetime = new AbortController();
   function invalidate(): void {
     lifetime.abort();
@@ -49,10 +57,12 @@ export function connect(
         const drop = (): void => {
           if (opened === pending) {
             opened = undefined;
+            held = undefined;
             invalidate();
           }
           db.close();
         };
+        if (opened === pending) held = db;
         db.addEventListener("versionchange", drop);
         db.addEventListener("close", drop);
         resolve(db);
@@ -78,9 +88,20 @@ export function connect(
   return {
     open,
     lifetime: () => lifetime.signal,
+    replace(db) {
+      // If its owner has closed it, nobody waits for another one.
+      if (held === db) {
+        replaced.add(db);
+        opened = undefined;
+        held = undefined;
+      }
+      db.close();
+    },
+    replaced: (db) => replaced.has(db),
     close() {
       const pending = opened;
       opened = undefined;
+      held = undefined;
       invalidate();
       void pending?.then(closeDatabase, () => {});
     },

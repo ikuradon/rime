@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- one queue owns the rows from their first try to the page's last turn
 /**
  * B1 (t442 option 1): the diagnostics ring lives in its own database.
  *
@@ -170,15 +171,24 @@ export class RingQueue {
   }
 
   private write(batch: readonly Queued[], signal: AbortSignal): Promise<void> {
+    let tried = false;
     return write(
       this.ring,
-      "diagnostics",
+      this.mode === "worker" ? "diagnostics" : "diagnostics-once",
       undefined,
       (tx) => {
         const store = tx.objectStore(STORES.workerDiagnostics);
         onSuccess<unknown>(store.get("events"), (value) => {
-          let rows = eventsFromStore(value);
-          for (const { entry } of batch) rows = addDiagnostic(rows, { ...entry });
+          const stored = eventsFromStore(value);
+          let rows = stored;
+          for (const { entry } of batch) {
+            // t544: a batch that runs again may find its own rows.
+            const known = ({ event, attempt, at }: Diagnostic): boolean =>
+              event === entry.event && attempt === entry.attempt && at === entry.at;
+            if (!tried || !stored.some((row) => known(row)))
+              rows = addDiagnostic(rows, { ...entry });
+          }
+          tried = true;
           store.put(trimRows(rows), "events");
         });
       },

@@ -325,7 +325,8 @@
         diagnostics,
       );
     } catch (error) {
-      // A stalled save has an unknown outcome. A retry is refused unless the row is still ready.
+      // A stalled save has an unknown outcome. A retry is a success if this same choice is stored by then, and is
+      // refused if another one is.
       if (isStorageStalled(error)) saveStalled = true;
       else if (isOutcomeUnavailable(error)) outcomeUnavailable = true;
       else failure = true;

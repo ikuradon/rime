@@ -129,6 +129,9 @@ const localEvents = [
   "storage-stalled",
   "push-done",
   "storage-lost",
+  // t544: the browser ended a transaction of the main database, and how the step went on (`abort-rows.ts`).
+  "storage-aborted",
+  "storage-resumed",
   // t534: what a hidden or replaced page had open in its databases (copied from localStorage).
   "page-hidden",
   // t511: the page's build, notification permission or push subscription changed.
@@ -182,6 +185,8 @@ const pageEvents = [
   "rules-mismatch",
   "storage-stalled",
   "storage-lost",
+  "storage-aborted",
+  "storage-resumed",
   "page-hidden",
   "main-db-probe",
   "app-state",

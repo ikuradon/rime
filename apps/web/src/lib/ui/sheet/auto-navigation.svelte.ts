@@ -8,7 +8,8 @@
  *   見張りが動いている間（版 2）は `approvals.watching` が真で、シートは帯の枠を先に確保する（R1d-2。帯の出し入れで
  *   本文とボタンを動かさない）。
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
- * - 前面に戻ったときの着地（t541）は、離れると何かを失うページ（`keepPage`・入れかけの欄・`KEPT_PAGES`）では行わない。
+ * - 前面に戻ったときの着地（t541）と、古い画面の読み込み直し（t548）は、離れると何かを失うページ（`keepPage`・
+ *   入れかけの欄・`KEPT_PAGES`）では行わない。
  */
 import { hasUnsentInput } from "../unsent-input.ts";
 import type { WaitingApproval } from "../shared-navigation.ts";
@@ -108,11 +109,13 @@ export function keepPage(probe: () => boolean): () => void {
   };
 }
 
+/** 登録・端末の追加・復旧の途中のページにいる。 */
+export function enrolling(): boolean {
+  return KEPT_PAGES.has(location.pathname);
+}
+
 export function pageKept(): boolean {
   return (
-    landing() ||
-    KEPT_PAGES.has(location.pathname) ||
-    [...keepers].some((probe) => probe()) ||
-    hasUnsentInput(document)
+    landing() || enrolling() || [...keepers].some((probe) => probe()) || hasUnsentInput(document)
   );
 }

@@ -1,8 +1,8 @@
 // oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case sets up a stalled database and its observers
 /* oxlint-disable import/max-dependencies -- the wrapper, the mailbox and the Writer over one stall */
 // B1 (t420 section 5 items 3 and 5): a transaction whose engine never fires complete/error/abort. A call wrapped
-// in `settleOnStall` settles on its timeout with `StorageStalledError`; `runTransaction` and every Writer-owned
-// write keep settling only on the transaction's own events (unchanged).
+// in `settleOnStall` settles on its timeout with `StorageStalledError`. `runTransaction` and every Writer-owned write
+// settle on the transaction's own events, or when their signal could still stop the transaction (t544).
 import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vite-plus/test";
@@ -75,7 +75,7 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function putMeta(db: Connection | Writer, signal: AbortSignal): Promise<string> {
+function putMeta(db: Connection | Writer, signal?: AbortSignal): Promise<string> {
   return runTransaction(
     db,
     [STORES.meta],
@@ -86,6 +86,8 @@ function putMeta(db: Connection | Writer, signal: AbortSignal): Promise<string> 
       done("written");
     },
     signal,
+    "approval",
+    true,
   );
 }
 
@@ -146,35 +148,74 @@ test("a wrapped call that answers in time settles with its own value or error", 
   ).rejects.toThrow("bad row");
 });
 
-test("without the wrapper the same stall still never settles (runTransaction is unchanged)", async () => {
+test("without the wrapper a stopped write settles too, but never while its outcome is unknown", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
   stall = stallTransactions("never");
+  await expect(within(putMeta(db, AbortSignal.timeout(100)), 500)).rejects.toMatchObject({
+    name: "TimeoutError",
+  });
+  expect(stall).toMatchObject({ stalled: 1, aborts: 1 });
+  stall.restore();
+  stall = stallTransactions("committing");
   const call = putMeta(db, AbortSignal.timeout(100));
   call.catch(() => {});
   expect(await within(call, 500)).toBe(PENDING);
   expect(stall.aborts).toBe(1);
 });
 
-test("a Writer-owned write keeps settling only on its transaction while wrapped calls settle", async () => {
+/** A step starts beside the others on `db`, and gives up once `stalled` of them have waited in all. */
+async function giveUpBeside(db: Connection, stalled: number, last = (): void => {}) {
+  const control = new AbortController();
+  const beside = putMeta(db, control.signal);
+  beside.catch(() => {});
+  await expect.poll(() => stall?.stalled).toBe(stalled);
+  last();
+  control.abort(new Error("gave up"));
+  await expect(beside).rejects.toThrow("gave up");
+}
+
+test("a write without a signal outlasts any number of steps beside it that give up", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  stall = stallTransactions("never");
+  const patient = putMeta(db);
+  patient.catch(() => {});
+  // More of them than the tries of one step: each takes the connection away from the write.
+  // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other: both wait on the same connection
+  for (let round = 1; round < 10; round += 1) await giveUpBeside(db, 2 * round);
+  await giveUpBeside(db, 20, () => stall?.restore());
+  await expect(patient).resolves.toBe("written");
+});
+
+test("a Writer-owned write whose outcome is unknown stays open, and the next one waits for it", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
   const writer = writerOn(db);
+  const own = (signal?: AbortSignal) =>
+    write(
+      writer,
+      "operation",
+      undefined,
+      (tx) => {
+        tx.objectStore(STORES.ops).put({}, "b1-op");
+      },
+      signal,
+    );
   stall = stallTransactions("never");
-  const owned = write(
-    writer,
-    "operation",
-    undefined,
-    (tx) => {
-      tx.objectStore(STORES.ops).put({}, "b1-op");
-    },
-    AbortSignal.timeout(100),
-  );
+  await expect(own(AbortSignal.timeout(50))).rejects.toMatchObject({ name: "TimeoutError" });
+  stall.restore();
+  stall = stallTransactions("committing");
+  const owned = own(AbortSignal.timeout(100));
   owned.catch(() => {});
   await expect(
     settleOnStall("mailbox-submit", (signal) => putMeta(db, signal), undefined, 100),
   ).rejects.toBeInstanceOf(StorageStalledError);
   expect(await within(owned, 400)).toBe(PENDING);
+  const { stalled } = stall;
+  own().catch(() => {});
+  await sleep(50);
+  expect(stall.stalled).toBe(stalled);
 });
 
 test("only the page's interactive call sites use the wrapper, never a Writer-owned path", () => {
@@ -275,6 +316,34 @@ test("the mailbox submit and list settle when every transaction stalls", async (
       100,
     ),
   ).rejects.toBeInstanceOf(StorageStalledError);
+});
+
+test("the journal also receives a wrapped call that its timeout ended at once, but not one its owner left", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  const journal: [string, StallRecord][] = [];
+  watchStalls({
+    unsettled: (record) => {
+      journal.push(["unsettled", record]);
+    },
+    settled: (record) => {
+      journal.push(["settled", record]);
+    },
+  });
+  stall = stallTransactions("never");
+  const owner = new AbortController();
+  const left = settleOnStall("mailbox-list", (signal) => putMeta(db, signal), owner.signal);
+  await expect.poll(() => stall?.stalled).toBe(1);
+  owner.abort(new DOMException("left", "AbortError"));
+  await expect(left).rejects.toMatchObject({ name: "AbortError" });
+  const call = settleOnStall("mailbox-read", (signal) => putMeta(db, signal), undefined, 100);
+  await expect(call).rejects.toBeInstanceOf(StorageStalledError);
+  await expect.poll(() => journal.length).toBe(2);
+  const { id } = defined(journal[0])[1];
+  expect(journal).toEqual([
+    ["unsettled", expect.objectContaining({ id, op: "mailbox-read" })],
+    ["settled", expect.objectContaining({ id, op: "mailbox-read", result: "failed" })],
+  ]);
 });
 
 test(

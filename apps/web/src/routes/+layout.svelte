@@ -20,6 +20,8 @@
   import {
     approvals,
     autoNavigation,
+    enrolling,
+    pageKept,
     provideLandingProbe,
   } from "../lib/ui/sheet/auto-navigation.svelte.ts";
   import { READ_STALLED_NOTICE } from "../lib/ui/storage-stall.ts";
@@ -35,11 +37,17 @@
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import { Connection } from "../lib/storage/connection.ts";
-  import { startHiddenPages, startStallJournal, startWriteMarks } from "../lib/storage/index.ts";
+  import {
+    startAbortRows,
+    startHiddenPages,
+    startStallJournal,
+    startWriteMarks,
+  } from "../lib/storage/index.ts";
   import { recordAppState } from "../lib/ui/app-state.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
   import { workerUpdates } from "../lib/ui/worker-update.ts";
+  import { followNewerVersion } from "../lib/ui/newer-version.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
   import PermissionNotice from "../lib/ui/components/PermissionNotice.svelte";
@@ -254,12 +262,22 @@
     const updates = workerUpdates(worker);
     if (document.readyState === "complete") void updates.register();
     else window.addEventListener("load", updates.register, { once: true });
+    // t548: メモリに残っていた画面も、前面に戻れば更新を終える。読み込み直しは、作成中のキットの待ちも失う。
+    const newer = followNewerVersion({
+      ask: updates.ask,
+      stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
+      underWay: () =>
+        focused ? approvals.pending !== undefined : enrolling() || app.kitWait !== undefined,
+      busy: () => pageKept() || approvals.pending !== undefined || app.kitWait !== undefined,
+    });
     const db = new Connection();
     // t511: 始まって終わらないメインの保存を持つのがこの画面かを、別の画面から分かるようにする。
     const recordHolder = startWriteMarks(db, "page", pageDocument);
     diagnostics = new WorkerDiagnostics(db);
     // B1: 3 秒を超えて終わらない保存の処理を localStorage に控え、前の文書の分を記録へ写す。
     const stopStallJournal = startStallJournal(pageDocument, diagnostics, recordHolder);
+    // t544: ブラウザが自分で中断した保存と、新しい接続で続けた処理を数えられるようにする。
+    const stopAbortRows = startAbortRows(diagnostics, { holder: "page", doc: pageDocument });
     // t534: 隠れるときに開いていた保存の取引を localStorage に控え、前の画面の分を記録へ写す。
     const stopHiddenPages = startHiddenPages(pageDocument, diagnostics);
     // 承認待ちの発見と案内の時刻の診断（R1d-2）。版 2 だけ。
@@ -291,18 +309,23 @@
     clean();
     document.addEventListener("visibilitychange", clean);
     worker?.addEventListener("controllerchange", clean);
-    const cleanupTimer = setInterval(clean, 30_000);
+    const cleanupTimer = setInterval(() => {
+      clean();
+      newer.look();
+    }, 30_000);
     return () => {
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
       window.removeEventListener("load", updates.register);
+      newer.stop();
       updates.stop();
       stop();
       stopLanding();
       stopApprovalDiagnostics();
       stopHiddenPages();
       stopStallJournal();
+      stopAbortRows();
       diagnostics = undefined;
       db.close();
       observer?.stop();
