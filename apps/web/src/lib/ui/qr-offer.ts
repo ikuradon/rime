@@ -41,11 +41,16 @@ function validateRetained(list: DeviceList, peer: string, retained: string): voi
     throw new QrChecking("saved");
 }
 
+/** `active`: the kit became active first, so nothing was cancelled. */
+export type KitGiveUp = "given-up" | "active";
+
 export interface BrowserOffer {
   finish(): Promise<void>;
   completed(): Promise<boolean>;
   retryingSigner?: true;
-  /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for checking after the lease ends. */
+  /** Recovery kits only: ends exactly this attempt (`addKit`). */
+  giveUp?: () => Promise<KitGiveUp>;
+  /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for telling it from another attempt. */
   readonly pairs?: { readonly user: string; readonly signer: string };
 }
 

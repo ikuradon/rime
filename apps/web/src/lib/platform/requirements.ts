@@ -257,6 +257,14 @@ export function isAppleMobile(g: object): boolean {
   return agent.includes("Macintosh") && typeof touch === "number" && touch > 1;
 }
 
+/**
+ * iPhone・iPad のホーム画面に追加したアプリか。別オリジンのリンクはアプリの上に重なって開き、アプリと行き来できない
+ * （重なったページを閉じると、その中の作業も消える）。
+ */
+export function isAppleHomeScreenApp(g: object): boolean {
+  return isAppleMobile(g) && isStandalone(g);
+}
+
 const [minMajor = 0, minMinor = 0] = MIN_IOS.split(".").map(Number);
 
 function supportsNotificationNavigation(g: Bag): boolean {

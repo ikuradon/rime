@@ -39,19 +39,33 @@
     DEVICE_SENDING_GUARD,
     deviceEnv,
     devicePrefix,
+    sasGuard,
+  } from "../../lib/ui/device-sheets.ts";
+  import {
+    giveUpQuestion,
     KIT_ACTIVE_NOTICE,
+    KIT_ENDED_NOTICE,
+    KIT_GIVE_UP_UNCONFIRMED,
+    KIT_GIVEN_UP_NOTICE,
+    KIT_HALF_NOTE,
+    KIT_LOST_NOTE,
+    KIT_OTHER_NOTICE,
     KIT_PREPARING_GUARD,
     KIT_PUBLISHING_GUARD,
     KIT_REGISTERED_NOTICE,
+    KIT_ROW_NOTE,
+    KIT_TOO_LATE_NOTICE,
     KIT_WAITING_NOTICE,
-    sasGuard,
-  } from "../../lib/ui/device-sheets.ts";
+  } from "../../lib/ui/kit-sheet-texts.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     countKits,
     KIND_LABELS,
     kitGraceEnded,
     kitGraceMessage,
+    kitHalfRegistered,
+    kitInProgress,
+    kitProgress,
     knownShareLoad,
     MAX_BROWSERS_NOTE,
     MAX_KNOWN_SHARES,
@@ -109,9 +123,13 @@
   let qrStarting = $state.raw<AbortController>();
   // 復旧キットの登録の準備（「追加する」を押してから公開の待ちに入るまで）。
   let kitPreparing = $state(false);
-  let waitingForKit = $state(false);
-  /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの端末鍵。 */
-  let noticeKit = $state<string>();
+  /** 登録と公開を待っている試み。やめたら、その試みの待ちだけを止める。 */
+  let kitWaiting = $state.raw<{ job: KitJob; stop: AbortController }>();
+  const waitingForKit = $derived(kitJob !== undefined && kitWaiting?.job === kitJob);
+  /** やめる操作を送っている試み。 */
+  let kitClosing = $state.raw<KitJob>();
+  /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの試み。 */
+  let noticeKit = $state.raw<KitJob>();
   // D1 の照合の試行（docs/ui-s5-plan.md 2.1・2.7）。`shown` は追加のシートの照合の欄に出している試行（ガードの元）、
   // `settling` はシートを閉じた後に `run` の終わりを待ち、閉じた後の文を一覧の上に出している試行。BFCache から戻った
   // ときは記録を捨て、返っていない旧 `run` の数（`staleRuns`）だけを残して新しい開始を抑止する。
@@ -175,7 +193,9 @@
     qrStarting = undefined;
     kitJob = undefined;
     kitPreparing = false;
-    waitingForKit = false;
+    kitWaiting = undefined;
+    kitClosing = undefined;
+    app.kitWait = undefined;
     // 照合の試行の表示の記録とガードの元を捨てる（再読み込みと同じ。13 章の 2）。返っていない旧 `run` は数だけ残す。
     shown?.retire();
     settling?.retire();
@@ -206,12 +226,25 @@
   // キットの文は、出した時点ではなく今の一覧の状態に合わせる: 有効になったらキットのページでの操作を求めず、有効で
   // なくなったら（失効・失効の猶予）「有効になりました」を残さない。
   const addNotice = $derived.by(() => {
-    const { notice } = messages.add;
-    if (notice !== KIT_WAITING_NOTICE && notice !== KIT_ACTIVE_NOTICE) return notice;
-    const active =
-      list?.devices.find((device) => device.device_key === noticeKit)?.state === "active";
-    if (notice === KIT_WAITING_NOTICE) return active ? KIT_REGISTERED_NOTICE : notice;
-    return active ? notice : "";
+    // 待っている間は、文が消えていても（公開の再試行の後など）作成中であることを言う。
+    const notice = messages.add.notice || (waitingForKit ? KIT_WAITING_NOTICE : "");
+    if (![KIT_WAITING_NOTICE, KIT_ACTIVE_NOTICE, KIT_TOO_LATE_NOTICE].includes(notice))
+      return notice;
+    const state = list?.devices.find((device) => device.device_key === noticeKit?.key)?.state;
+    if (state === "revocation_pending" || state === "revoked") return "";
+    if (notice === KIT_WAITING_NOTICE) {
+      // 同じキットが別の試みの組で登録されていたら、この試みのことは何も言わない（待ちはすぐに終わる）。
+      const progress = noticeKit === undefined ? "waiting" : kitProgress(list, noticeKit, now);
+      if (progress === "other") return "";
+      return progress === "member" ? KIT_REGISTERED_NOTICE : notice;
+    }
+    return notice === KIT_TOO_LATE_NOTICE || state === "active" ? notice : "";
+  });
+  /** 「このキットをやめる」を出す試み。一覧で有効になった後は出さない（失効は、一覧のキットから）。 */
+  const abandonable = $derived.by(() => {
+    if (kitJob?.giveUp === undefined) return;
+    // 追加の直後は、古い一覧にまだ載っていない（`ended`）。
+    return ["waiting", "ended"].includes(kitProgress(list, kitJob, now)) ? kitJob : undefined;
   });
   /** この画面で追加が済んだブラウザの鍵（QR・貼り付け）。 */
   let addedKey = $state<string>();
@@ -453,7 +486,11 @@
   }
 
   $effect(() => {
-    if (app.phase === "ready") void untrack(load2);
+    if (app.phase === "ready")
+      untrack(() => {
+        void load2();
+        resumeKit();
+      });
   });
 
   // 猶予の期限に達したキットがあれば、古い一覧のままにせず取り直す。
@@ -533,7 +570,7 @@
       if (qrJob !== undefined || shown !== undefined || sasPending) return;
       if (kitJob !== undefined) {
         messages.add.error =
-          "作成中のキットがあります。キットのページで保存と確認を続けてください。";
+          "作成中のキットがあります。キットのページで保存と確認を続けるか、「このキットをやめる」を押してください。";
         return;
       }
       // 次の追加（QR・貼り付け・復旧キット）を受け付けた: 前の SAS の結果の文を消す（一か所だけ。直し 1 の F3）。
@@ -658,12 +695,31 @@
           : deviceEnv().pairingInvite(submitted.invite, origin).device_key;
       void settle(job, key);
     } else {
-      const jobToPublish = { key: kitKey, finish: job.finish };
-      kitJob = jobToPublish;
-      noticeKit = kitKey;
-      messages.add.notice = KIT_WAITING_NOTICE;
-      void settleKit(jobToPublish);
+      const { giveUp, pairs } = job;
+      waitForKit({
+        account: app.account?.accountId,
+        key: kitKey,
+        pairs,
+        finish: job.finish,
+        ...(giveUp !== undefined && { giveUp }),
+      });
     }
+  }
+
+  function waitForKit(job: KitJob): void {
+    kitJob = job;
+    app.kitWait = job;
+    noticeKit = job;
+    messages.add.notice = KIT_WAITING_NOTICE;
+    void settleKit(job);
+  }
+
+  /** 前にこのページを離れたときの、作成中のキットの待ちを続ける。別のアカウントで始めたものは捨てる。 */
+  function resumeKit(): void {
+    const job = app.kitWait;
+    if (job === undefined || addLive()) return;
+    if (job.account === app.account?.accountId) waitForKit(job);
+    else app.kitWait = undefined;
   }
 
   function startScan(): void {
@@ -711,25 +767,76 @@
   async function settleKit(job: KitJob): Promise<void> {
     const life = pageLifetime;
     if (waitingForKit || life.signal.aborted) return;
-    waitingForKit = true;
+    const wait = { job, stop: new AbortController() };
+    const signal = AbortSignal.any([life.signal, wait.stop.signal]);
+    kitWaiting = wait;
     messages.add.error = "";
     try {
-      const result = await app.settleKit(job, life.signal);
-      if (result === "closed" || life.signal.aborted) return;
-      kitJob = undefined;
-      if (result === "expired") {
+      const result = await app.settleKit(job, signal);
+      if (result === "closed" || signal.aborted) return;
+      const givenUp = kitClosing === job;
+      forgetKit(job);
+      if (result === "published") {
+        // やめる操作に間に合わなかったことを伝えた文は、残す。
+        if (messages.add.notice !== KIT_TOO_LATE_NOTICE) messages.add.notice = KIT_ACTIVE_NOTICE;
+      } else if (result === "ended" && givenUp) {
+        messages.add.notice = KIT_GIVEN_UP_NOTICE;
+      } else if (result === "other") {
+        messages.add.notice = KIT_OTHER_NOTICE;
+      } else {
         messages.add.notice = "";
         messages.add.error =
-          "キットの登録を確認できませんでした。キットのページからやり直してください。";
-      } else {
-        messages.add.notice = KIT_ACTIVE_NOTICE;
+          result === "ended"
+            ? KIT_ENDED_NOTICE
+            : "キットの登録を確認できませんでした。キットのページからやり直してください。";
       }
     } catch (cause) {
-      if (life.signal.aborted) return;
+      if (signal.aborted) return;
       messages.add.notice = "";
       messages.add.error = describeKitFailure(cause);
     } finally {
-      if (life === pageLifetime) waitingForKit = false;
+      if (kitWaiting === wait) kitWaiting = undefined;
+    }
+  }
+
+  function forgetKit(job: KitJob): void {
+    if (app.kitWait === job) app.kitWait = undefined;
+    if (kitJob === job) kitJob = undefined;
+  }
+
+  /** 確かめの窓を出している間に有効になった・終わったキットには実行しない（`stage` が変わる）。 */
+  function askGiveUp(job: KitJob): void {
+    const question = giveUpQuestion(job.key);
+    sheets.ask(
+      question,
+      () => (abandonable === job && kitClosing === undefined ? question.stage : null),
+      () => void giveUpKit(job),
+    );
+  }
+
+  /** 表示中の試みだけを終える。先に有効になっていたら何も取り消さず、そのことを言う。 */
+  async function giveUpKit(job: KitJob): Promise<void> {
+    if (job.giveUp === undefined || kitClosing !== undefined) return;
+    const life = pageLifetime;
+    kitClosing = job;
+    messages.add.error = "";
+    try {
+      const result = await job.giveUp();
+      if (result === "given-up" && app.kitWait === job) app.kitWait = undefined;
+      // 登録の待ちが先に終わりを知って、文も出し終えた（または、次の追加を始めた）。
+      if (life !== pageLifetime || (kitJob !== job && (result === "given-up" || addLive()))) return;
+      if (result === "active") {
+        messages.add.notice = KIT_TOO_LATE_NOTICE;
+        return;
+      }
+      if (kitWaiting?.job === job) kitWaiting.stop.abort();
+      forgetKit(job);
+      messages.add.notice = KIT_GIVEN_UP_NOTICE;
+      void app.refresh();
+    } catch {
+      if (life === pageLifetime && kitJob === job) messages.add.error = KIT_GIVE_UP_UNCONFIRMED;
+    } finally {
+      if (kitClosing === job) kitClosing = undefined;
     }
   }
 
@@ -879,15 +986,21 @@
           </div>
         {/if}
       {/if}
-      {#if qrJob || (kitJob && !waitingForKit)}
+      {#if qrJob || kitJob}
         <div class="actions">
           {#if qrJob}
             <button type="button" class="secondary" onclick={stopAdding}>追加をやめる</button>
             <button type="button" onclick={() => void sheets.open("add")}>開く</button>
           {:else if kitJob}
             {@const job = kitJob}
-            <button type="button" onclick={() => settleKit(job)}>
-              キットの権限ログの公開を再試行
+            {#if !waitingForKit}
+              <button type="button" onclick={() => settleKit(job)}>
+                キットの権限ログの公開を再試行
+              </button>
+            {/if}
+            <!-- 続きと、やめる手段はシートの中（確かめの窓は、シートの上に出す）。 -->
+            <button type="button" class="secondary" onclick={() => void sheets.open("add")}>
+              作成中のキットを開く
             </button>
           {/if}
         </div>
@@ -978,6 +1091,10 @@
             <p class="warning row-note" role="status">
               失効の期限に達しました。もう取り消せません。一覧を更新しています。
             </p>
+          {:else if !stale && kitInProgress(device) && device.device_key !== kitJob?.key}
+            <p class="muted row-note">{KIT_ROW_NOTE}</p>
+          {:else if !stale && kitHalfRegistered(device) && device.device_key !== kitJob?.key}
+            <p class="muted row-note">{KIT_HALF_NOTE}</p>
           {/if}
         </li>
       {/each}
@@ -1034,7 +1151,12 @@
 </main>
 
 {#if sheets.sheet?.kind === "kit"}
-  <RecoveryKitSheet controller={sheets} count={kitCount} onDevicesPage />
+  <RecoveryKitSheet
+    controller={sheets}
+    count={kitCount}
+    making={kitJob !== undefined || (!stale && visible.some(kitInProgress))}
+    onDevicesPage
+  />
 {:else if sheets.sheet?.kind === "device" && detail !== undefined}
   {@const device = detail}
   <DeviceDetailSheet
@@ -1172,6 +1294,20 @@
     {#if kitJob && !waitingForKit}
       {@const job = kitJob}
       <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
+    {/if}
+    {#if abandonable}
+      {@const job = abandonable}
+      <p>{KIT_LOST_NOTE}</p>
+      <button
+        type="button"
+        class="secondary"
+        disabled={kitClosing !== undefined}
+        onclick={() => {
+          askGiveUp(job);
+        }}
+      >
+        {kitClosing === undefined ? "このキットをやめる" : "やめています…"}
+      </button>
     {/if}
   </Sheet>
 {/if}

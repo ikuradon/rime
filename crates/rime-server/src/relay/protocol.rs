@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use nostr::prelude::{Event, EventId, Kind, PublicKey, Timestamp};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json, value::RawValue};
 
 pub(super) const KIND: Kind = Kind::NostrConnect;
@@ -112,6 +112,7 @@ fn is_hex(value: &str, length: usize) -> bool {
 pub(super) struct Filter {
   ids: Option<BTreeSet<EventId>>,
   authors: Option<BTreeSet<PublicKey>>,
+  #[serde(default, deserialize_with = "event_kinds")]
   kinds: Option<BTreeSet<Kind>>,
   since: Option<Timestamp>,
   until: Option<Timestamp>,
@@ -120,6 +121,22 @@ pub(super) struct Filter {
   _limit: Option<usize>,
   #[serde(flatten)]
   tags: HashMap<String, BTreeSet<String>>,
+}
+
+/// The largest kind a filter may name: 2^53 - 1, up to which a JSON number is exact in every client.
+const MAX_FILTER_KIND: u64 = (1 << 53) - 1;
+
+/// Keeps the kinds an event can have. A filter may also name larger ones, which match nothing: NDK
+/// asks an idle relay for kind 99999 and leaves it unless the answer is EOSE.
+fn event_kinds<'de, D: Deserializer<'de>>(raw: D) -> Result<Option<BTreeSet<Kind>>, D::Error> {
+  let kinds = Vec::<u64>::deserialize(raw)?;
+  if kinds.iter().any(|&kind| kind > MAX_FILTER_KIND) {
+    return Err(D::Error::custom("kind out of range"));
+  }
+  let possible = kinds
+    .into_iter()
+    .filter_map(|kind| u16::try_from(kind).ok());
+  Ok(Some(possible.map(Kind::from_u16).collect()))
 }
 
 impl Filter {
