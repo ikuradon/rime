@@ -54,30 +54,38 @@ const PREVIOUS_WEB = process.env["RIME_C3_PREVIOUS_WEB"];
 const NEW_VERSION = "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
 const NEUTRAL = "要求を受け取りました。開くと状況を確認できます";
 
-/** t533: the server has newer sync rules than the installed app, as after a deployment. */
-async function newRules({ server, client, phone, owner, publicKey }) {
-  const installed = phone.version();
-  // Rime is closed. Not a page of this origin: its navigation would fetch the new worker by itself.
-  await phone.page.goto("about:blank");
+/** t533: the server has newer sync rules than both installed apps, as after a deployment. Rime is closed on both. */
+async function newRules({ server, client, first, second, publicKey }) {
+  // Not a page of this origin: its navigation would fetch the new worker by itself.
+  await Promise.all([first, second].map(({ phone }) => phone.page.goto("about:blank")));
   await server.restart("default");
   await server.serveBuilds("default");
   await client.reconnect();
-  const { request, job } = await requestSignature(server, client, "C3 new rules");
+  // The server refuses the first phone's write. Once opened, that phone writes under the new rules.
+  await toldOnce({ server, client, ...first, label: "C3 new rules", publicKey });
+  // So the second one already fails when it reads the log.
+  await toldOnce({ server, client, ...second, label: "C3 newer record", publicKey });
+}
+
+/** One request to a closed phone: the new version is told once, and opening Rime signs what waits. */
+async function toldOnce({ server, client, phone, owner, label, publicKey }) {
+  const installed = phone.version();
+  const { request, job } = await requestSignature(server, client, label);
 
   // Requests before the deployment can have left the same neutral text.
   const earlier = await notices(phone, NEUTRAL);
   const neutral = () => notices(phone, NEUTRAL, earlier);
 
   await phone.deliver(job);
-  await expect.poll(() => notices(phone, NEW_VERSION)).toHaveLength(1);
+  await expect.poll(() => notices(phone, NEW_VERSION), { message: label }).toHaveLength(1);
   const told = await notices(phone, NEW_VERSION);
   // The server asks again every 15 s while the request waits. Each answer has to be there before the next push:
   // two pushes of one request at the same moment are not what a phone gets.
   await phone.deliver(job);
   await expect.poll(neutral).toHaveLength(1);
-  const [second] = await neutral();
+  const [shown] = await neutral();
   await phone.deliver(job);
-  await expect.poll(neutral).toEqual([expect.not.stringContaining(second)]);
+  await expect.poll(neutral).toEqual([expect.not.stringContaining(shown)]);
   expect(await notices(phone, NEW_VERSION)).toEqual(told);
   expect(phone.version()).toBe(installed);
   expect(server.latest(client.key).signed).toBe(0);
@@ -162,7 +170,13 @@ async function migration({ world }) {
   });
 
   await stage("new sync rules: one notice, and opening Rime signs the waiting request", () =>
-    newRules({ server, client, phone: second, owner: paired.key, publicKey }),
+    newRules({
+      server,
+      client,
+      first: { phone: first, owner: owner.key },
+      second: { phone: second, owner: paired.key },
+      publicKey,
+    }),
   );
 
   await stage("open the existing file in the updated kit and confirm self-revocation", async () => {

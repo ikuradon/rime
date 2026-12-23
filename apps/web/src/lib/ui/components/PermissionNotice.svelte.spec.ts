@@ -107,10 +107,13 @@ test.each([
   expect(screen.getByRole("button", { name: "もう一度確認する" })).toBeDefined();
 });
 
-test("a page that is older than the server's rules offers the reload that helps, not another check", async () => {
-  app.account.rt.db = await enrolled();
-  app.permissionDiagnostic.reason = "protocol_mismatch";
-  render(PermissionNotice);
-  expect(await screen.findByRole("button", { name: "読み込み直す" })).toBeDefined();
-  expect(screen.queryByRole("button", { name: "もう一度確認する" })).toBeNull();
-});
+test.each(["rules_mismatch", "protocol_mismatch"])(
+  "a page of another version than the server (%s) offers the reload, not another check",
+  async (reason) => {
+    app.account.rt.db = await enrolled();
+    app.permissionDiagnostic.reason = reason;
+    render(PermissionNotice);
+    expect(await screen.findByRole("button", { name: "読み込み直す" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "もう一度確認する" })).toBeNull();
+  },
+);

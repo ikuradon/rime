@@ -64,7 +64,7 @@
     {:else}
       <p role="alert">{app.permissionFailure}</p>
     {/if}
-    {#if diagnostic.reason === "protocol_mismatch"}
+    {#if diagnostic.reason === "rules_mismatch" || diagnostic.reason === "protocol_mismatch"}
       <!-- 古い画面のまま確かめ直しても通らない（t533）。 -->
       <button type="button" onclick={() => location.reload()}>読み込み直す</button>
     {:else}

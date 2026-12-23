@@ -26,19 +26,40 @@ import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
 export type KitJob = { key: string; finish: () => Promise<void> };
+/** The log's own diagnostic, or a confirmed difference of the sync rules (t533), which the log does not tell apart. */
+type PermissionStop = Omit<PermissionLogDiagnostic, "reason"> & {
+  readonly reason: PermissionLogDiagnostic["reason"] | "rules_mismatch";
+};
 const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
+
+async function permissionStop(
+  { api, accountId, log }: Account,
+  error: unknown,
+): Promise<PermissionStop | undefined> {
+  try {
+    if (error instanceof SyncRulesMismatch) throw error;
+    await log.catchUp();
+    return log.diagnostic?.();
+  } catch (cause) {
+    if (!(cause instanceof SyncRulesMismatch)) throw cause;
+    const { origin, protocol } = api;
+    return { origin, accountId, protocol, reason: "rules_mismatch", at: Date.now() };
+  }
+}
 
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
 export class AppState {
   phase = $state<Phase>("loading");
   loadingMessage = $state("読み込んでいます…");
   failure = $state("");
-  permissionDiagnostic = $state.raw<PermissionLogDiagnostic>();
-  permissionFailure = $derived(
-    this.permissionDiagnostic === undefined
-      ? ""
-      : describeError(new PermissionLogStopped(this.permissionDiagnostic.reason)),
-  );
+  permissionDiagnostic = $state.raw<PermissionStop>();
+  permissionFailure = $derived.by(() => {
+    const reason = this.permissionDiagnostic?.reason;
+    if (reason === undefined) return "";
+    return describeError(
+      reason === "rules_mismatch" ? new SyncRulesMismatch() : new PermissionLogStopped(reason),
+    );
+  });
   info = $state.raw<ServerInfo>();
   account = $state.raw<Account>();
   list = $state.raw<DeviceList>();
@@ -176,18 +197,8 @@ export class AppState {
       this.permissionDiagnostic = undefined;
       return members;
     } catch (error) {
-      if (error instanceof SyncRulesMismatch && this.account === account) {
-        this.permissionDiagnostic = {
-          origin: account.api.origin,
-          accountId: account.accountId,
-          protocol: account.api.protocol,
-          reason: "protocol_mismatch",
-          at: Date.now(),
-        };
-      } else if (account.log.diagnostic !== undefined) {
-        await account.log.catchUp();
-        if (this.account === account) this.permissionDiagnostic = account.log.diagnostic();
-      }
+      const stop = await permissionStop(account, error);
+      if (this.account === account) this.permissionDiagnostic = stop;
       throw error;
     }
   }

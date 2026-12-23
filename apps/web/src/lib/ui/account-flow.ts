@@ -17,7 +17,7 @@ import {
   type PairingIdentity,
   type CurrentDeviceRef,
 } from "../storage/index.ts";
-import { openPermissionLog, type PermissionLog } from "../sync/index.ts";
+import { namingNewerRules, openPermissionLog, type PermissionLog } from "../sync/index.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
@@ -86,16 +86,19 @@ function accountFromPairing(
 ): Account {
   const { accountId } = identity;
   const api = apiFor(rt, key);
-  const log = openPermissionLog({
-    wasm: rt.wasm,
-    accountId,
-    key,
-    db: rt.db,
-    anchor: identity.anchor,
-    signerKey: identity.signer.groupKey,
+  const log = namingNewerRules(
+    openPermissionLog({
+      wasm: rt.wasm,
+      accountId,
+      key,
+      db: rt.db,
+      anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
+      api,
+      current,
+    }),
     api,
-    current,
-  });
+  );
   return { rt, key, api, accountId, identity, current, log };
 }
 
