@@ -118,6 +118,21 @@ impl Files {
     Store::open(&self.data(), &self.key()).unwrap()
   }
 
+  /// Copies both databases of a stopped server into a data directory of their own.
+  fn copy(&self) -> Self {
+    let copy = Self::new();
+    copy.clock.set(self.clock.now());
+    fs::DirBuilder::new()
+      .mode(0o700)
+      .create(copy.data())
+      .unwrap();
+    for name in ["main.db", "local.db"] {
+      assert!(!self.data().join(format!("{name}-wal")).exists());
+      fs::copy(self.data().join(name), copy.data().join(name)).unwrap();
+    }
+    copy
+  }
+
   fn api(&self, store: Store, origin: &str, mode: Registration) -> Api {
     Api::new(
       store,

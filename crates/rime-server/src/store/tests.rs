@@ -345,10 +345,12 @@ fn crash_worker() {
   } else if stage == "job_claim_local_committed" {
     jobs::crash_in_claim(&mut db);
   } else if stage == "job_t1" {
-    let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
-    jobs::crash_after_job_t1(&mut db, id);
+    jobs::crash_after_job_t1(&mut db);
   } else if stage.contains("nonce") {
-    let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
+    let id = db
+      .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
+      .unwrap();
+    db.backup(&root.join("backup.db"), NOW).unwrap();
     db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
       .unwrap();
   } else if stage == "tombstone_committed" {
@@ -1014,19 +1016,12 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
     "nonce_main_committed",
   ] {
     let files = Files::new();
-    let mut db = files.open();
-    let id = db
-      .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
-      .unwrap();
-    db.backup(&files.backup(), NOW).unwrap();
-    drop(db);
-    let encoded = Hex32::from_bytes(&id);
-    files.crash(stage, Some(encoded.as_str()));
+    files.crash(stage, None);
     let local = Connection::open(files.directory().join("local.db")).unwrap();
     let main = Connection::open(files.directory().join("main.db")).unwrap();
-    let consumed = main
-      .query_row("SELECT consumed FROM nonce_refs", [], |row| {
-        row.get::<_, bool>(0)
+    let (id, consumed): (Id, bool) = main
+      .query_row("SELECT nonce_id, consumed FROM nonce_refs", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
       })
       .unwrap();
     assert_eq!(consumed, stage == "nonce_main_committed");
@@ -1367,13 +1362,12 @@ async fn rotation_resumes_with_readable_old_backup_and_retires_after_overlap() {
 }
 
 #[test]
-fn key_rotation_rewraps_a_nonce_preserved_across_clean_shutdown() {
+fn key_rotation_rewraps_an_unused_nonce() {
   let files = Files::new();
-  let id = files
-    .open()
+  let mut db = files.open();
+  let id = db
     .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
     .unwrap();
-  let mut db = files.open();
   db.rotate_keys(&FixedClock).unwrap();
   let envelope: Vec<u8> = db
     .local

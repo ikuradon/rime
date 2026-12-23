@@ -153,13 +153,11 @@ impl Store {
 }
 
 impl Database {
+  /// Gives up every unused nonce, and the leases that hold them, before the first T1 of this start.
+  /// The databases may be a copy from an earlier stop, and the original may have used a nonce since.
+  /// A write that failed on both databases may also have left no record of a use.
   pub(super) fn start_nonce_writer(&mut self) -> Result<()> {
-    let unclean: bool = self.local.query_row(
-      "SELECT nonce_writer_open FROM ratchet WHERE singleton = 1",
-      [],
-      |r| r.get(0),
-    )?;
-    if unclean && !self.in_safe_mode() {
+    if !self.in_safe_mode() {
       let has_refs = self
         .main
         .query_row("SELECT EXISTS (SELECT 1 FROM nonce_refs)", [], |r| {
@@ -169,29 +167,13 @@ impl Database {
         self.reset_nonce_attempts()?;
       }
     }
-    // Establish the durable fallback before any T1 can run. A write failure
-    // on both DBs may leave no record of the attempted consumption.
+    // Earlier versions give up nonces only if this says that the last stop was unclean.
     self.local.execute(
       "UPDATE ratchet SET nonce_writer_open = 1 WHERE singleton = 1",
       [],
     )?;
     self.nonce_writer = NonceWriter::Ready;
     Ok(())
-  }
-
-  pub(super) fn close_nonce_writer(&self) {
-    if self.nonce_writer == NonceWriter::Ready
-      && !std::thread::panicking()
-      && self
-        .local
-        .execute(
-          "UPDATE ratchet SET nonce_writer_open = 0 WHERE singleton = 1",
-          [],
-        )
-        .is_err()
-    {
-      tracing::warn!("could not record a clean nonce writer shutdown");
-    }
   }
 
   fn reset_nonce_attempts(&mut self) -> Result<()> {

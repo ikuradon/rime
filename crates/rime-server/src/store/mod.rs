@@ -419,12 +419,6 @@ impl Database {
   }
 }
 
-impl Drop for Database {
-  fn drop(&mut self) {
-    self.close_nonce_writer();
-  }
-}
-
 fn open_sqlite(path: &Path) -> Result<Connection> {
   OpenOptions::new()
     .write(true)
