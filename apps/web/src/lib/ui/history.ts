@@ -46,33 +46,34 @@ export async function loadHistory(account: Reader): Promise<HistoryLoad> {
 
 /**
  * 端末の記録にある要求の結果を、新しいほうから `limit` 件までサーバに尋ねる。どちらにも何も書かない。
- * 終わった要求の答えは変わらないので、`settled` に残して、読み直しでは尋ねない。
+ * 答えは `answers` に残す。終わった要求の答えは変わらないので、読み直しでは尋ねない。
+ * 承認待ちは期限があるので、答えが来るたびに `waiting` へ渡す（遅いほかの答えを待たせない）。
  */
 export async function checkHistory(
   { api }: Pick<Account, "api">,
   shared: SharedState,
   limit: number,
-  settled: Map<string, JobOutcome>,
+  answers: Map<string, JobOutcome>,
+  waiting: (sign: HistoryView) => void,
 ): Promise<CheckedHistory> {
   const jobs = new Jobs(api.withSignal(AbortSignal.timeout(CHECK_MS)));
   const all = unconfirmedJobs(shared, api.now());
   const asked = all.slice(0, limit);
-  const outcomes = new Map(settled);
-  const queue = asked.filter((job) => !settled.has(job));
+  const queue = asked.filter((job) => !answers.has(job) || openOutcome(answers.get(job)));
   const ask = async () => {
     /* oxlint-disable eslint/no-await-in-loop -- each lane asks for one job at a time */
     for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
       const outcome = await jobs.outcome(job).catch(() => null);
-      if (outcome === null) continue;
-      outcomes.set(job, outcome);
-      if (!openOutcome(outcome)) settled.set(job, outcome);
+      if (outcome === null) answers.delete(job);
+      else answers.set(job, outcome);
+      if (openOutcome(outcome)) waiting(historyView(shared, api.now(), answers));
     }
     /* oxlint-enable eslint/no-await-in-loop */
   };
   await Promise.all(Array.from({ length: PARALLEL }, ask));
   return {
-    sign: historyView(shared, api.now(), outcomes),
-    unknown: asked.filter((job) => !outcomes.has(job)).length,
+    sign: historyView(shared, api.now(), answers),
+    unknown: asked.filter((job) => !answers.has(job)).length,
     rest: all.length - asked.length,
   };
 }
