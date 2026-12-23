@@ -4,6 +4,7 @@ import { Jobs } from "../signer/jobs.ts";
 import { current } from "../signer/ledger.ts";
 import { requestExpiredNotice } from "../signer/shared-proposal.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
+import type { PermissionSnapshot } from "../sync/types.ts";
 import {
   SHARED_APPROVAL_CHANNEL,
   SharedMailbox,
@@ -240,7 +241,10 @@ const MAX_APPROVAL_LIFETIME_SEC = 3600;
  * The time the request spent between the app and the server is not known.
  */
 export async function requestArrivedAt(account: Account, job: string): Promise<number | undefined> {
-  const { shared } = await current(account.log);
+  return arrivedAt(await current(account.log), job);
+}
+
+function arrivedAt({ shared }: PermissionSnapshot, job: string): number | undefined {
   const times = [...(shared?.pendingApprovals.values() ?? [])].flatMap(({ record, createdAt }) => {
     if (record.kind !== "approval_pending" || record.jobId !== job) return [];
     const firstWait = record.validUntilMax - createdAt > MAX_APPROVAL_LIFETIME_SEC;
@@ -249,6 +253,39 @@ export async function requestArrivedAt(account: Account, job: string): Promise<n
     ];
   });
   return times.length === 0 ? undefined : Math.min(...times);
+}
+
+/**
+ * What the confirmation page tells about one wait of a request, from a single read of the ledger. `reconnected`: the user
+ * was asked before, and a connection of the app was approved between that wait and this one, so the earlier answer does
+ * not count (4.4.7). A checkpoint can drop the earlier wait; then the page does not know, and says nothing.
+ */
+export async function requestRecord(
+  account: Account,
+  job: string,
+  fence: number,
+): Promise<{ arrivedAt: number | undefined; reconnected: boolean } | undefined> {
+  const snapshot = await current(account.log);
+  const waits = [...(snapshot.shared?.pendingApprovals.values() ?? [])].filter(
+    ({ record }) => record.jobId === job,
+  );
+  const wait = waits.find(({ record }) => record.approvalFence === fence);
+  if (wait === undefined) return undefined;
+  const { client } = wait.record;
+  const connections = [...snapshot.pending.values()].flatMap(({ originSeq, record }) =>
+    record.kind === "decision" && record.client === client && record.effect?.kind === "connect"
+      ? [originSeq]
+      : [],
+  );
+  connections.push(snapshot.connectionSeq?.(client) ?? 0);
+  return {
+    arrivedAt: arrivedAt(snapshot, job),
+    reconnected: waits.some(
+      ({ originSeq, record }) =>
+        record.approvalFence < fence &&
+        connections.some((seq) => originSeq < seq && seq < wait.originSeq),
+    ),
+  };
 }
 
 /** The newest other request that still waits for this device's decision, by the mailbox and the server. */
@@ -352,8 +389,9 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  */
 export const RETURN_WAIT_MS = 1000;
 /**
- * Until then after the return, a request that shows up late can still open, and one without an answer is asked about
- * again. One that got a "no" is not.
+ * Until then after the return, a request that shows up late can still open, and one the server gave no answer about is
+ * asked about again. One that got a "no" is not, and neither is a late one that the log could not confirm (the read
+ * failed, or took longer than `CHECK_STEP_MS`): it stays in the line of waiting requests.
  */
 export const RETURN_WINDOW_MS = 10_000;
 /** The parts of a check that have no limit of their own (the ledger, the browser's worker) get this one. */

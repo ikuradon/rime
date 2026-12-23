@@ -167,8 +167,8 @@ test("an approval that ran out does not say that nobody answered if somebody did
   const view = historyView(shared, NOW, answers(expired(1), expired(2)));
   expect(view.pending).toEqual([]);
   expect(view.rows.map(({ kind, note }) => [kind, note])).toEqual([
-    ["expired", "確認されないまま期限が切れました。署名はしていません。"],
-    ["expired", "判断を処理し終える前に期限が切れました。署名は届けていません。"],
+    ["expired", "確認されないまま期限が切れました。暗号化はしていません。"],
+    ["expired", "判断を処理し終える前に期限が切れました。暗号化した内容は届けていません。"],
   ]);
 });
 
