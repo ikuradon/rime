@@ -4,20 +4,35 @@
 // more, and neither does any other connection to the database until it is closed. The stub below does the same.
 import { IDBDatabase as FakeDatabase } from "fake-indexeddb";
 import { afterEach, expect, test, vi } from "vite-plus/test";
+import { checkOwnRevocation } from "../account/revocation.ts";
+import type { ApiClient } from "../api/index.ts";
+import { PushHandler, type WorkerDeps } from "../worker/handler.ts";
 import { startAbortRows } from "./abort-rows.ts";
+import { ApprovalMailbox } from "./approval-mailbox.ts";
 import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
-import { observeCurrentDevice } from "./current-device.ts";
-import { onSuccess, transact, write } from "./db.ts";
+import { observeCurrentDevice, revokedKey, revokedPairKey } from "./current-device.ts";
+import { checkRegistration, onSuccess, transact, write } from "./db.ts";
 import { fenceJob, withJobWriter } from "./job-writer.ts";
 import { LogStore, type LocalLog } from "./permission-store.ts";
 import { acquireRegistration, recordNewSasStart, saveDeviceKey } from "./index.ts";
-import { STORES } from "./schema.ts";
+import { CURRENT_REVISION, OWNER } from "./ownership-rows.ts";
+import { META_KEYS, STORES } from "./schema.ts";
 import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
-import { seedCurrentAccount } from "./test-job-support.ts";
-import { bytes, freshFactory, hex, rawDb, rawGet, rawPut, tab } from "./test-support.ts";
+import { legacyApprovalFixture, seedCurrentAccount } from "./test-job-support.ts";
+import {
+  bytes,
+  freshFactory,
+  hex,
+  rawDb,
+  rawGet,
+  rawPut,
+  rawCommit,
+  seedShare,
+  tab,
+} from "./test-support.ts";
 import { watchBrowserAborts } from "./transaction.ts";
 
 const origin = "https://rime.example";
@@ -180,6 +195,16 @@ async function signedIn() {
   return db;
 }
 
+/** Two storage servers on one file. A step waits long enough before its repeat for somebody else to write in between. */
+async function twoSides() {
+  const factory = freshFactory();
+  const [db, other] = [tab(factory), tab(factory)];
+  await seedCurrentAccount(db, device, account);
+  await rawDb(other);
+  vi.spyOn(Math, "random").mockReturnValue(30);
+  return { db, other };
+}
+
 test.each([
   ["answered", true],
   ["never answered", false],
@@ -265,6 +290,123 @@ test.each(["not stored", "stored"] as const)(
     expect(await mailbox.read(form)).toMatchObject({ selection: { action: "once" } });
   },
 );
+
+test("a refusal made between an API 1 ask that was stored after all and its repeat stands", async () => {
+  const { db, other } = await twoSides();
+  const ids = { accountId: account, jobId: job };
+  const ask = {
+    type: "approval.pending",
+    attempt: "first",
+    request: {
+      ...ids,
+      client,
+      request: { metadata: null, requestedPermissions: null },
+      deadline: 4_000_000_000,
+    },
+  } as const;
+  const decide = (approval: Parameters<ApprovalMailbox["decide"]>[0]["approval"]) =>
+    new ApprovalMailbox(other).decide({
+      type: "approval.decide",
+      ...ids,
+      attempt: "first",
+      approval,
+    });
+  const seen = webkit(first("stored", (stores) => stores.length === 5));
+  const worker = legacyApprovalFixture(db, account, job);
+  const [published, decision] = [Promise.withResolvers<void>(), Promise.withResolvers<unknown>()];
+  const run = worker.run(async (writer) => {
+    await new ApprovalMailbox(db).publish(ask, undefined, writer);
+    published.resolve();
+    await decide({ kind: "allow", permissions: { methods: ["get_public_key"], kinds: [] } });
+    decision.resolve(await new ApprovalMailbox(db).take(ids, "first", undefined, writer));
+  });
+  const row = () => rawGet(other, STORES.approvalMailbox, [account, job]);
+  await expect.poll(row).toMatchObject({ reply: ask });
+  await decide({ kind: "deny" });
+  await expect(row()).resolves.toMatchObject({ decision: { approval: { kind: "deny" } } });
+  await published.promise;
+  expect(seen.writes).toBeGreaterThan(4);
+  await expect(decision.promise).resolves.toMatchObject({ approval: { kind: "deny" } });
+  await run;
+});
+
+const pair = hex(7);
+const notice = { account_id: account, device_key: device, revoked_pairs: [pair], revoked_at: 1 };
+
+/** The worker's push for a revoked device, over its own check. Only the first lookup has an answer. */
+async function revokedPush(db: Connection) {
+  const request = vi
+    .fn<() => Promise<unknown>>()
+    .mockResolvedValueOnce(notice)
+    .mockRejectedValue(new Error("unavailable"));
+  const ref = await observeCurrentDevice(db, origin, { account });
+  if (ref === undefined) throw new Error("no device");
+  const onRevoked = vi.fn<(account: string) => Promise<void>>(() => Promise.resolve());
+  const page = vi.fn<(message: unknown) => void>();
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only the lookup's caller is needed
+  const api = { origin, signer: { publicKey: device }, request } as unknown as ApiClient;
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- no pairing is saved here, so no share is opened
+  const wasm = {} as Parameters<typeof checkOwnRevocation>[0];
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- what a revoked push uses
+  const handler = new PushHandler({
+    notifier: { show: () => Promise.resolve(), close: () => Promise.resolve() },
+    accountChannel: { postMessage: page },
+    revokeCurrent: () => checkOwnRevocation(wasm, db, api, ref),
+    onRevoked,
+  } as unknown as WorkerDeps);
+  const push = () => handler.handle({ type: "revoked", account_id: account, device_key: device });
+  return { push, request, onRevoked, page };
+}
+
+test("a revocation stored by an aborted write is applied: one lookup, and the pages and notices follow", async () => {
+  const db = await signedIn();
+  await seedShare(db, pair, bytes(1));
+  const { push, request, onRevoked, page } = await revokedPush(db);
+  const seen = webkit(first("stored"));
+  await push();
+  expect(seen.writes).toBe(2);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(page).toHaveBeenCalledWith({ type: "revoked" });
+  expect(onRevoked).toHaveBeenCalledExactlyOnceWith(account);
+});
+
+test.each<[string, (db: Connection) => Promise<void>]>([
+  ["another device", (db) => rawPut(db, STORES.meta, META_KEYS.currentDeviceKey, hex(8))],
+  ["a later revision", (db) => rawPut(db, STORES.meta, CURRENT_REVISION, { v: 5, revision: 9 })],
+  [
+    "another account",
+    (db) => rawPut(db, STORES.meta, revokedKey(origin, device), { account: hex(8), at: 1 }),
+  ],
+  [
+    "a notice without this pair",
+    (db) =>
+      rawCommit(db, [STORES.meta], (tx) => {
+        tx.objectStore(STORES.meta).delete(revokedPairKey(pair));
+      }),
+  ],
+])("a revocation that was stored is not taken for this one after %s", async (_name, change) => {
+  const { db, other } = await twoSides();
+  const { push, onRevoked, page } = await revokedPush(db);
+  webkit(first("stored"));
+  const pushed = push();
+  await expect.poll(() => rawGet(other, STORES.meta, revokedKey(origin, device))).toBeDefined();
+  await change(other);
+  await pushed;
+  expect(page).not.toHaveBeenCalled();
+  expect(onRevoked).not.toHaveBeenCalled();
+});
+
+test("a claim of the registration is not repeated, so it cannot take it from a process that claimed later", async () => {
+  const { db, other } = await twoSides();
+  const seen = webkit(first("stored"));
+  const claimed = acquireRegistration(db, { kind: "join", origin });
+  await expect(claimed).rejects.toMatchObject({ name: "AbortError" });
+  expect(seen.writes).toBe(1);
+  const later = await acquireRegistration(other, { kind: "join", origin });
+  await expect(checkRegistration(later.writer)).resolves.toBeUndefined();
+  expect(await rawGet(other, STORES.meta, OWNER)).toMatchObject({ generation: 2, held: true });
+  await later.end();
+});
 
 const log = (seq: number): LocalLog => ({
   head: { seq, hash: hex(seq) },

@@ -47,6 +47,7 @@ const currentScope = [STORES.meta, STORES.deviceAccounts, STORES.deviceKeys] as 
 const storesByOperation = {
   "device-key": [STORES.deviceKeys, STORES.meta],
   "device-account": [STORES.deviceKeys, STORES.deviceAccounts],
+  "registration-claim": [STORES.meta],
   "registration-owner": [STORES.meta],
   "registration-progress": [STORES.meta],
   "registration-cancel": [STORES.meta, STORES.deviceKeys, STORES.deviceAccounts, STORES.ops],
@@ -80,10 +81,16 @@ type WriteOperation = keyof typeof storesByOperation;
 /**
  * t544: writes that do not run again after the browser ended their transaction (`runTransaction`). Every other body
  * compares before it writes, or puts the same row again, so a second run also ends right if the first one was stored
- * after all. A SAS start spends one of a limited number of tries, and a second run could spend another. The count of
- * lost diagnostics rows only adds, and a page that is hiding must start no other write of its rows.
+ * after all. A claim of the registration takes it from whoever holds it, so a second run could take it from a process
+ * that claimed after the first one. A SAS start spends one of a limited number of tries, and a second run could spend
+ * another. The count of lost diagnostics rows only adds, and a page that is hiding must start no other write of its
+ * rows.
  */
-const runsOnce: ReadonlySet<WriteOperation> = new Set(["sas-start", "diagnostics-once"]);
+const runsOnce: ReadonlySet<WriteOperation> = new Set([
+  "registration-claim",
+  "sas-start",
+  "diagnostics-once",
+]);
 
 const receivers = ["account", "join", "recover"] as const;
 const suppliers = ["offer", "recover", "kit-offer"] as const;
@@ -261,7 +268,7 @@ export function write<T>(
   if (state !== undefined) {
     if (state.cleanup && operation !== "qr-cleanup")
       throw new TypeError("QR cleanup Writer required a cleanup operation");
-    if (operation === "registration-owner")
+    if (operation === "registration-owner" || operation === "registration-claim")
       throw new TypeError("registration owner operation is internal");
     return writeOwned(source, operation, state, initial, body, signal);
   }

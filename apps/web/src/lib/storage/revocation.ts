@@ -8,6 +8,7 @@ import {
   reservedDevice,
   revokedKey,
   revokedPairKey,
+  revokedSince,
   sameCurrentDevice,
   type CurrentDeviceRef,
 } from "./current-device.ts";
@@ -246,7 +247,20 @@ export async function applyRevocationNotice(
   if (account === undefined ? !reservedDevice(ref) : account !== notice.account_id)
     return { applied: false, reason: "notice-mismatch" };
   const verified = await verifyCandidates(source, pairs, verify);
+  let asked: RevocationOutcome | undefined;
   return write<RevocationOutcome>(source, "revocation", NOT_CURRENT, (tx, done, fail) => {
+    // t544: the browser ended an earlier run, which may have been stored all the same. Then this notice is applied.
+    const before = asked;
+    if (before !== undefined)
+      revokedSince(tx, source, ref, notice.account_id, () => {
+        const markers = IDBKeyRange.bound(revokedPairKey(""), revokedPairKey("\uFFFF"));
+        onSuccess(tx.objectStore(STORES.meta).getAllKeys(markers), (marked) => {
+          if (!pairs.every((pair) => marked.includes(revokedPairKey(pair)))) return;
+          deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, () => {
+            done(before);
+          });
+        });
+      });
     sameCurrentDevice(
       tx,
       source,
@@ -256,7 +270,8 @@ export async function applyRevocationNotice(
           try {
             markRevocation(tx, ref, notice);
             cleanupWorkerState(tx, source, ref.origin, notice);
-            done({ applied: true, deleted, kept });
+            asked = { applied: true, deleted, kept };
+            done(asked);
           } catch (error) {
             fail(error);
           }
