@@ -129,6 +129,8 @@ const localEvents = [
   "storage-stalled",
   "push-done",
   "storage-lost",
+  // t534: what a hidden or replaced page had open in its databases (copied from localStorage).
+  "page-hidden",
   // t511: the page's build, notification permission or push subscription changed.
   "app-state",
   // t511: the write marks as a context saw them on a stall (`write-snapshot.ts`).
@@ -180,6 +182,7 @@ const pageEvents = [
   "rules-mismatch",
   "storage-stalled",
   "storage-lost",
+  "page-hidden",
   "main-db-probe",
   "app-state",
   "write-snapshot",

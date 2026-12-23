@@ -202,6 +202,7 @@ export {
   stallRow,
   type StallJournalEntry,
 } from "./stall-journal.ts";
+export { hiddenPageRows, startHiddenPages } from "./hidden-pages.ts";
 export {
   describePending,
   pendingField,

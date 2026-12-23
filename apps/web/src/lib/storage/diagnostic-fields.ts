@@ -102,7 +102,12 @@ export interface DiagnosticFields {
   abortMs?: number;
   errorName?: (typeof errorNames)[number];
   swEvent?: (typeof swEvents)[number];
-  /** B1: transactions of this SW global still open in the main database when the row was written. */
+  /** t534: a page was hidden, and the browser may keep it in its back/forward cache (`event.persisted`). */
+  persisted?: boolean;
+  /**
+   * B1: transactions of this SW global still open in the main database when the row was written. t534: in `page-hidden`,
+   * those of the page in the main and the diagnostics database.
+   */
   pending?: number;
   /**
    * t480: the open main-database transactions behind `pending`, oldest first (`describePending`): the operation's code
@@ -178,7 +183,7 @@ function markFields({ holder, holderId, clientId, label, since }: MarkFields): M
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
   const { run, doc, fence, trigger, state, surface, op, mode, stores, abortMs } = fields;
-  const { errorName, swEvent, pending, txs, build, permission, subscription } = fields;
+  const { errorName, swEvent, persisted, pending, txs, build, permission, subscription } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -201,6 +206,7 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(nonNegativeInteger(abortMs) && { abortMs }),
     ...(errorName !== undefined && errorNames.includes(errorName) && { errorName }),
     ...(swEvent !== undefined && swEvents.includes(swEvent) && { swEvent }),
+    ...(typeof persisted === "boolean" && { persisted }),
     ...(nonNegativeInteger(pending) && { pending }),
     ...(pendingList(txs) && { txs }),
     ...(typeof build === "string" && /^[0-9A-Za-z._-]{1,40}$/u.test(build) && { build }),
