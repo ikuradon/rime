@@ -3210,6 +3210,190 @@ describe("t552: a notice that is no longer true", () => {
     },
   );
 
+  test.each(["reply arrives", "reply lost"])(
+    "a request that waits for the user is announced although the list cannot be read after the neutral notice (%s)",
+    async (reply) => {
+      await onFakeClock(async () => {
+        const p = await phone(0);
+        p.run.mockImplementation(async (_outcome, asking) => {
+          await sleep(5500);
+          p.platform.current.mockRejectedValue(new Error("list unavailable"));
+          asking?.(asked);
+          if (reply === "reply lost") throw new Error("reply lost");
+          p.outcomes.set(job, wait);
+          return { kind: "deferred" };
+        });
+        await p.send(job);
+        expect(p.platform.optionsShown).toMatchObject([
+          { tag: jobTag(account, job), body: NOTICE_WORKING },
+          { tag: UPDATE_TAG, body: NOTICE_ASK, data: { url: requestUrl } },
+        ]);
+        expect(p.platform.optionsShown.at(-1)?.silent).toBeUndefined();
+      });
+    },
+  );
+
+  test("the approval is announced although the OS confirms the neutral notice just before it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const { notifier } = p.platform;
+      const show = notifier.show.bind(notifier);
+      vi.spyOn(notifier, "show")
+        .mockImplementationOnce(async (...args) => {
+          await show(...args);
+          await sleep(300);
+        })
+        .mockImplementationOnce(async (...args) => {
+          await sleep(400);
+          await show(...args);
+        });
+      p.run.mockImplementation(async () => {
+        await sleep(5100);
+        p.platform.current.mockRejectedValue(new Error("list unavailable"));
+        p.outcomes.set(job, wait);
+        return { kind: "deferred" };
+      });
+      await p.send(job);
+      expect(p.texts()).toEqual([NOTICE_WORKING, NOTICE_ASK]);
+    });
+  });
+
+  test("a push that arrives while another watches reads the request itself, and shows the approval", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValue(new ApiFailure("conflict", 409, 8000));
+      const first = p.send(job);
+      // After the last read of the first push: the other device asks, and the server tells this one.
+      await sleep(4500);
+      p.outcomes.set(job, wait);
+      const started = Date.now();
+      await p.send(job);
+      expect(Date.now() - started).toBeLessThan(5000);
+      await first;
+      expect(p.platform.optionsShown).toMatchObject([
+        { tag: jobTag(account, job), body: NOTICE_WORKING },
+        { tag: jobTag(account, job), data: { approvalFence: 1 } },
+      ]);
+      expect(p.platform.optionsShown.at(-1)?.silent).toBeUndefined();
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("a push that takes over a watch goes on with it, inside its own 5 s", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValue(new ApiFailure("conflict", 409, 8000));
+      const at = (ms: number) => sleep(ms).then(() => p.send(job));
+      const pushes = [at(0), at(300), at(3000)];
+      setTimeout(() => {
+        p.outcomes.set(job, finishedJob(job));
+      }, 6500);
+      await Promise.all(pushes);
+      expect(p.texts()).toEqual([NOTICE_WORKING, NOTICE_WORKING, JOB_NOTICES.handled]);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test.each(["error", "stalled read"])(
+    "a push whose earlier push ends without knowing anything reads the request itself (%s)",
+    async (reason) => {
+      await onFakeClock(async () => {
+        const p = await phone(0);
+        if (reason === "error")
+          p.run.mockImplementation(async () => {
+            await sleep(2000);
+            throw new Error("no connection");
+          });
+        else
+          p.inspect.mockImplementationOnce(async () => {
+            // The session cuts a stalled read off.
+            await sleep(12_000);
+            throw new Error("aborted");
+          });
+        const first = p.send(job);
+        await sleep(reason === "error" ? 1000 : 9000);
+        p.outcomes.set(job, wait);
+        const started = Date.now();
+        await p.send(job);
+        expect(Date.now() - started).toBeLessThan(5000);
+        await first;
+        expect(p.platform.optionsShown).toMatchObject([
+          { tag: jobTag(account, job), body: NOTICE_SHARED_JOB },
+          { tag: jobTag(account, job), data: { approvalFence: 1 } },
+        ]);
+        expect(p.run).toHaveBeenCalledTimes(reason === "error" ? 1 : 0);
+      });
+    },
+  );
+
+  test("a push that takes over and gets no answer either shows its own notice after 5 s, and claims nothing", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(2000);
+        p.inspect.mockReturnValue(Promise.withResolvers<JobOutcome>().promise);
+        throw new Error("no connection");
+      });
+      const first = p.send(job);
+      await sleep(1000);
+      const second = p.send(job);
+      await sleep(4900);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB]);
+      await sleep(400);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB, NOTICE_SHARED_JOB]);
+      await Promise.all([first, second]);
+      expect(p.platform.optionsShown).toHaveLength(2);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("the takeover waits for the lock, which the earlier push releases later than its result", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const request = p.locks.request.bind(p.locks);
+      vi.spyOn(p.locks, "request").mockImplementation((name, options, use) =>
+        request(name, options, async (lock) => {
+          const result = await use(lock);
+          if (lock !== null) await sleep(150);
+          return result;
+        }),
+      );
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValue(new ApiFailure("conflict", 409, 8000));
+      const first = p.send(job);
+      await sleep(4500);
+      p.outcomes.set(job, wait);
+      await p.send(job);
+      await first;
+      expect(p.platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
+      expect(p.platform.optionsShown).toHaveLength(2);
+    });
+  });
+
+  test("a conflict after the user's choice keeps the neutral text: nothing looks for the end", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.outcomes.set(job, wait);
+      await p.sw.tick(account);
+      await p.mailbox.submit(
+        must(await p.mailbox.read({ account, device, job })),
+        { action: "deny" },
+        100,
+      );
+      p.run.mockImplementation((_outcome, asking) => {
+        // The permissions changed after the press, so the press is no longer what this push knows.
+        // oxlint-disable-next-line unicorn/no-useless-undefined -- the signer says so with this argument
+        asking?.(undefined);
+        return Promise.reject(new ApiFailure("conflict", 409, 8000));
+      });
+      await p.send(job);
+      expect(p.texts().at(-1)).toBe(NOTICE_SHARED_JOB);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
   test("a request that no device works on, or a server that does not answer, keeps the neutral text", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);
