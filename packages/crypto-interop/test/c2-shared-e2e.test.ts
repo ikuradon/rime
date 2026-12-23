@@ -512,10 +512,19 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     await entry.worker.resume(entry.account.id, job);
   }
 
+  let handling = 0;
   async function handle(index: number, push: JobPush): Promise<void> {
-    await deviceUnit(index).worker.push(push);
-    await settle(index, push.job_id);
+    handling += 1;
+    try {
+      await deviceUnit(index).worker.push(push);
+      await settle(index, push.job_id);
+    } finally {
+      handling -= 1;
+    }
   }
+
+  /** A device records a finished connection just after its answer. This waits until it has. */
+  const rested = () => expect.poll(() => handling, { timeout: 15_000 }).toBe(0);
 
   async function addDevice(index: number, device: Device, other?: Account): Promise<void> {
     const account = other ?? { id: accountId, userKey, signerKey };
@@ -906,6 +915,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   test("t507: a blocked app is refused a live URI, and the URI stays unused", async () => {
     const key = clientKey();
     await (await bunker(key)).close();
+    await rested();
     await append(d1.log, {
       kind: "restrict",
       client: getPublicKey(key),
@@ -1298,6 +1308,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(new Set(results)).toEqual(new Set(["ack", "secret_invalid"]));
       const won = results.indexOf("ack");
       const winner = required(apps[won]);
+      await rested();
       const clients = (await current(d1.log)).clients;
       expect(apps.map((key) => clients.get(getPublicKey(key))?.connected === true)).toEqual([
         won === 0,
@@ -1323,6 +1334,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   test("a request that cannot be read is answered with an error and changes nothing", async () => {
     const key = clientKey();
     await (await bunker(key)).close();
+    await rested();
     const clientPublic = getPublicKey(key);
     const api = fixture.server.signed(d1.key);
     const sessions = () => api.request<ClientSessionList>("GET", "/v1/sessions");
@@ -1370,6 +1382,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     const key = clientKey();
     const uri = await bunkerUri();
     await (await bunker(key, uri)).close();
+    await rested();
     const unusedSecret = secretOf(await bunkerUri());
     const noSecret = new URL(uri);
     noSecret.searchParams.delete("secret");
@@ -2381,6 +2394,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
         .toBe(true);
+      await rested();
       let restricted = 0;
       beforeAppend = async (device) => {
         if (device !== 1 || restricted > 0) return;
@@ -2740,6 +2754,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
         .toBe(true);
+      await rested();
       const db = await secondStorage(d1.db);
       const second = makeWorker(3, { ...d1, db }, { id: accountId, userKey, signerKey });
       const judged = Promise.withResolvers<void>();
@@ -2915,6 +2930,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
         .toBe(true);
+      await rested();
       try {
         const from = trail.length;
         await (effect === "ecdh_partial"
@@ -2997,6 +3013,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
         .toBe(true);
+      await rested();
       const seen = seenJobs();
       const arrival = arriveBefore(1, [name, nth], () => restrictApp(key, kind));
       try {
@@ -3175,6 +3192,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(client)?.connected)
         .toBe(true);
+      await rested();
       const api = fixture.server.signed(other.key);
       const session = async () =>
         required(
@@ -3295,6 +3313,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
         .toBe(true);
+      await rested();
       const seen = seenJobs();
       oneDelivery();
       const { saved, undo } = newerRow(d1, point, nth);

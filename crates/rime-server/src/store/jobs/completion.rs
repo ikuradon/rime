@@ -434,6 +434,7 @@ impl Database {
     drop_rounds(&tx, &lease.id)?;
     super::clear_lease(&tx, job.id, "cancelled", Some(now))?;
     tx.commit()?;
+    self.job_wakes.answers.notify_one();
     self.prune_job_nonces(lease.id)?;
     Ok(JobCompleted {
       event_id: input.event.id,
@@ -549,6 +550,7 @@ impl Database {
       metrics.job_ended(job.id, Some(event), Some(mode), job.approval_wait(now));
     }
     self.confirm_terminal_choice(seq)?;
+    self.job_wakes.answers.notify_one();
     if let Some(changed) = changed_session {
       self.known.apply(&changed.record);
     }
@@ -750,6 +752,7 @@ impl Database {
       metrics.job_ended(job.id, Some(id), None, job.approval_wait(now));
     }
     self.confirm_terminal_choice(seq)?;
+    self.job_wakes.answers.notify_one();
     if let Some(lease) = job.lease {
       self.prune_job_nonces(lease.id)?;
     }

@@ -66,6 +66,7 @@ struct Worker {
   sender: Option<async_mpsc::Sender<Job>>,
   thread: Option<JoinHandle<()>>,
   known: Arc<crate::nip46::SessionSnapshot>,
+  job_wakes: Arc<jobs::JobWakes>,
   ready: Arc<AtomicBool>,
   job_protocol: JobProtocol,
 }
@@ -136,7 +137,11 @@ impl Store {
         ) {
           Ok(mut db) => {
             if ready
-              .send(Ok((db.known.clone(), db.storage.ready())))
+              .send(Ok((
+                db.known.clone(),
+                db.job_wakes.clone(),
+                db.storage.ready(),
+              )))
               .is_ok()
             {
               while let Some(job) = queue.blocking_recv() {
@@ -149,13 +154,14 @@ impl Store {
           }
         }
       })?;
-    let (known, ready) = started
+    let (known, job_wakes, ready) = started
       .recv()
       .context("SQLite writer failed during startup")??;
     Ok(Self(Arc::new(Worker {
       sender: Some(sender),
       thread: Some(thread),
       known,
+      job_wakes,
       ready,
       job_protocol,
     })))
@@ -167,6 +173,10 @@ impl Store {
 
   pub(crate) fn known_clients(&self) -> Arc<crate::nip46::SessionSnapshot> {
     self.0.known.clone()
+  }
+
+  pub(crate) fn job_wakes(&self) -> &jobs::JobWakes {
+    &self.0.job_wakes
   }
 
   pub(crate) async fn run<T: Send + 'static>(
@@ -277,6 +287,7 @@ pub(crate) struct Database {
   creation_rate: CreationRate,
   enrollment_rounds: enrollments::Rounds,
   known: Arc<crate::nip46::SessionSnapshot>,
+  job_wakes: Arc<jobs::JobWakes>,
   job_built_in_relay: Option<String>,
   job_protocol: JobProtocol,
   approval_timeout: u64,
@@ -380,6 +391,7 @@ impl Database {
       creation_rate: CreationRate::default(),
       enrollment_rounds: enrollments::Rounds::default(),
       known: Arc::default(),
+      job_wakes: Arc::default(),
       job_built_in_relay: None,
       job_protocol,
       approval_timeout,

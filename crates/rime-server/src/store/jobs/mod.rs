@@ -26,7 +26,7 @@ use super::{
 };
 
 pub use completion::{Completion, OutboxEntry};
-pub(crate) use delivery::ApprovalPush;
+pub(crate) use delivery::{ApprovalPush, JobWakes};
 pub(crate) use http::LEASE_SECONDS;
 pub(crate) use relays::RelayLease;
 pub(super) use signing::JobNonceBinding;
@@ -748,6 +748,7 @@ impl Database {
         self.job_protocol == crate::config::JobProtocol::Shared,
       ],
     )?;
+    self.job_wakes.pushes.notify_one();
     Ok(id)
   }
 
@@ -985,6 +986,11 @@ impl Database {
     clear_lease(&tx, job.id, state, Some(now))?;
     let seq = shared::record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    // Inside a claim this was only a savepoint, and the claim can still roll back.
+    // Its job waits for the timer.
+    if state == "queued" && self.main.is_autocommit() {
+      self.job_wakes.pushes.notify_one();
+    }
     if let Some(metrics) = crate::observability::metrics() {
       if job.lease.is_some_and(|lease| lease.expires_at <= now) {
         metrics.lease_expired();
