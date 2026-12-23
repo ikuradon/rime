@@ -87,13 +87,13 @@ function listening(server: ChildProcess, log: Buffer[]): Promise<string> {
   });
 }
 
-async function stop(server: ChildProcess): Promise<void> {
+async function stop(server: ChildProcess, signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> {
   if (server.exitCode !== null || server.signalCode !== null) return;
   await new Promise<void>((done) => {
     server.once("exit", () => {
       done();
     });
-    server.kill("SIGINT");
+    server.kill(signal);
   });
 }
 
@@ -216,6 +216,13 @@ function fixture(
       await stop(server);
       stopped();
       server = await start.again();
+    },
+    /** Restarts the server as a service manager does. Returns the exit code and the files of the stopped server. */
+    async terminate(): Promise<{ code: number | null; files: string[] }> {
+      await stop(server, "SIGTERM");
+      const left = { code: server.exitCode, files: await readdir(join(directory, "data")) };
+      server = await start.again();
+      return { ...left, files: left.files.toSorted() };
     },
     seedBrowsers(account: string, keys: string[]): void {
       seedBrowsers(directory, account, keys);

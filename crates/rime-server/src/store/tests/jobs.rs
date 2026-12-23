@@ -41,23 +41,18 @@ fn fixture(db: &Database) {
 }
 
 fn fixture_round(db: &mut Database) -> Id {
-  fixture(db);
+  fixture_queued(db);
+  lease_round(db)
+}
+
+/// Leases the queued job of the fixture. A start ends every lease, so a crashing child takes its own.
+fn lease_round(db: &mut Database) -> Id {
   db.main
     .execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline, state,
-      fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'leased', 1, ?7, ?5, ?8, ?9, 0, 0)",
-      params![
-        JOB,
-        TARGET,
-        SIGNER,
-        CLIENT,
-        DEVICE,
-        NOW + 120,
-        LEASE,
-        PAIR,
-        NOW + 30
-      ],
+      "UPDATE jobs SET state = 'leased', fence = 1, lease_id = ?1, device_key = ?2,
+       signer_pair = ?3, lease_expires_at = ?4, client_generation = 0, sync_head = 0,
+       next_push_at = NULL WHERE id = ?5",
+      params![LEASE, DEVICE, PAIR, NOW + 30, JOB],
     )
     .unwrap();
   db.offer_job_nonce(&access(), SignPurpose::Response, vec![5], NONCE, NOW)
@@ -66,11 +61,12 @@ fn fixture_round(db: &mut Database) -> Id {
 }
 
 pub(super) fn crash_after_binding_intent(db: &mut Database) {
+  lease_round(db);
   db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
     .unwrap();
 }
 
-/// Leaves a leased shared job whose binding intent has no write in the main database.
+/// Leaves a shared job whose binding intent has no write in the main database.
 fn interrupted_binding(files: &Files) {
   let mut db = files.open();
   fixture_round(&mut db);
@@ -444,16 +440,18 @@ async fn an_answer_that_left_is_never_forgotten_with_an_older_main_database() {
 #[tokio::test]
 async fn a_binding_is_confirmed_locally_before_a_retry_succeeds() {
   let files = Files::new();
-  let mut db = files.open();
-  fixture_round(&mut db);
-  db.main
-    .execute(
-      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d'",
-      [],
-    )
-    .unwrap();
-  drop(db);
   let store = shared_store(&files);
+  store
+    .run(|db| {
+      fixture_round(db);
+      db.main.execute(
+        "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d'",
+        [],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
   let bind = async || {
     store
       .run(|db| Ok(db.bind_job_request(&access(), [10; 32], [11; 32], NOW)))
@@ -931,7 +929,8 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
   }
 }
 
-pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
+pub(super) fn crash_after_job_t1(db: &mut Database) {
+  let round = lease_round(db);
   db.checkpoint = |stage| {
     if stage == "nonce_main_committed" {
       stop_at_checkpoint("job_t1");
@@ -943,28 +942,27 @@ pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
 #[tokio::test]
 async fn generic_nonce_helpers_cannot_access_job_rounds() {
   let files = Files::new();
-  let (nonce, purpose, guard) = {
-    let mut db = files.open();
-    let nonce = fixture_round(&mut db);
-    let purpose: String = db
-      .main
-      .query_row(
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  let (nonce, purpose, guard) = store
+    .run(|db| {
+      let nonce = fixture_round(db);
+      let purpose: String = db.main.query_row(
         "SELECT purpose FROM nonce_refs WHERE nonce_id = ?1",
         [nonce],
         |row| row.get(0),
-      )
-      .unwrap();
-    let guard = NonceGuard {
-      epoch: db.nonce_epoch().unwrap(),
-      scopes: vec![Scope {
-        subject: TARGET,
-        kind: CounterKind::Account,
-      }],
-      source: Some((TARGET, DEVICE, PAIR)),
-    };
-    (nonce, purpose, guard)
-  };
-  let store = Store::open(&files.directory(), &files.key()).unwrap();
+      )?;
+      let guard = NonceGuard {
+        epoch: db.nonce_epoch()?,
+        scopes: vec![Scope {
+          subject: TARGET,
+          kind: CounterKind::Account,
+        }],
+        source: Some((TARGET, DEVICE, PAIR)),
+      };
+      Ok((nonce, purpose, guard))
+    })
+    .await
+    .unwrap();
   assert!(
     store
       .issue_nonce(
@@ -998,23 +996,18 @@ async fn generic_nonce_helpers_cannot_access_job_rounds() {
 #[tokio::test]
 async fn child_killed_after_job_t1_cannot_receive_same_nonce_or_finish_round() {
   let files = Files::new();
+  fixture_queued(&files.open());
+  files.crash("job_t1", None);
   let old_round = {
-    let mut db = files.open();
-    fixture_round(&mut db)
-  };
-  files.crash("job_t1", Some(Hex32::from_bytes(&old_round).as_str()));
-  {
     // Open directly before normal startup invalidates the crashed lease.
     let local = Connection::open(files.directory().join("local.db")).unwrap();
     let main = Connection::open(files.directory().join("main.db")).unwrap();
     assert_eq!(count(&local, "secret_nonces"), 0);
     assert_eq!(count(&main, "job_responses"), 0);
-    let consumed: bool = main
-      .query_row(
-        "SELECT consumed FROM nonce_refs WHERE nonce_id = ?1",
-        [old_round],
-        |r| r.get(0),
-      )
+    let (old_round, consumed): (Id, bool) = main
+      .query_row("SELECT nonce_id, consumed FROM nonce_refs", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+      })
       .unwrap();
     assert!(consumed);
     let message: Id = main
@@ -1025,7 +1018,8 @@ async fn child_killed_after_job_t1_cannot_receive_same_nonce_or_finish_round() {
       )
       .unwrap();
     assert_eq!(message, intent(old_round).event);
-  }
+    old_round
+  };
   let store = Store::open(&files.directory(), &files.key()).unwrap();
   let clock = Arc::new(FixedClock);
   assert!(matches!(

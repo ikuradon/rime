@@ -34,6 +34,8 @@ interface Hooks {
   pressing: (method: string) => void;
   /** Sees every request of the worker before it is sent. */
   transport?: typeof fetch;
+  /** The app moves to this relay after it connected. By default it stays on the relay of the server. */
+  relay?: string;
 }
 
 /** The caller has made the fixture's CA trusted and `navigator.locks` available. */
@@ -47,6 +49,7 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     userKey: keys.user_key,
     signerKey: keys.signer_key,
     db: device.db,
+    relayCandidates: () => (hooks.relay === undefined ? [] : [hooks.relay]),
   };
   const identity = { key: device.key.publicKey, account: device.account };
   const worker = new SharedWorker({
@@ -131,6 +134,8 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   if (pointer === null) throw new Error("Unreadable bunker URI");
   const app = BunkerSigner.fromBunker(generateSecretKey(), pointer, { timeout: hooks.timeout });
   await app.connect();
+  if (hooks.relay !== undefined && !(await app.switchRelays()))
+    throw new Error("The app could not move to its relay");
   return {
     app,
     device,

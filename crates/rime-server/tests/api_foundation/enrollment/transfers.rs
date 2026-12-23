@@ -419,12 +419,12 @@ async fn restarted_timer_completes_at_effective_time_and_leaves_old_b() {
   let (b, pair) = dkg(&app, &attempt.new, KeyPurpose::Signer).await;
   activate(&app, &attempt.new, &b, &pair).await;
   let ticket: TakeoverTicket = ok(&attempt.submit(&app, &attempt.takeover).await);
-  let user_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, true).await;
-  let signer_only_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, false).await;
   drop(app);
   drop(store);
   let store = files.store();
   let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let user_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, true).await;
+  let signer_only_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, false).await;
   let now = ticket.transfer.effective_at;
   files.clock.set(now);
   let timer_store = store.clone();
