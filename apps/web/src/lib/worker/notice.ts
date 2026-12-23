@@ -1,3 +1,4 @@
+import { currentSyncRules } from "@rime/api-types";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { confirmationFragment } from "../ui/confirm-fragment.ts";
 import { repairStarted } from "../ui/repair-text.ts";
@@ -69,6 +70,24 @@ export function updateNotice(): NoticeSpec {
   return {
     title: NOTICE_TITLE,
     options: { body: NOTICE_UPDATE, tag: UPDATE_TAG, data: { url: "/" } },
+  };
+}
+
+/** 新しい版の案内の tag（t533）。版の変更ごとに一度だけ出し、一般の更新の通知とは置き換え合わない。 */
+export const NEW_VERSION_TAG = "rime-rules-update";
+export const NOTICE_NEW_VERSION =
+  "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
+
+/** サーバの同期の規則がこの版より新しく、この端末は開くまで署名できないとき。 */
+export function newVersionNotice(): NoticeSpec {
+  return {
+    title: NOTICE_TITLE,
+    options: {
+      body: NOTICE_NEW_VERSION,
+      tag: NEW_VERSION_TAG,
+      renotify: false,
+      data: { url: "/", rules: currentSyncRules().rules_id },
+    },
   };
 }
 

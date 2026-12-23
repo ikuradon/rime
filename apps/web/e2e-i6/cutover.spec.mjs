@@ -31,6 +31,51 @@ function wakeDuringSwap(page) {
   });
 }
 
+/** The bodies of the notices this device shows, with the instance of each. */
+async function notices(phone) {
+  const worker = phone.context.serviceWorkers().at(-1);
+  const shown = await worker.evaluate(async () =>
+    (await globalThis.registration.getNotifications()).map(({ body, data }) => ({
+      body,
+      instance: data.instance,
+    })),
+  );
+  return (body) => shown.filter((notice) => notice.body === body).map(({ instance }) => instance);
+}
+
+const NEW_VERSION = "Rime が新しくなりました。一度開くと更新が終わり、署名を再開します。";
+const NEUTRAL = "要求を受け取りました。開くと状況を確認できます";
+
+/** t533: the server has newer sync rules than the installed app, as after a deployment. */
+async function newRules({ server, client, phone, owner, publicKey }) {
+  const installed = phone.version();
+  // Rime is closed. Not a page of this origin: its navigation would fetch the new worker by itself.
+  await phone.page.goto("about:blank");
+  await server.restart("default");
+  await server.serveBuilds("default");
+  await client.reconnect();
+  const { request, job } = await requestSignature(server, client, "C3 new rules");
+
+  await phone.deliver(job);
+  await expect.poll(async () => (await notices(phone))(NEW_VERSION)).toHaveLength(1);
+  const [told] = (await notices(phone))(NEW_VERSION);
+  // The server asks again every 15 s while the request waits.
+  await phone.deliver(job);
+  await expect.poll(async () => (await notices(phone))(NEUTRAL)).toHaveLength(1);
+  const [neutral] = (await notices(phone))(NEUTRAL);
+  await phone.deliver(job);
+  await expect.poll(async () => (await notices(phone))(NEUTRAL)).not.toEqual([neutral]);
+  const shown = await notices(phone);
+  expect(shown(NEUTRAL)).toHaveLength(1);
+  expect(shown(NEW_VERSION)).toEqual([told]);
+  expect(phone.version()).toBe(installed);
+  expect(server.latest(client.key).signed).toBe(0);
+
+  await phone.ready(owner, installed);
+  await phone.deliver(job);
+  await verifySignature(server, client, request, publicKey, owner);
+}
+
 test.describe("cutover", () => {
   test.use({ protocol: "legacy" });
 
@@ -81,7 +126,9 @@ async function migration({ world }) {
   });
 
   await stage("update both profiles, keep A and B, and verify the existing client", async () => {
-    await server.restart("default");
+    // The first API 2 release here is the one before the current sync rules (scripts/c3-previous-rules.mjs).
+    await server.restart("default", process.env["RIME_C3_PREVIOUS_SERVER"]);
+    await server.serveBuilds("default", process.env["RIME_C3_PREVIOUS_WEB"]);
     await Promise.all([wakeDuringSwap(first.page), wakeDuringSwap(second.page)]);
     await Promise.all([first.ready(owner.key, versions[0]), second.ready(paired.key, versions[1])]);
     await client.reconnect();
@@ -103,6 +150,10 @@ async function migration({ world }) {
     expect(replayed.signed).toBe(0);
     expect(client.count(legacy.request.id)).toBe(1);
   });
+
+  await stage("new sync rules: one notice, and opening Rime signs the waiting request", () =>
+    newRules({ server, client, phone: second, owner: paired.key, publicKey }),
+  );
 
   await stage("open the existing file in the updated kit and confirm self-revocation", async () => {
     const restored = await world.newDevice();

@@ -146,7 +146,7 @@ test("a membership refresh displays confirmed rules mismatch even when the old l
   try {
     await expect(app.refreshMembership(roster)).rejects.toBe(failure);
     expect(app.permissionFailure).toBe(
-      "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+      "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。",
     );
     expect(reread).not.toHaveBeenCalled();
   } finally {

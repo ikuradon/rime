@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { EventScopes } from "./event-scope.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
-import { jobNotice, updateNotice, UPDATE_TAG } from "./notice.ts";
+import { jobNotice, newVersionNotice, updateNotice, UPDATE_TAG } from "./notice.ts";
 
 const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
@@ -533,4 +533,24 @@ it("B1 (t443): the sweep timer leaves an account revocation, whose closes resume
   await worker.collect();
   expect(slot.mock.calls.map(([jobTag]) => jobTag)).toEqual([tag]);
   expect(env.closed).toMatchObject([{ instance: "revoked" }]);
+});
+
+it("keeps the notice of a new version until a worker with other rules runs, and remembers it was shown", async () => {
+  const env = fixture();
+  const notice = newVersionNotice();
+  const reason = { reason: "new-version" } as const;
+  expect(await env.make().toldNewVersion()).toBe(false);
+  await env.make().show(notice, "old-worker", reason);
+  await env.make().markNewVersionTold();
+  vi.setSystemTime(60_000);
+  await env.make().collect();
+  expect(env.closed).toEqual([]);
+  expect(await env.make().toldNewVersion()).toBe(true);
+
+  // What an installed older version left behind: its notice names the rules of that version.
+  const data = { url: "/", rules: "ab".repeat(32) };
+  await env.make().show({ ...notice, options: { ...notice.options, data } }, "opened", reason);
+  vi.setSystemTime(120_000);
+  await env.make().collect();
+  expect(env.closed).toMatchObject([{ instance: "opened" }]);
 });
