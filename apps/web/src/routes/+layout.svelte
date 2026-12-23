@@ -267,10 +267,11 @@
     if (document.readyState === "complete") void updates.register();
     else window.addEventListener("load", updates.register, { once: true });
     // t548: メモリに残っていた画面も、前面に戻れば更新を終える。読み込み直しは、作成中のキットの待ちも失う。
+    // SW の入れ替えでは失わない。待ちは「端末」を離れても残るので、新しい版を尋ねることは止めない（t556）。
     const newer = followNewerVersion({
       ask: updates.ask,
       stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
-      underWay: () => (focused ? approvalMayWait() : enrolling() || app.kitWait !== undefined),
+      underWay: () => (focused ? approvalMayWait() : enrolling()),
       busy: () => pageKept() || approvalMayWait() || app.kitWait !== undefined,
     });
     const db = new Connection();
