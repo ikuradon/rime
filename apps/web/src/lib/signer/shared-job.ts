@@ -50,6 +50,9 @@ import {
   withClaimedClient,
 } from "./shared-display.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
+import { onSuccess, transact } from "../storage/db.ts";
+import { jobDevice, jobFenceKey, sameJob } from "../storage/job-writer.ts";
+import { STORES } from "../storage/schema.ts";
 import { signRule } from "./sign-rules.ts";
 
 /** How often one step is tried against a log that moves. Each failure means that another record was added. */
@@ -59,6 +62,8 @@ const LOG_ATTEMPTS = 8;
  * refusal its own lease, and one more try.
  */
 const CLAIM_LIMIT = 4;
+/** How long the end of a run looks for another worker. After its cutoff a run has 2 s in all to release its lease. */
+const FENCE_READ_MS = 1000;
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -128,7 +133,8 @@ export async function handleSharedJob(
     /* oxlint-enable eslint/no-await-in-loop */
   } catch (error) {
     const { lease } = held;
-    if (lease !== undefined && !isApiError(error, "job_closed")) await jobs.release(id, lease);
+    if (lease !== undefined && !isApiError(error, "job_closed") && !(await takenOver(options, id)))
+      await jobs.release(id, lease);
     if (
       error instanceof NoReply ||
       isApiError(error, "lease_lost") ||
@@ -142,6 +148,37 @@ export async function handleSharedJob(
     // 別の端末が lease を持っている（conflict）のは失敗ではない。例外はそのまま投げる。
     notify(options, isApiError(error, "conflict") ? "released" : "failed", id);
     throw error;
+  }
+}
+
+/**
+ * Whether another worker of this device took the job over: its fence row replaced the one of this run. The server gives
+ * both the same lease, so a release here would end the work of the other one, and the app would wait for the next
+ * delivery. Without a readable row the lease is released. If the other worker is dead, the lease runs out by itself.
+ */
+async function takenOver({ db, jobWriter }: SignerOptions, job: string): Promise<boolean> {
+  try {
+    const ref = jobWriter === undefined ? undefined : jobDevice(jobWriter);
+    if (jobWriter === undefined || ref?.account === undefined) return false;
+    const key = jobFenceKey(ref, ref.account, job);
+    return await transact<boolean>(
+      db,
+      [STORES.meta],
+      "readonly",
+      false,
+      (tx, done) => {
+        onSuccess<unknown>(tx.objectStore(STORES.meta).get(key), (fence) => {
+          if (typeof fence !== "string") return;
+          done(true);
+          sameJob(tx, jobWriter, ref, job, () => {
+            done(false);
+          });
+        });
+      },
+      AbortSignal.timeout(FENCE_READ_MS),
+    );
+  } catch {
+    return false;
   }
 }
 

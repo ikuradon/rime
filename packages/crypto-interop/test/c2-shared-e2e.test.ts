@@ -2776,6 +2776,59 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     60_000,
   );
 
+  test("t553: a worker that another one of the device took a job over from leaves it the lease they share", async () => {
+    const client = await bunker();
+    // The same storage, but locks that do not see each other, as when iOS runs two workers.
+    const second = makeWorker(3, d1, { id: accountId, userKey, signerKey });
+    const joining = Promise.withResolvers<void>();
+    const claimed = Promise.withResolvers<void>();
+    const seen = seenJobs();
+    const leases: unknown[] = [];
+    let first: Promise<void> | undefined;
+    let work: Promise<void> | undefined;
+    intercept = async (device, post) => {
+      if (seen.has(post.id) || leases.length === 2) {
+        // The second worker goes on only when the first one has ended.
+        if (device === 3) await first;
+        return post.send();
+      }
+      if (post.action !== "claim") return post.send();
+      if (device === 1) {
+        // The first worker has its fence row. The second one replaces it, and sees a job that has no lease yet.
+        work = second.push(required(arrivals.find(({ push }) => push.job_id === post.id)).push);
+        await joining.promise;
+      } else {
+        joining.resolve();
+        await claimed.promise;
+      }
+      const reply = await post.send();
+      const claim: unknown = await reply.clone().json();
+      leases.push(isRecord(claim) ? claim["lease"] : undefined);
+      claimed.resolve();
+      return reply;
+    };
+    route = (device, push) => {
+      if (device !== 1) return false;
+      if (seen.has(push.job_id) || first !== undefined) return true;
+      first = deviceUnit(1).worker.push(push);
+      return false;
+    };
+    try {
+      const { answer, ms } = await timed(client.signEvent(draft("two workers")));
+      await work;
+      expect(verifyEvent({ ...answer })).toBe(true);
+      expect(leases[0]).toBeDefined();
+      expect(leases[1]).toEqual(leases[0]);
+      expect(ms).toBeLessThan(AT_ONCE_MS);
+    } finally {
+      joining.resolve();
+      claimed.resolve();
+      intercept = forwardJob;
+      route = primaryOnly;
+      await client.close();
+    }
+  }, 60_000);
+
   test.each(["ecdh_partial", "complete"])(
     "t520: a smaller connection of the same app, confirmed just before %s, takes back an automatic decryption",
     async (point) => {
