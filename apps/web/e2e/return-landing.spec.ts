@@ -34,6 +34,9 @@ const landings = async (page: Page) =>
     .filter(({ event }) => event === "approval-landed")
     .map(({ job, source }) => ({ job, source }));
 
+/** 確認ページの上に残る行。画面の外へ流れない。 */
+const others = (page: Page) => page.getByRole("link", { name: "ほかの依頼も届いています" });
+
 test("アプリの詳細のシートから、一番新しい依頼を一度だけ開く。ほかの依頼も見え、一度で移れる", async ({
   page,
 }) => {
@@ -43,7 +46,7 @@ test("アプリの詳細のシートから、一番新しい依頼を一度だ�
   await comeBack(page, [OTHER, DEADLINE - 60], [JOB, DEADLINE]);
   await expect(page).toHaveURL(showing(JOB), { timeout: LAND_MS });
   await expect.poll(() => landings(page)).toEqual([{ job: JOB, source: "return" }]);
-  await page.getByRole("link", { name: "ほかに承認待ちが 1 件あります" }).click();
+  await others(page).click();
   await expect(page).toHaveURL(showing(OTHER));
   await expect(page.getByRole("button", { name: "拒否" })).toBeEnabled();
   // どちらも開いた。離れて戻っても、もう自分では開かない。
@@ -54,6 +57,35 @@ test("アプリの詳細のシートから、一番新しい依頼を一度だ�
   await page.waitForTimeout(LAND_MS);
   await expect(page).toHaveURL(/\/$/u);
 });
+
+for (const { name, before, away } of [
+  { name: "前から待つ古い依頼", before: [OTHER, DEADLINE - 60], away: [] },
+  { name: "離れている間に来た新しい依頼", before: undefined, away: [[OTHER, DEADLINE + 60]] },
+] satisfies {
+  name: string;
+  before: [string, number] | undefined;
+  away: [string, number][];
+}[]) {
+  test(`読んでいる途中の依頼は、前面に戻っても${name}に入れ替えない。行は見えたままで、一度で移れる`, async ({
+    page,
+  }) => {
+    await start(page, "/history");
+    if (before !== undefined) await put(page, ...before);
+    await put(page, JOB, DEADLINE);
+    await page.goto(confirmPath);
+    const refuse = page.getByRole("button", { name: "拒否" });
+    await expect(refuse).toBeEnabled();
+    await refuse.scrollIntoViewIfNeeded();
+    await comeBack(page, ...away);
+    await expect(others(page)).toBeInViewport({ ratio: 1 });
+    await page.waitForTimeout(LAND_MS);
+    await expect(page).toHaveURL(confirmPage);
+    await expect(refuse).toBeEnabled();
+    await expect(others(page)).toBeInViewport({ ratio: 1 });
+    await others(page).click();
+    await expect(page).toHaveURL(showing(OTHER));
+  });
+}
 
 test("前の依頼の終わりの画面からも同じ速さで開き、履歴の項目を増やさない", async ({ page }) => {
   await start(page, "/");

@@ -23,6 +23,7 @@ import { WORKER_RUN_FIELD } from "../worker/worker-run.ts";
 import { replacing } from "./worker-update.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
+import { within } from "./storage-stall.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
 /**
@@ -30,6 +31,9 @@ type Hint = NonNullable<ReturnType<typeof sharedHint>>;
  * every sheet shows the banner or the band, and the user opens the confirmation from there.
  */
 const isHome = (pathname: string): boolean => pathname === "/";
+/** The newest first: its app is the one that most likely still waits (30 to 60 s), and its notice is on top. */
+const newestFirst = (a: SharedApprovalRow, b: SharedApprovalRow): number =>
+  b.deadline - a.deadline || a.job.localeCompare(b.job);
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 type PageUrl = Pick<Location, "pathname" | "search">;
 
@@ -247,19 +251,19 @@ export async function requestArrivedAt(account: Account, job: string): Promise<n
   return times.length === 0 ? undefined : Math.min(...times);
 }
 
-/** The first other request that still waits for this device's decision, by the mailbox and the server. */
+/** The newest other request that still waits for this device's decision, by the mailbox and the server. */
 export async function nextApproval(account: Account, ended: string): Promise<string | undefined> {
   const rows = await settleOnStall("mailbox-list", (signal) =>
     new SharedMailbox(account.rt.db).list(account.accountId, account.key.publicKey, signal),
   );
   const waiting = rows
     .filter((row) => row.job !== ended && row.phase === "ready" && row.deadline > account.api.now())
-    .toSorted((a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job));
+    .toSorted(newestFirst);
   // A stale or unreachable row must not hide the ones after it.
   const open = await Promise.all(
     waiting.map((row) =>
       approvalOutcome(account, row.job).then(
-        (outcome) => currentForm(row, outcome, account.api.now()),
+        (outcome) => undecided(row, outcome, account.api.now()),
         () => false,
       ),
     ),
@@ -280,9 +284,19 @@ export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: nu
   return matchesApproval(row, outcome) && now < row.deadline;
 }
 
+/**
+ * True only while the server waits for a decision. An approval under a running lease (`open`) is one that a device
+ * already processes, so no page opens it by itself. A decision that no device has taken up yet is not visible here.
+ */
+function undecided(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {
+  return outcome.state === "awaiting_approval" && currentForm(row, outcome, now);
+}
+
 export interface WaitingApproval {
   job: string;
   url: string;
+  /** Its confirmation was open in this document. */
+  opened: boolean;
 }
 
 /** Set when the page opens a confirmation after a return to the front (t541), not by the rule of home. */
@@ -332,8 +346,13 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  * waits this long for the address, then opens the newest waiting request itself, from any page (docs/ui-sheets.md 3.4).
  */
 export const RETURN_WAIT_MS = 1000;
-/** Until then after the return, a failed check is repeated, and a request that shows up late can still open. */
+/**
+ * Until then after the return, a request that shows up late can still open. The first round of questions to the server
+ * that gets its answers ends the return earlier.
+ */
 export const RETURN_WINDOW_MS = 10_000;
+/** The parts of a check that have no limit of their own (the ledger, the browser's worker) get this one. */
+const CHECK_STEP_MS = 4000;
 
 /** One return to the front. */
 interface Arrival {
@@ -420,7 +439,7 @@ export function watchSharedApprovals(
       timer: setTimeout(() => {
         started.due = true;
         started.timer = setTimeout(endArrival, RETURN_WINDOW_MS - RETURN_WAIT_MS);
-        void check(false, "timer");
+        void check(false, "timer", false);
       }, RETURN_WAIT_MS),
     };
     arrival = started;
@@ -459,30 +478,29 @@ export function watchSharedApprovals(
   }
 
   function showWaiting(ready: readonly SharedApprovalRow[]): void {
-    const rows = ready.map(({ job, deadline }) => ({
-      job,
-      url: confirmUrl(accountId, job, deadline),
+    const rows = ready.map((row) => ({
+      job: row.job,
+      url: confirmUrl(accountId, row.job, row.deadline),
+      opened: visited.has(visitKey(row)),
     }));
-    const next = rows.map(({ url }) => url).join(" ");
+    const next = rows.map(({ url, opened }) => `${url} ${opened}`).join(" ");
     if (next === shownWaiting) return;
     shownWaiting = next;
     waiting(rows);
   }
 
-  /** The newest request that was announced before `from`, was never opened here, and still waits by the server. */
+  /** The newest of the `unopened` requests that was announced before `from` and still waits by the server. */
   async function landing(
     from: Arrival,
-    ready: readonly SharedApprovalRow[],
+    unopened: readonly SharedApprovalRow[],
   ): Promise<SharedApprovalRow | undefined> {
-    from.rows ??= new Set(ready.map((row) => visitKey(row)));
-    const unopened = ready.filter((row) => !visited.has(visitKey(row)) && !opening.has(row.job));
     const waits = async (row: SharedApprovalRow): Promise<boolean> => {
-      if (from.rows?.has(visitKey(row)) !== true) {
-        // Found late: only a request from before the return can be what the user tapped.
-        const arrived = await requestArrivedAt(account, row.job);
-        if (arrived === undefined || arrived > from.at) return false;
-      }
-      return currentForm(row, await approvalOutcome(account, row.job), api.now());
+      if (!undecided(row, await approvalOutcome(account, row.job), api.now())) return false;
+      if (from.rows?.has(visitKey(row)) === true) return true;
+      // Found late: only a request from before the return can be what the user tapped. Without an answer from the
+      // ledger that is not confirmed, and the line is enough.
+      const arrived = await within(requestArrivedAt(account, row.job), CHECK_STEP_MS, void 0);
+      return arrived !== undefined && arrived <= from.at;
     };
     // All are asked at once, and the newest that waits wins without a wait for the older ones.
     const answers = unopened.map((row) => ({ row, open: waits(row).catch(() => "unknown") }));
@@ -568,7 +586,7 @@ export function watchSharedApprovals(
     clearTimeout(pollTimer);
     // The page has something to keep: the line is enough, also when the work ends a moment later.
     if (arrival?.due === true && stay()) endArrival();
-    let probing = probe || arrival?.due === true;
+    let probing = probe;
     if (probing) clearTimeout(timer);
     let pending = false;
     let read = false;
@@ -582,10 +600,14 @@ export function watchSharedApprovals(
             : workerRunQuestion(diagnostics, { ...runQuery, trigger });
         runQuery = undefined;
         // The lookup of the worker can settle after the page was hidden, frozen or left: no tick then.
-        await wakeApproval(
-          { type: "approval.tick", account: accountId },
-          question,
-          () => visible() && readInterval === interval,
+        await within(
+          wakeApproval(
+            { type: "approval.tick", account: accountId },
+            question,
+            () => visible() && readInterval === interval,
+          ),
+          CHECK_STEP_MS,
+          void 0,
         );
         if (!visible() || readInterval !== interval) return;
       }
@@ -595,10 +617,7 @@ export function watchSharedApprovals(
       read = true;
       // A read from before a hidden interval is not shown or followed; the return reads again.
       if (!visible() || readInterval !== interval) return;
-      const ordered = rows.toSorted(
-        // The newest first: its app is the one that most likely still waits (30 to 60 s), and its notice is on top.
-        (a, b) => b.deadline - a.deadline || a.job.localeCompare(b.job),
-      );
+      const ordered = rows.toSorted(newestFirst);
       const active = ordered.filter((row) => row.deadline > api.now());
       const ready = active.filter((row) => row.phase === "ready");
       for (const row of ready) {
@@ -622,15 +641,27 @@ export function watchSharedApprovals(
       const viewed = ready.find((row) => row.job === currentJob);
       if (viewed !== undefined) visited.add(visitKey(viewed));
       showBanner(ready);
-      if (!probing) return;
       const from = arrival;
       if (from !== undefined && canLand(from)) {
-        const target = await landing(from, ready);
-        if (target !== undefined && (await open(target, () => canLand(from), "return"))) {
-          pending = true;
-          return;
+        from.rows ??= new Set(ready.map((row) => visitKey(row)));
+        const unopened = ready.filter(
+          (row) => !visited.has(visitKey(row)) && !opening.has(row.job),
+        );
+        if (unopened.length > 0) {
+          probing = true;
+          clearTimeout(timer);
+          const target = await landing(from, unopened);
+          pending = target !== undefined || active.length > 1;
+          if (target !== undefined && (await open(target, () => canLand(from), "return"))) return;
+          // Every request has its answer: one round for one return.
+          if (arrival === from) endArrival();
+          if (!canNavigate()) {
+            retry = 5000;
+            return;
+          }
         }
       }
+      if (!probing) return;
       const candidate = canNavigate()
         ? ready.find((row) => !visited.has(visitKey(row)))
         : undefined;
@@ -640,7 +671,8 @@ export function watchSharedApprovals(
         const matches = currentForm(target, observed, api.now());
         pending = matches || active.length > 1;
         const can = (): boolean => canNavigate() && readInterval === interval;
-        if (matches && candidate !== undefined && can()) await open(target, can);
+        if (candidate !== undefined && undecided(target, observed, api.now()) && can())
+          await open(target, can);
       }
       retry = 5000;
     } catch {

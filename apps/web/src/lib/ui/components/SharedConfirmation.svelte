@@ -107,11 +107,18 @@
     return () => clearInterval(timer);
   });
 
-  // 判断を送っている間と、選びかけの内容がある間は、前面に戻っても別の依頼へ移らない（t541）。
+  // 前面に戻っても、判断がまだで期限のある依頼と、判断を送っている依頼から、別の依頼へ移らない（t541）。読んでいた
+  // 画面が似た画面に入れ替わると、別の依頼を承認してしまう。読み直しに失敗している間（row が無い）も残る。
+  let lastDeadline: number | undefined;
   $effect(() =>
     keepPage(
       () =>
-        phase === "waiting" && (submitting || peerWarningAccepted || template !== defaultTemplate),
+        phase === "waiting" &&
+        !unknown &&
+        (submitting ||
+          (row !== undefined && row.phase !== "ready") ||
+          lastDeadline === undefined ||
+          account.api.now() < lastDeadline),
     ),
   );
 
@@ -233,6 +240,7 @@
         }
         now = account.api.now();
         row = current;
+        lastDeadline = current?.deadline ?? lastDeadline;
         if (current !== undefined) untrack(() => void learnArrival());
         // A late commit of a stalled save shows as submitted: the notice is answered.
         if (current !== undefined && current.phase !== "ready") saveStalled = false;

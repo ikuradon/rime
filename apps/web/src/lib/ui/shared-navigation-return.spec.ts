@@ -51,6 +51,9 @@ async function setup(pathname = "/clients") {
   let rows: SharedApprovalRow[] = [];
   let ended: string[] = [];
   let staying = false;
+  let processing: string[] = [];
+  const banner = vi.fn<(count: number) => void>();
+  const catchUp = vi.fn<() => Promise<unknown>>(() => Promise.reject(new Error("no ledger")));
   vi.spyOn(SharedMailbox.prototype, "list").mockImplementation(() => Promise.resolve(rows));
   vi.spyOn(SharedMailbox.prototype, "read").mockImplementation(({ job }) =>
     Promise.resolve(rows.find((r) => r.job === job)),
@@ -62,7 +65,7 @@ async function setup(pathname = "/clients") {
       ended.includes(found.job)
         ? { state: "completed", job_id: found.job, session_applied: false }
         : {
-            state: "awaiting_approval",
+            state: processing.includes(found.job) ? "open" : "awaiting_approval",
             job_id: found.job,
             approval: { fence: found.fence, deadline: found.deadline },
             session_applied: false,
@@ -78,6 +81,7 @@ async function setup(pathname = "/clients") {
     accountId: account,
     key: { publicKey: device },
     rt: { db: tab(freshFactory()) },
+    log: { catchUp },
     api: { now: () => 1000, withSignal: () => ({ protocol: 2, request }) },
   } as unknown as Account;
   const navigate = vi.fn<(target: string, by?: string) => void>();
@@ -87,7 +91,7 @@ async function setup(pathname = "/clients") {
       navigate(target, by);
       show(target);
     },
-    () => {},
+    banner,
     { stay: () => staying },
   );
   const visibility = (state: "hidden" | "visible") => {
@@ -98,6 +102,8 @@ async function setup(pathname = "/clients") {
   return {
     navigate,
     request,
+    banner,
+    catchUp,
     watcher,
     page,
     show,
@@ -108,6 +114,13 @@ async function setup(pathname = "/clients") {
       rows = next;
       visibility("visible");
       await wait(0);
+    },
+    arrive: (next: SharedApprovalRow[]) => {
+      rows = next;
+    },
+    /** A device works on the decision of these: the server names the wait and a running lease. */
+    process: (...jobs: string[]) => {
+      processing = jobs;
     },
     end: (...jobs: string[]) => {
       ended = jobs;
@@ -208,6 +221,46 @@ test("t541: a server that cannot be reached at first does not lose the landing",
   });
   await wait(2500);
   expect(r.navigate).toHaveBeenCalledExactlyOnceWith(url(row(A, 2000)), "return");
+  r.watcher.stop();
+});
+
+test("t541: a request whose decision is already processed is not opened", async () => {
+  const r = await setup();
+  r.process(A);
+  await r.comeBack([row(A, 2000)]);
+  await wait(20_000);
+  expect(r.navigate).not.toHaveBeenCalled();
+  r.watcher.stop();
+});
+
+test("t541: a ledger that never answers does not stop the watcher", async () => {
+  const r = await setup();
+  r.catchUp.mockReturnValue(new Promise(() => {}));
+  await r.comeBack([]);
+  await wait();
+  // The row shows up late, so the ledger is asked whether the request came before the return.
+  r.arrive([row(A, 2000)]);
+  await wait(2000);
+  expect(r.catchUp).toHaveBeenCalledOnce();
+  r.arrive([row(A, 2000), row(B, 2100)]);
+  await wait(8000);
+  expect(r.banner.mock.lastCall?.[0]).toBe(2);
+  expect(r.navigate).not.toHaveBeenCalled();
+  await r.comeBack([row(A, 2000), row(B, 2100)]);
+  await wait();
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(url(row(B, 2100)), "return");
+  r.watcher.stop();
+});
+
+test("t541: one return asks the server once about requests that are over", async () => {
+  const r = await setup();
+  const rows = [row(A, 2000), row(B, 2100)];
+  r.end(A, B);
+  await r.comeBack(rows);
+  const before = r.request.mock.calls.length;
+  await wait(4000);
+  // One round, and no repeat with each read of the mailbox.
+  expect(r.request.mock.calls.length - before).toBe(rows.length);
   r.watcher.stop();
 });
 

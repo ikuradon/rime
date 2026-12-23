@@ -17,6 +17,29 @@ const front = (page, visible) =>
     visible ? "visible" : "hidden",
   );
 
+/** How the page says it came to the confirmation of `job` (設定 → 診断). */
+const landedBy = (page, job) =>
+  page.evaluate(
+    (id) =>
+      new Promise((resolve, reject) => {
+        const open = indexedDB.open("rime-diagnostics");
+        open.addEventListener("error", () => reject(new Error("diagnostics unavailable")));
+        open.addEventListener("success", () => {
+          const read = open.result
+            .transaction("worker_diagnostics")
+            .objectStore("worker_diagnostics")
+            .get("events");
+          read.addEventListener("error", () => reject(new Error("diagnostics unread")));
+          read.addEventListener("success", () => {
+            open.result.close();
+            const landed = (read.result ?? []).filter((row) => row.event === "approval-landed");
+            resolve(landed.filter((row) => row.job === id).map(({ source }) => source));
+          });
+        });
+      }),
+    job,
+  );
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- one app and one device go through two returns
 test("a tap whose address is lost still opens its request, and it can be approved", async ({
   world,
@@ -48,10 +71,11 @@ test("a tap whose address is lost still opens its request, and it can be approve
       .toBe(true);
     await front(page, true);
     const back = Date.now();
-    // 1 s for the address, then the check with the server. A loaded runner gets some room; without the landing the page
-    // stays on アプリ, and an end page moves on after 5 s at the earliest.
+    // 1 s for the address, then the check with the server. A loaded runner gets some room.
     await expect(page).toHaveURL(new RegExp(`/confirm\\?.*job=${job.job}`, "u"), { timeout: 4000 });
     test.info().annotations.push({ type: "landing-ms", description: String(Date.now() - back) });
+    // An end page also moves on by itself, after about 3 s (NextApproval). That leaves no such row.
+    await expect.poll(() => landedBy(page, job.job)).toEqual(["return"]);
   };
   const approve = async () => {
     await button(page, "今回だけ").click();
