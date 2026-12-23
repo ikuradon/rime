@@ -31,8 +31,8 @@ import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
 export interface KitJob extends KitScope {
   finish: () => Promise<void>;
-  /** この試みだけを終える（`addKit`）。 */
-  giveUp?: () => Promise<KitGiveUp>;
+  /** この試みだけを終える（`addKit`）。`closed` は、サーバの取り消しが済んだとき（端末の片付けの前）に呼ばれる。 */
+  giveUp?: (closed?: () => void) => Promise<KitGiveUp>;
 }
 const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 

@@ -65,7 +65,11 @@ test("giving up answers in seconds when the main database holds the clean-up for
     api: { withRequestTimeout: () => ({ interruptOnAbort: () => ({}) }) },
   } as unknown as Account;
   const offer = await addKit(account, "rime-pair:test", "Kit");
-  const answer = offer.giveUp?.();
+  const closed = vi.fn<() => void>();
+  const answer = offer.giveUp?.(closed);
+  // The server has closed both: the attempt is over for the page, although the clean-up still waits (t542).
+  await vi.advanceTimersByTimeAsync(0);
+  expect(closed).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(6000);
   await expect(answer).resolves.toBe("given-up");
   expect(mocks.cancel.mock.calls).toEqual([["user-enrollment"], ["signer-enrollment"]]);
