@@ -38,12 +38,13 @@ export const OUTCOME_UNAVAILABLE_NOTICE =
 export const PRESS_OUTCOME_MS = 10_000;
 
 /**
- * True only when this call saved the choice (`saved` runs right then, before the worker is woken). False when the
- * form is no longer current or another surface saved a choice first. Throws `OutcomeUnavailableError` when the server
+ * True only when this choice is stored (`saved` runs right then, before the worker is woken): saved by this call, or
+ * already there from an earlier press whose save had an unknown end. False when the form is no longer current or
+ * another choice was saved first. Throws `OutcomeUnavailableError` when the server
  * check before the save failed (nothing was written), and another error when the save failed.
  * B1: the save settles on its 2 s timeout (`settleOnStall`, with the 6 s watchdog behind it) with
  * `StorageStalledError`; its outcome is then unknown (the write may still commit), so callers must say that saving
- * could not be confirmed. A retry is refused by the mailbox unless the row is still `ready`.
+ * could not be confirmed. A retry is refused by the mailbox if another choice is stored by then.
  */
 export async function submitSharedChoice(
   account: Account,

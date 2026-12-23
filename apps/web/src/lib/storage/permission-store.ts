@@ -216,19 +216,15 @@ export class LogStore {
   }
 
   save(before: SyncHead | undefined, next: LocalLog): Promise<boolean> {
-    return this.comparePut<LocalLog>(
-      "log",
-      (row) => row?.head.seq === before?.seq && row?.head.hash === before?.hash,
-      next,
-    );
+    const at = (head: SyncHead | undefined) => (row: LocalLog | undefined) =>
+      row?.head.seq === head?.seq && row?.head.hash === head?.hash;
+    return this.comparePut<LocalLog>("log", at(before), next, at(next.head));
   }
 
   saveCandidate(before: CandidateLog | undefined, next: CandidateLog): Promise<boolean> {
-    return this.comparePut<CandidateLog>(
-      "rotation",
-      (row) => JSON.stringify(row) === JSON.stringify(before),
-      next,
-    );
+    const same = (value: CandidateLog | undefined) => (row: CandidateLog | undefined) =>
+      JSON.stringify(row) === JSON.stringify(value);
+    return this.comparePut<CandidateLog>("rotation", same(before), next, same(next));
   }
 
   private async get<T>(slot: string): Promise<T | undefined> {
@@ -255,12 +251,15 @@ export class LogStore {
     return result.value;
   }
 
+  /** `stored`: whether a row is `value` itself, for a run that follows one with an unknown end (`runTransaction`). */
   private async comparePut<T>(
     slot: string,
     matches: (value: T | undefined) => boolean,
     value: T,
+    stored: (value: T | undefined) => boolean = matches,
   ): Promise<boolean> {
     const ref = await this.reference();
+    let tried = false;
     const saved = await write(
       this.db,
       slot === "recovery" ? "recovery-log" : "permission-log",
@@ -273,9 +272,10 @@ export class LogStore {
           const request: IDBRequest<T | undefined> = store.get(key);
           onSuccess(request, (current) => {
             if (!matches(current)) {
-              done(false);
+              done(tried && stored(current));
               return;
             }
+            tried = true;
             onSuccess(store.put(value, key), () => {
               done(true);
             });

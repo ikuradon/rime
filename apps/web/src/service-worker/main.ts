@@ -32,7 +32,12 @@ import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-r
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { Connection } from "../lib/storage/connection.ts";
-import { DB_NAME, startWriteMarks, transactionCensus } from "../lib/storage/index.ts";
+import {
+  DB_NAME,
+  startAbortRows,
+  startWriteMarks,
+  transactionCensus,
+} from "../lib/storage/index.ts";
 import { EventScopes, type EventScope } from "../lib/worker/event-scope.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
@@ -83,6 +88,7 @@ export function start(): void {
   // the job resume) to the next event's sweep. The timer's own Cache Storage bookkeeping still runs.
   const census = transactionCensus();
   startWriteMarks(db, "sw", run);
+  startAbortRows(diagnostics, { holder: "sw", run });
   const scopes = new EventScopes({ run, diagnostics, census, database: DB_NAME });
   const notifier = new NotificationCleanup(
     self.registration,
