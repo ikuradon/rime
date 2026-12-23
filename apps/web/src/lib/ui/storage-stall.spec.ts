@@ -11,9 +11,10 @@ afterEach(() => {
 
 test("a wait ends with the stall once the main database does not answer", async () => {
   const waiting = whileAnswering(new Promise<string>(() => {}), () => Promise.resolve(false));
-  const ended = expect(waiting).rejects.toBeInstanceOf(StorageStalledError);
-  await vi.advanceTimersByTimeAsync(WAIT_CHECK_MS);
-  await ended;
+  await Promise.all([
+    expect(waiting).rejects.toBeInstanceOf(StorageStalledError),
+    vi.advanceTimersByTimeAsync(WAIT_CHECK_MS),
+  ]);
 });
 
 test("a slow wait goes on while the main database answers", async () => {

@@ -11,7 +11,7 @@ import {
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
-import { kitProgress, type KitScope } from "./devices.ts";
+import { kitProgress } from "./devices.ts";
 import type { BrowserOffer, KitGiveUp } from "./qr-offer.ts";
 import { within } from "./storage-stall.ts";
 
@@ -87,11 +87,8 @@ export async function addKit(
         return { id, expected: { enrollment, start, contribution } };
       }),
     );
-    const scope: KitScope = {
-      account: accountId,
-      key: kitKey,
-      pairs: { user: pairs.user.pairId, signer: pairs.signer.pairId },
-    };
+    const pairIds = { user: pairs.user.pairId, signer: pairs.signer.pairId };
+    const scope = { account: accountId, key: kitKey, pairs: pairIds };
     const completed = async () => {
       const list = await devices(api);
       if (list.account_id !== accountId) throw new ApiFailure("invalid_response");
@@ -106,11 +103,11 @@ export async function addKit(
         const rows = cleanup.map(({ id, expected }) => finishOfferedReshare(writer, id, expected));
         await within(Promise.all(rows), CLEANUP_MS, []);
       }
-      await within(lease.end(), CLEANUP_MS, undefined);
+      await within<unknown>(lease.end(), CLEANUP_MS, null);
     };
     return {
       completed,
-      pairs: scope.pairs,
+      pairs: pairIds,
       /**
        * Closes the two enrollments of this attempt by their ids, never by the kit's key: a cancel cannot reach another
        * attempt, and the server refuses it for an active enrollment. A kit needs both, so it can no longer become

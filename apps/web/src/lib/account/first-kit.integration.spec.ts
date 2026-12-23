@@ -89,7 +89,12 @@ async function offerKit(owner: Owner, generation: number) {
       db,
       requests,
       close,
-      job: { key: id, finish: () => offered.finish() },
+      job: {
+        account: owner.accountId,
+        key: id,
+        pairs: offered.pairs,
+        finish: () => offered.finish(),
+      },
       activate: () => enrollment.activate(save),
       retry: () =>
         enrollment.activate(() => {
