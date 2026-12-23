@@ -1,10 +1,9 @@
 // oxlint-disable eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- 承認の共通の流れと再開入口を同じ規則の隣に置く
 import type { ClientSession, SyncHead } from "@rime/api-types";
-import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import { Jobs } from "../signer/jobs.ts";
-import { settleConnections } from "../signer/ledger.ts";
+import { settleConnections } from "../signer/settle-connections.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { recordLimit } from "../sync/append-record.ts";
 import { PermissionsTooLarge } from "../sync/failure.ts";
@@ -628,23 +627,46 @@ export function requireRecordable(
   if (bytes.length > recordLimit(true)) throw new PermissionsTooLarge();
 }
 
+/** 確定も取り消しもされていない、このアプリの新しい接続の job ID。`after` は、これより後の承認だけにする位置。 */
+function unsettledConnects(snapshot: PermissionSnapshot, client: string, after: number): string[] {
+  return [...snapshot.pending.values()].flatMap(({ originSeq, record }) =>
+    record.kind === "decision" &&
+    record.client === client &&
+    record.effect?.kind === "connect" &&
+    originSeq > after
+      ? [record.jobId]
+      : [],
+  );
+}
+
 /**
- * 選んだ範囲で新しくつなぐ途中（長くても 48 時間。`connecting`）なら、前の接続の許可を土台にした変更は書かない。
- * その接続の結果をサーバに確かめてから止める（終わっていれば、ここで片付き、次の操作は通る）。
+ * 前の接続の許可を土台にした変更の前に、確定も取り消しもされていない新しい接続の結果を、サーバに確かめる。
+ * 依頼がログから消えた後や 48 時間の後でも、結果が残っていれば、ここで片付く（t530）。
+ * - 片付いたか、まだつなぐ途中（`connecting`）なら、変更は書かずに止める。片付いていれば、次の操作は通る。
+ * - サーバが答えたのに片付かなければ（応答か追記を一度失った、答えがログの証拠と合わない）、これも止める。サーバは
+ *   結果を 48 時間で忘れるので、ずっとは止まらない。
+ * - サーバが結果を知らなければ、止めない。サーバに聞けなければ、その失敗を投げる（変更は書かない）。
+ * - 依頼がログに無い版 1 の接続は、聞く job が分からないので、止めない。
+ * `narrowedAt` は 2 段の縮小の 1 段目の位置。それより前の接続は 1 段目で確かめてあり、後で確定しても許可は広がらない。
  */
 export async function refuseWhileConnecting(
   settings: ClientSettings,
   snapshot: PermissionSnapshot,
   client: string,
+  narrowedAt = 0,
 ): Promise<void> {
-  if (!connecting(snapshot, client, settings.api.now())) return;
+  const unsettled = unsettledConnects(snapshot, client, narrowedAt);
+  if (unsettled.length === 0) return;
   const settling =
     settings.section?.settleConnections() ??
     settleConnections(settings.log, new Jobs(settings.api), client);
-  await settling.catch((error: unknown) => {
-    if (!(error instanceof ApiFailure) || error instanceof SyncRulesMismatch) throw error;
-  });
-  throw new ApiFailure("conflict");
+  const answered = await settling;
+  const latest = await snapshotOf(settings.log, true);
+  if (
+    connecting(latest, client, settings.api.now()) ||
+    unsettled.some((jobId) => answered.includes(jobId) || !latest.pending.has(jobId))
+  )
+    throw new ApiFailure("conflict");
 }
 
 /** 開始の要求の基準（R3）。`generation` は利用者に見せた行の世代、`basis` はその一覧の応答から決めた B。 */
@@ -709,8 +731,10 @@ async function startApproval(
   try {
     provisionalSeq = await append(settings, provisionalRecord(base), async (snapshot) => {
       bound = snapshot.repair === undefined ? {} : { repair: { ...snapshot.repair } };
+      // block の解除は前の許可を土台にしない。block の前に承認した接続は、後で確定しても許可を変えない。
+      if (base.kind === "reauthorize")
+        await refuseWhileConnecting(settings, snapshot, client, shown?.narrowedAt);
       if (shown === undefined) return true;
-      await refuseWhileConnecting(settings, snapshot, client);
       if (!unchangedSince(snapshot, client, shown)) throw new ApiFailure("conflict");
       return true;
     });
