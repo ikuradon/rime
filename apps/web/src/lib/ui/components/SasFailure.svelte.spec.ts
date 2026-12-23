@@ -86,6 +86,20 @@ test("a clock sync answered 404 does not say the mailbox ended (F2)", async () =
   expect(text).not.toMatch(/受け渡しが終わりました|中継に受け付けられません|途中の値が合いません/u);
 }, 10_000);
 
+test("a create answered 404 names the next step: a new code or the QR invite", async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockImplementation(() =>
+      Promise.resolve(Response.json({ error: { code: "not_found" } }, { status: 404 })),
+    );
+  const text = await shown(transport, { sleep: quick });
+  expect(puts(transport)).toBe(1);
+  expect(text).toContain("受け渡しが終わりました");
+  expect(text).toContain(
+    "照合画面を閉じて、新しい照合コードで最初からやり直すか、QR の招待コードで追加してください。",
+  );
+}, 10_000);
+
 /** The create is accepted and D1's opening and confirmation are on the relay. */
 function peerConfirmed(_input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
   if (options?.method !== "GET") return Promise.resolve(new Response(null, { status: 204 }));

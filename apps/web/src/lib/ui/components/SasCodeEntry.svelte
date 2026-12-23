@@ -5,7 +5,8 @@
   let { disabled, onSubmit }: { disabled: boolean; onSubmit: (sid: string) => void } = $props();
 
   const errors = {
-    digits_only: "数字だけを入力してください。",
+    digits_only:
+      "数字だけを入力してください。追加する端末に 32 桁の英数字が出ているときは、その画面が古いので、開き直してください。",
     too_many_digits: "8 桁より多い数字が貼り付けられました。",
   };
   let input: HTMLInputElement;

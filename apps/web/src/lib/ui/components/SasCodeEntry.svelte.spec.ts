@@ -17,7 +17,11 @@ test("the only field is the eight boxes: the old 32-character form does not go i
   const user = userEvent.setup();
   await user.click(code);
   await user.paste("3f0a".repeat(8));
-  expect(screen.getByText("数字だけを入力してください。")).toBeDefined();
+  expect(
+    screen.getByText(
+      "数字だけを入力してください。追加する端末に 32 桁の英数字が出ているときは、その画面が古いので、開き直してください。",
+    ),
+  ).toBeDefined();
   await user.paste("01234567".repeat(4));
   expect(screen.getByText("8 桁より多い数字が貼り付けられました。")).toBeDefined();
   expect(code.value).toBe("");
@@ -99,7 +103,9 @@ test("handles normalized clipboard and selection, preserves valid digits when re
   expect(input.selectionStart).toBe(8);
   input.setSelectionRange(2, 5);
   await user.paste("⑦");
-  expect(screen.getByText("数字だけを入力してください。").getAttribute("aria-live")).toBe("polite");
+  expect(screen.getByText(/^数字だけを入力してください。/u).getAttribute("aria-live")).toBe(
+    "polite",
+  );
   expect(input.value).toBe("01234567");
   expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
   await user.paste("123456789");

@@ -75,7 +75,8 @@ const CLOSED_REASONS: Record<AbortReason, string> = {
   "local-incomplete":
     "この端末で照合を完了できませんでした。登録には進んでいません。最初からやり直してください。",
   expired: "10 分が過ぎました。最初からやり直してください。",
-  "relay-closed": "中継の受け渡しが終わりました（時間切れ、または見つかりません）。",
+  "relay-closed":
+    "中継の受け渡しが終わりました（時間切れ、または見つかりません）。新しい照合コードで最初からやり直すか、QR の招待コードで追加してください。",
   "local-preparation-failed":
     "この端末で照合の準備を終えられませんでした。新しい照合コードを作ってください。",
   "local-failed":
