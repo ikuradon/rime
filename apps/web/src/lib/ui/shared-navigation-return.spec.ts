@@ -1,4 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- minimal verified-account and SW fixtures */
+/* oxlint-disable eslint/max-lines -- one browser fixture, one case per way back to the front */
 // t541: Rime comes to the front and iOS does not deliver the address of the tapped notice (docs/ui-sheets.md 3.4).
 // The journey with the real server is `e2e-i6/return-landing.spec.mjs`; the page's own guards are in `e2e`.
 import type { JobOutcome } from "@rime/api-types";
@@ -252,13 +253,15 @@ test("t541: a ledger that never answers does not stop the watcher", async () => 
   r.watcher.stop();
 });
 
-test.each(["over", "processed"])(
-  "t541: a waiting row that is %s does not keep the tapped request from landing late",
-  async (state) => {
+test.each([
+  ["is over", "end"],
+  ["is processed", "process"],
+] as const)(
+  "t541: a row whose request %s does not keep the tapped request from landing late",
+  async (_, state) => {
     const r = await setup();
     const [older, tapped] = [row(A, 2000), row(B, 2100)];
-    if (state === "over") r.end(A);
-    else r.process(A);
+    r[state](A);
     // The server received the tapped request 10 s before the return. A slow push worker saves its row only now.
     const record = {
       kind: "approval_pending",
