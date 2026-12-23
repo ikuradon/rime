@@ -48,6 +48,7 @@ import {
   fenceJob,
   loadPairingIdentity,
   observeCurrentDevice,
+  STORES,
 } from "../../../apps/web/src/lib/storage/index.ts";
 import {
   append,
@@ -75,6 +76,14 @@ import { setDecryptAll } from "../../../apps/web/src/lib/ui/client-permissions.t
 import { listClients } from "../../../apps/web/src/lib/ui/clients.ts";
 import { stubStorage } from "../../../apps/web/src/lib/ui/flow-support.ts";
 import { readNostrConnect } from "../../../apps/web/src/lib/ui/permissions.ts";
+import type { Connection } from "../../../apps/web/src/lib/storage/connection.ts";
+import {
+  freshFactory,
+  rawCommit,
+  rawDb,
+  rawPut,
+  tab,
+} from "../../../apps/web/src/lib/storage/test-support.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
 import { parsePushMessage } from "../../../apps/web/src/lib/worker/payload.ts";
@@ -242,6 +251,41 @@ function sharesByClaim() {
       );
     },
   };
+}
+
+/** The same device on a second storage server of iOS, at its worst: neither side ever sees a write of the other. */
+async function secondStorage(from: Connection): Promise<Connection> {
+  const source = await rawDb(from);
+  const copy = tab(freshFactory());
+  const stores = [...source.objectStoreNames];
+  const rows: [string, IDBValidKey, unknown][] = [];
+  await new Promise<void>((resolve, reject) => {
+    const tx = source.transaction(stores);
+    tx.addEventListener("complete", () => {
+      resolve();
+    });
+    tx.addEventListener("abort", () => {
+      reject(tx.error ?? new Error("The device storage could not be read"));
+    });
+    for (const store of stores) {
+      const request = tx.objectStore(store).openCursor();
+      request.addEventListener("success", () => {
+        const cursor = request.result;
+        if (cursor === null) return;
+        rows.push([store, cursor.primaryKey, cursor.value]);
+        cursor.continue();
+      });
+    }
+  });
+  await rawCommit(copy, stores, (tx) => {
+    for (const [name, key, value] of rows) {
+      const store = tx.objectStore(name);
+      // A store with its key inside the value takes no other key.
+      if (store.keyPath === null) store.put(value, key);
+      else store.put(value);
+    }
+  });
+  return copy;
 }
 
 const secretOf = (uri: string) => required(new URL(uri).searchParams.get("secret"));
@@ -2393,6 +2437,340 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       } finally {
         intercept = forwardJob;
         await client.close();
+      }
+    },
+    60_000,
+  );
+
+  test.each(["sign_user_event", "ecdh_partial", "complete"])(
+    "t546: two workers of one device that cannot see each other's fence: the older one's allowed %s, arriving after a block that the newer one answers, is refused",
+    async (point) => {
+      const key = clientKey();
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      const db = await secondStorage(d1.db);
+      const account = { id: accountId, userKey, signerKey };
+      const older = 1;
+      const newer = 3;
+      const second = makeWorker(newer, { ...d1, db }, account);
+      const allowed = Promise.withResolvers<void>();
+      const judged = Promise.withResolvers<void>();
+      const waiting = Promise.withResolvers<void>();
+      const late: { status: number; lost: boolean }[] = [];
+      let work: Promise<void> | undefined;
+      intercept = async (device, post) => {
+        // The newer worker saw a job without a lease, and claims it once the older one has its lease.
+        if (device === newer && post.action === "claim" && late.length === 0) {
+          waiting.resolve();
+          await allowed.promise;
+        }
+        const at = (stepOf(post.body) ?? post.action) === point;
+        if (device === older && post.action === "claim") await waiting.promise;
+        if (device === older && at && late.length === 0) {
+          // The allowed effect is on its way when the block enters the log.
+          await restrictApp(key, "block");
+          allowed.resolve();
+          await judged.promise;
+          const reply = await post.send();
+          late.push({
+            status: reply.status,
+            lost: (await reply.clone().text()).includes("lease_lost"),
+          });
+          return reply;
+        }
+        const reply = await post.send();
+        if (device === newer && stepOf(post.body) === "authorize") {
+          // It arrives right after the server authorized the refusal.
+          judged.resolve();
+          await expect.poll(() => late.length).toBe(1);
+        }
+        return reply;
+      };
+      // Earlier cases leave a second device and jobs that the server can still deliver.
+      const seen = seenJobs();
+      route = (device, push) => {
+        if (device !== 1 || seen.has(push.job_id)) return false;
+        work ??= second.push(push);
+        return true;
+      };
+      try {
+        const { answer, ms } = await timed(
+          answerOf(
+            point === "ecdh_partial"
+              ? client.nip44Decrypt(peer, box)
+              : client.signEvent(draft("blocked")),
+          ),
+        );
+        await work;
+        expect(late).toEqual([{ status: 409, lost: true }]);
+        expect(answer).toBe("permission_changed");
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        const result = await jobOutcome(required(newJobs(seen)[0]));
+        expect(result.user_signature === undefined).toBe(point !== "complete");
+      } finally {
+        judged.resolve();
+        allowed.resolve();
+        waiting.resolve();
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        db.close();
+      }
+    },
+    60_000,
+  );
+
+  test.each([
+    ["the log refused for a moment", "sign_user_event"],
+    ["the log refused for a moment", "ecdh_partial"],
+    ["the log refused for a moment", "complete"],
+    ["the refusing worker has no signature left", "sign_user_event"],
+    ["the refusing worker has no signature left", "complete"],
+  ])(
+    "t546: %s: a third worker is allowed and joins the lease of that refusal; its %s, arriving after a block, is refused",
+    async (ground, point) => {
+      // Without a signature left, the refusal follows an authorized "allow", so it is the second authorization.
+      const refusal = ground === "the log refused for a moment" ? 1 : 2;
+      const key = clientKey();
+      const app = getPublicKey(key);
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      const account = { id: accountId, userKey, signerKey };
+      const [refusing, joining] = [3, 4];
+      const stores = [await secondStorage(d1.db), await secondStorage(d1.db)];
+      const others = stores.map((db, index) =>
+        makeWorker(index === 0 ? refusing : joining, { ...d1, db }, account),
+      );
+      if (refusal === 2) {
+        const reservedAt = fixture.server.signed().now();
+        await rawPut(
+          required(stores[0]),
+          STORES.permissionLog,
+          [fixture.server.publicOrigin, accountId, d1.key.publicKey, "auto-sign"],
+          {
+            lastSeen: reservedAt,
+            entries: Array.from({ length: 10 }, () => ({
+              client: app,
+              eventKind: 1,
+              reservedAt,
+              job: opId(),
+            })),
+          },
+        );
+      }
+      const recorded = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const blocked = Promise.withResolvers<void>();
+      const again = Promise.withResolvers<void>();
+      const gates = [recorded, refused, blocked, again];
+      const late: { status: number; lost: boolean }[] = [];
+      const connection = opId();
+      let authorized = 0;
+      let joined = false;
+      intercept = async (device, post) => {
+        const at = stepOf(post.body) ?? post.action;
+        if (device === 1 && at === "authorize") {
+          // The first worker ends after its "allow" entered the log. A new connection of the app makes the next one refuse.
+          if (refusal === 2 || (await current(d1.log)).pending.has(connection)) return stopDevice();
+          await append(d1.log, {
+            kind: "decision",
+            client: app,
+            requestId: connection,
+            requestHash: connection,
+            jobId: connection,
+            decision: { kind: "allow" },
+            effect: { kind: "connect", permissionsV2: scope },
+          });
+          return stopDevice();
+        }
+        if (device === refusing && at === "claim") await recorded.promise;
+        if (device === joining && at === "claim") await refused.promise;
+        if (device === joining && at === point && !joined) {
+          joined = true;
+          await restrictApp(key, "block");
+          blocked.resolve();
+          await again.promise;
+          const reply = await post.send();
+          late.push({
+            status: reply.status,
+            lost: (await reply.clone().text()).includes("lease_lost"),
+          });
+          return reply;
+        }
+        const reply = await post.send();
+        if (device === 1 && at === "release") recorded.resolve();
+        if (device === refusing && at === "authorize" && reply.ok) {
+          authorized += 1;
+          if (authorized === refusal) {
+            // The connection ends, so the app is allowed again when the third worker joins this lease.
+            if (refusal === 1) await append(d1.log, { kind: "cancel", jobId: connection });
+            refused.resolve();
+            await blocked.promise;
+          } else if (authorized > refusal && late.length === 0) {
+            again.resolve();
+            await expect.poll(() => late.length).toBe(1);
+          }
+        }
+        return reply;
+      };
+      let work: Promise<unknown> | undefined;
+      const seen = seenJobs();
+      route = (device, push) => {
+        if (device !== 1 || work !== undefined || seen.has(push.job_id)) return false;
+        work = Promise.all(others.map((worker) => worker.push(push)));
+        return true;
+      };
+      try {
+        const answer = await answerOf(
+          point === "ecdh_partial"
+            ? client.nip44Decrypt(peer, box)
+            : client.signEvent(draft("joined")),
+        );
+        await work;
+        expect(late).toEqual([{ status: 409, lost: true }]);
+        expect(answer).toBe("permission_changed");
+      } finally {
+        for (const gate of gates) gate.resolve();
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        for (const db of stores) db.close();
+      }
+    },
+    60_000,
+  );
+
+  test("t546: a refusal that the server authorized stays the answer, although the log then allows the app again", async () => {
+    const key = clientKey();
+    const app = getPublicKey(key);
+    const scope = { signKinds: [1], crypto: [] };
+    const client = await bunker(key, await page.createBunkerUri(scope));
+    const db = await secondStorage(d1.db);
+    const second = makeWorker(3, { ...d1, db }, { id: accountId, userKey, signerKey });
+    const recorded = Promise.withResolvers<void>();
+    const connection = opId();
+    let cancelled = false;
+    intercept = async (device, post) => {
+      const at = stepOf(post.body) ?? post.action;
+      if (device === 1 && at === "authorize") {
+        // The first worker ends after its "allow" entered the log. A new connection of the app makes the next one refuse.
+        if (!(await current(d1.log)).pending.has(connection))
+          await append(d1.log, {
+            kind: "decision",
+            client: app,
+            requestId: connection,
+            requestHash: connection,
+            jobId: connection,
+            decision: { kind: "allow" },
+            effect: { kind: "connect", permissionsV2: scope },
+          });
+        return stopDevice();
+      }
+      if (device === 1 && at === "release") {
+        recorded.resolve();
+        return stopDevice();
+      }
+      const reply = await post.send();
+      if (device === 3 && at === "authorize" && reply.ok && !cancelled) {
+        cancelled = true;
+        await append(d1.log, { kind: "cancel", jobId: connection });
+      }
+      return reply;
+    };
+    let work: Promise<void> | undefined;
+    const seen = seenJobs();
+    route = (device, push) => {
+      if (device !== 1 || seen.has(push.job_id)) return false;
+      // The first worker leaves its lease behind, so the next one has a lease of its own from the start.
+      work ??= recorded.promise.then(() => second.push(push));
+      return true;
+    };
+    try {
+      const answer = await answerOf(client.signEvent(draft("allowed again")));
+      await work;
+      expect(cancelled).toBe(true);
+      expect(answer).toBe("permission_changed");
+      expect(signSteps(required(newJobs(seen)[0]))).toBe(0);
+    } finally {
+      recorded.resolve();
+      intercept = forwardJob;
+      route = primaryOnly;
+      await client.close();
+      db.close();
+    }
+  }, 60_000);
+
+  test.each(["sign_user_event", "ecdh_partial"])(
+    't546: a worker judged "allow" but another one of the device recorded a refusal first: no %s is ever sent',
+    async (point) => {
+      const key = clientKey();
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      const db = await secondStorage(d1.db);
+      const second = makeWorker(3, { ...d1, db }, { id: accountId, userKey, signerKey });
+      const judged = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const again = Promise.withResolvers<void>();
+      let held = false;
+      beforeAppend = async (device) => {
+        if (device !== 1 || held) return;
+        held = true;
+        // This worker is about to record its "allow". The other one judges after the block and records first.
+        await restrictApp(key, "block");
+        judged.resolve();
+        await refused.promise;
+      };
+      intercept = async (device, post) => {
+        if (device === 3 && post.action === "claim") await judged.promise;
+        const reply = await post.send();
+        if (stepOf(post.body) !== "authorize" || !reply.ok) return reply;
+        if (device === 1) again.resolve();
+        else {
+          refused.resolve();
+          await again.promise;
+        }
+        return reply;
+      };
+      let work: Promise<void> | undefined;
+      // Earlier cases leave a second device and jobs that the server can still deliver.
+      const seen = seenJobs();
+      route = (device, push) => {
+        if (device !== 1 || seen.has(push.job_id)) return false;
+        work ??= second.push(push);
+        return true;
+      };
+      try {
+        const answer = await answerOf(
+          point === "ecdh_partial"
+            ? client.nip44Decrypt(peer, box)
+            : client.signEvent(draft("two verdicts")),
+        );
+        await work;
+        expect(answer).toBe("blocked");
+        const job = required(newJobs(seen)[0]);
+        const authorized = jobPosts(job).filter(({ step }) => step === "authorize");
+        expect(new Set(authorized.map(({ device }) => device))).toEqual(new Set([1, 3]));
+        expect(jobPosts(job).filter(({ step }) => step === point)).toEqual([]);
+        expect((await jobOutcome(job)).user_signature).toBeUndefined();
+      } finally {
+        for (const gate of [judged, refused, again]) gate.resolve();
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        db.close();
       }
     },
     60_000,
