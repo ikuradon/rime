@@ -1,6 +1,6 @@
 // oxlint-disable import/max-dependencies -- one text for each typed failure of the modules below
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
-import { protocolMismatchMessage } from "../api/error.ts";
+import { protocolMismatchMessage, SyncRulesMismatch } from "../api/error.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { QrChecking } from "../account/qr-cleanup.ts";
@@ -45,6 +45,13 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
   storage_failed: "このブラウザにデータを保存、または読み出せませんでした。",
 };
 
+/**
+ * 開いたままの古い画面で、サーバの同期の規則が違うと確かめたとき（t533）。API の版の不一致（`protocol_mismatch`）は、
+ * サーバだけを古い版へ戻したときにも起きるので、この文にしない。
+ */
+export const newVersionMessage =
+  "Rime が新しくなりました。この画面を読み込み直すか、Rime を終了して開き直すと、更新が終わります。";
+
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
@@ -52,6 +59,7 @@ export function describeError(error: unknown): string {
   if (error instanceof RepairMovedDuringAdd) return REPAIR_MOVED_DURING_ADD;
   if (error instanceof PermissionLogStopped && error.reason === "reregister")
     return REPAIR_REREGISTER;
+  if (error instanceof SyncRulesMismatch) return newVersionMessage;
   if (error instanceof PermissionLogStopped && error.reason !== "protocol_mismatch") {
     const stopped = "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
     return (

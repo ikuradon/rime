@@ -1,6 +1,6 @@
 import { Jobs } from "../signer/jobs.ts";
 import { Signer, type SignerOptions } from "../signer/index.ts";
-import { openPermissionLog } from "../sync/index.ts";
+import { namingNewerRules, openPermissionLog } from "../sync/index.ts";
 import { fenceJob, type JobWriter } from "../storage/index.ts";
 import { jobProtocol } from "../ui/runtime.ts";
 import { ClockedApi } from "./clocked-api.ts";
@@ -40,18 +40,21 @@ export function openSharedSession(
       );
       const { db, wasm } = rt;
       const signerKey = identity.signer.groupKey;
-      const log = openPermissionLog({
-        wasm,
-        accountId,
-        key,
-        db,
-        anchor: identity.anchor,
+      const log = namingNewerRules(
+        openPermissionLog({
+          wasm,
+          accountId,
+          key,
+          db,
+          anchor: identity.anchor,
+          api,
+          signerKey,
+          current,
+          ...(writer === undefined ? {} : { jobWriter: writer }),
+          signal,
+        }),
         api,
-        signerKey,
-        current,
-        ...(writer === undefined ? {} : { jobWriter: writer }),
-        signal,
-      });
+      );
       const signer = new Signer({
         api,
         accountId,

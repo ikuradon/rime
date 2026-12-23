@@ -64,9 +64,14 @@
     {:else}
       <p role="alert">{app.permissionFailure}</p>
     {/if}
-    <button type="button" onclick={() => void app.refreshDevices().catch(ignore)}>
-      もう一度確認する
-    </button>
+    {#if diagnostic.reason === "rules_mismatch" || diagnostic.reason === "protocol_mismatch"}
+      <!-- 古い画面のまま確かめ直しても通らない（t533）。 -->
+      <button type="button" onclick={() => location.reload()}>読み込み直す</button>
+    {:else}
+      <button type="button" onclick={() => void app.refreshDevices().catch(ignore)}>
+        もう一度確認する
+      </button>
+    {/if}
     <details>
       <summary>診断</summary>
       <p>{diagnostic.origin} · API {diagnostic.protocol} · {diagnostic.reason}</p>

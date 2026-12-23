@@ -1,5 +1,6 @@
 // oxlint-disable eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- 承認の共通の流れと再開入口を同じ規則の隣に置く
 import type { ClientSession, SyncHead } from "@rime/api-types";
+import { SyncRulesMismatch } from "../api/error.ts";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import { Jobs } from "../signer/jobs.ts";
@@ -252,7 +253,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
   const api = settings.api.recordSignedSend(async (ts) => {
     if (!mayStart(op.startBy, ts)) throw new StartExpired();
     const snapshot = await snapshotOf(settings.log, true).catch((error: unknown) => {
-      if (error instanceof PermissionLogStopped) throw error;
+      if (error instanceof PermissionLogStopped || error instanceof SyncRulesMismatch) throw error;
       throw new LogUnreadable();
     });
     requireRepair(snapshot, op);
@@ -281,7 +282,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
     } catch (error) {
       if (error instanceof Resolved) throw error;
       if (error instanceof ApprovalRepaired) throw error;
-      if (error instanceof PermissionLogStopped) throw error;
+      if (error instanceof PermissionLogStopped || error instanceof SyncRulesMismatch) throw error;
       if (error instanceof LogUnreadable) throw new ApiFailure("unavailable");
       if (error instanceof ConfirmChanged) return { cancel: "changed" };
       if (error instanceof StartExpired) return { cancel: "expired" };
