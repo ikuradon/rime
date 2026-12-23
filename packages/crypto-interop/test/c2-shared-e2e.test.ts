@@ -321,6 +321,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   const arrivals: { device: number; push: JobPush }[] = [];
   const posts: { device: number; id: string; action: string; step?: string; status?: number }[] =
     [];
+  /** What each device asked of the log and of its jobs, in order. `refused`: another record or head was first. */
+  const trail: { device: number; at: string; refused?: boolean }[] = [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
   const decided = new Set<string>();
@@ -373,6 +375,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return async (input, init) => {
       const send = () => fetch(input, init);
       const path = new URL(requestUrl(input)).pathname;
+      if (path.startsWith("/v1/sync/records/after/")) trail.push({ device: index, at: "read" });
       if (syncFault !== undefined && path.startsWith("/v1/sync/records/after/")) {
         const reply = await send();
         if (!reply.ok) return reply;
@@ -381,7 +384,15 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         syncFault(index, records);
         return Response.json(records);
       }
-      if (path === "/v1/sync/records") await beforeAppend?.(index);
+      if (path === "/v1/sync/records") {
+        const entry: (typeof trail)[number] = { device: index, at: "append" };
+        trail.push(entry);
+        await beforeAppend?.(index);
+        const reply = await send();
+        const result: unknown = await reply.clone().json();
+        entry.refused = !isRecord(result) || result["result"] !== "appended";
+        return reply;
+      }
       const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(path);
       if (failedJob !== undefined && match?.[1] === failedJob && match[2] === "outcome")
         return Response.json({ job_id: failedJob, state: "closed", session_applied: false });
@@ -393,6 +404,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const step = stepOf(body);
       if (step !== undefined) entry.step = step;
       posts.push(entry);
+      const passed: (typeof trail)[number] = { device: index, at: step ?? match[2] };
+      trail.push(passed);
       // The client wipes its buffer once it stops waiting. Bytes that are already on their way stay as they are.
       const sent = { ...init, body: bytes.slice() };
       const reply = await intercept(index, {
@@ -402,6 +415,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         send: () => fetch(input, sent),
       });
       entry.status = reply.status;
+      passed.refused = reply.status === 409;
       return reply;
     };
   }
@@ -2873,6 +2887,245 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       } finally {
         intercept = forwardJob;
         await client.close();
+      }
+    },
+    60_000,
+  );
+
+  // ───── t555: a job does not read the log again where the server compares the head anyway ─────
+
+  const JUDGED = ["bind_request", "read", "append", "read", "authorize"];
+  const ANSWERED = ["append", "read", "authorize", "complete"];
+
+  test.each(["sign_user_event", "ecdh_partial"])(
+    "t555: one automatic answer with %s reads the log three times",
+    async (effect) => {
+      const key = clientKey();
+      const peer = getPublicKey(generateSecretKey());
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      try {
+        const from = trail.length;
+        await (effect === "ecdh_partial"
+          ? client.nip44Encrypt(peer, "counted")
+          : client.signEvent(draft("counted")));
+        const steps = trail.slice(from).map(({ at }) => at);
+        expect(steps.slice(0, steps.indexOf("complete") + 1)).toEqual([
+          "claim",
+          ...JUDGED,
+          effect,
+          ...ANSWERED,
+        ]);
+      } finally {
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  /** Every place where a read was dropped, as the call after it: its name, and which of them in one automatic answer. */
+  const DROPPED = [
+    ["append", 1],
+    ["authorize", 1],
+    ["effect", 1],
+    ["append", 2],
+    ["authorize", 2],
+  ] as const;
+
+  /** Runs `change` right before `device` sends its `nth` call of that name. */
+  function arriveBefore(
+    device: number,
+    [name, nth]: readonly [string, number],
+    change: () => Promise<unknown>,
+  ) {
+    const arrival: { at?: number } = {};
+    let seen = 0;
+    const pass = async (index: number, call: string) => {
+      const named =
+        call === "sign_user_event" || call === "ecdh_partial" ? [call, "effect"] : [call];
+      if (index !== device || !named.includes(name)) return;
+      seen += 1;
+      if (seen !== nth) return;
+      arrival.at = trail.length - 1;
+      await change();
+    };
+    beforeAppend = (index) => pass(index, "append");
+    intercept = async (index, post) => {
+      await pass(index, stepOf(post.body) ?? post.action);
+      return post.send();
+    };
+    return arrival;
+  }
+
+  /** The call that the change overtook is refused, and that device then reads the log before anything else. */
+  function expectReadAgain(device: number, { at }: { at?: number }): void {
+    const [overtaken, next] = trail
+      .slice(required(at, "arrival"))
+      .filter((e) => e.device === device);
+    expect(overtaken).toMatchObject({ refused: true });
+    expect(next).toMatchObject({ at: "read" });
+  }
+
+  test.each(
+    (["sign_user_event", "ecdh_partial"] as const).flatMap((effect) =>
+      (["block", "logout"] as const).flatMap((kind) =>
+        DROPPED.map(([name, nth]) => [kind, name, nth, effect] as const),
+      ),
+    ),
+  )(
+    "t555: a %s right before %s %i of an automatic %s is obeyed, and the app gets the refusal",
+    async (kind, name, nth, effect) => {
+      const key = clientKey();
+      const sender = generateSecretKey();
+      const peer = getPublicKey(sender);
+      const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
+      const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
+      const client = await bunker(key, await page.createBunkerUri(scope));
+      // The device records the finished connection after its answer. That append is not the one to overtake.
+      await expect
+        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
+        .toBe(true);
+      const seen = seenJobs();
+      const arrival = arriveBefore(1, [name, nth], () => restrictApp(key, kind));
+      try {
+        const { answer, ms } = await timed(
+          answerOf(
+            effect === "ecdh_partial"
+              ? client.nip44Decrypt(peer, box)
+              : client.signEvent(draft("overtaken")),
+          ),
+        );
+        const recorded = kind === "block" ? "blocked" : "not_connected";
+        expect(answer).toBe(name === "append" && nth === 1 ? recorded : "permission_changed");
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        expectReadAgain(1, arrival);
+        const job = required(newJobs(seen)[0]);
+        const effects = jobPosts(job).filter(({ step }) => step === effect);
+        // Only what the server had carried out before the change, and it never reaches the app.
+        const before = nth === 2 ? 1 : 0;
+        expect(effects.filter(({ status }) => status === 200)).toHaveLength(before);
+        expect((await jobOutcome(job)).user_signature === undefined).toBe(
+          before === 0 || effect === "ecdh_partial",
+        );
+      } finally {
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  /** A device of its own for one case, which ends with its revocation. */
+  async function guest() {
+    const device = await pair(fixture.server, d1.account, d1, (await current(d1.log)).anchor);
+    await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+    await addDevice(GUEST, device);
+    return {
+      revoke: async () => {
+        await revokeDevice(fixture.server.signed(d1.key), device.key.publicKey);
+        await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      },
+      leave: async () => {
+        await deviceUnit(GUEST).disconnect();
+        units.delete(GUEST);
+        dispose(device);
+      },
+    };
+  }
+  const GUEST = 5;
+
+  test.each(DROPPED)(
+    "t555: a device revoked right before its %s %i does nothing more, and another device answers",
+    async (name, nth) => {
+      const key = clientKey();
+      const client = await bunker(key);
+      const { revoke, leave } = await guest();
+      const seen = seenJobs();
+      const arrival = arriveBefore(GUEST, [name, nth], revoke);
+      let work: Promise<void> | undefined;
+      let started = false;
+      route = (device, push) => {
+        if (device !== GUEST || seen.has(push.job_id)) return false;
+        started = true;
+        work ??= deviceUnit(GUEST).worker.push(push);
+        return false;
+      };
+      try {
+        const signing = client.signEvent(draft("another device answers"));
+        void signing.catch(() => {});
+        const job = await nextJob(seen);
+        await expect.poll(() => started, { timeout: 8_000 }).toBe(true);
+        await work;
+        const after = trail.slice(required(arrival.at)).filter(({ device }) => device === GUEST);
+        expect(after.some(({ at }) => at === "complete")).toBe(false);
+        expect(
+          jobPosts(job, GUEST).filter(
+            ({ step, status }) => step === "sign_user_event" && status === 200,
+          ),
+        ).toHaveLength(nth === 2 ? 1 : 0);
+        await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        expect(verifyEvent({ ...(await signing) })).toBe(true);
+        expect(signSteps(job)).toBe(1);
+        expect(
+          jobPosts(job, 1).filter(({ action, status }) => action === "complete" && status === 200),
+        ).toHaveLength(1);
+      } finally {
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        await leave();
+      }
+    },
+    60_000,
+  );
+
+  test.each(DROPPED)(
+    "t555: the device whose press allowed a signature is revoked right before %s %i: nothing is signed for it",
+    async (name, nth) => {
+      approver = holdRequests;
+      const client = await bunker();
+      const { revoke, leave } = await guest();
+      const seen = seenJobs();
+      route = (device, push) => !seen.has(push.job_id) && device === GUEST;
+      try {
+        const answered = answerOf(client.signEvent(draft("pressed on the other device")));
+        const job = await nextJob(seen);
+        await expect.poll(async () => (await jobOutcome(job)).state).toBe("awaiting_approval");
+        await expect.poll(() => approvals.some((entry) => entry.job === job)).toBe(true);
+        route = () => false;
+        // The press enters the log on that device, and this one carries it out.
+        const { mailbox, account, device, worker } = deviceUnit(GUEST);
+        const ids = { account: account.id, device: device.key.publicKey, job };
+        const form = required(await mailbox.read(ids));
+        expect(await mailbox.submit(form, { action: "once" }, fixture.server.signed().now())).toBe(
+          true,
+        );
+        intercept = (index, post) =>
+          index === GUEST && post.action === "claim" ? stopDevice() : post.send();
+        await worker.resume(account.id, job);
+        // The permit for a repeated request is recorded first, so the decision is the second record.
+        const arrival = arriveBefore(1, [name, name === "append" ? nth + 1 : nth], revoke);
+        approver = denyAll;
+        await deviceUnit(1).worker.resume(accountId, job);
+        expectReadAgain(1, arrival);
+        // Before the decision was recorded, the user is asked again.
+        if (name === "append" && nth === 1) await settle(1, job);
+        expect(await answered).toBe(
+          name === "append" && nth === 1 ? "approval_denied" : "permission_changed",
+        );
+        expect(signSteps(job)).toBe(nth === 2 ? 1 : 0);
+      } finally {
+        approver = approveOnce;
+        beforeAppend = undefined;
+        intercept = forwardJob;
+        route = primaryOnly;
+        await client.close();
+        await leave();
       }
     },
     60_000,

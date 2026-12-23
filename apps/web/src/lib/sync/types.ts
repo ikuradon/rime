@@ -209,7 +209,11 @@ export type Collision =
     };
 
 export type AppendResult =
-  | { result: "appended"; seq: number }
+  /**
+   * `snapshot`: the log as it was read back to confirm the record. Only for the log of a worker's job (API 2), which can
+   * judge its next step from it. Absent when this build may not write to that log.
+   */
+  | { result: "appended"; seq: number; snapshot?: PermissionSnapshot }
   | { result: "behind"; head: number }
   | { result: "tag_taken"; seq: number; collision: Collision }
   | { result: "rotation_required"; member_version: number }

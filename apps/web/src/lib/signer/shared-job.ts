@@ -11,7 +11,12 @@ import { approvalKey, matchesSource, onceSeconds, sameIdentity } from "../sync/s
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
 import { bunkerNow } from "../sync/bunker.ts";
 import { displayHash, isDisplay, u64 } from "../sync/shared-wire.ts";
-import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
+import type {
+  AppendResult,
+  PermissionLog,
+  PermissionSnapshot,
+  RequestIdentity,
+} from "../sync/types.ts";
 import type { Nip46Request } from "../policy/index.ts";
 import {
   completeResponse,
@@ -170,6 +175,12 @@ interface Inbound {
   madeAt?: number;
   /** The refusal that this run already decided on. The run stays with it, but the log is still judged each time. */
   refused?: string;
+  /**
+   * The log to judge the next step from, without reading it again: as this run's own append left it, or as the server
+   * just authorized it. The server compares its head again at that step. Every use takes it away (`newestLog`), so after
+   * a refusal by the server, or any other failure, the log is always read.
+   */
+  known?: PermissionSnapshot | undefined;
   /** What the server last authorized this lease for: the position of the log, and the refusal if it is one. */
   authorized?: { seq: number; refusal: string | undefined };
 }
@@ -249,6 +260,12 @@ async function fromNewestLog<T>(input: Inbound, judge: (fresh: Inbound) => Promi
   }
 }
 
+function newestLog(input: Inbound): Promise<PermissionSnapshot> {
+  const { known } = input;
+  input.known = undefined;
+  return known === undefined ? current(input.options.log) : Promise.resolve(known);
+}
+
 function leaseEnded({ context: { jobs }, job }: Inbound): boolean {
   return jobs.api.now() >= job.lease.expires_at;
 }
@@ -318,10 +335,12 @@ function appendCandidate(
 ): Promise<void> {
   const { log } = target.options;
   return fromNewestLog(target, async () => {
-    const snapshot = await current(log);
+    const snapshot = await newestLog(target);
+    const appended = await appendApproval(log, snapshot, record);
+    if (appended === undefined) return;
     // The log confirmed that this very record is the one right after `snapshot`.
-    const seq = await appendApproval(log, snapshot, record);
-    if (seq !== undefined && snapshot.head.seq === target.madeAt) target.madeAt = seq;
+    if (snapshot.head.seq === target.madeAt) target.madeAt = appended.seq;
+    target.known = appended.snapshot;
   });
 }
 
@@ -387,7 +406,10 @@ async function represent(
       throw new LogMoved();
   }
   const changed = await log.appendDecision(judged, proposed);
-  if (changed.result === "appended") return { input, record: proposed };
+  if (changed.result === "appended") {
+    input.known = changed.snapshot;
+    return { input, record: proposed };
+  }
   // What took the secret or the request is in the newer log.
   if (
     changed.result === "behind" ||
@@ -833,6 +855,7 @@ async function carryOut<T>(
     } catch (error) {
       if (!isApiError(error, "conflict") || attempt === LOG_ATTEMPTS || leaseEnded(input))
         throw error;
+      input.known = undefined;
       await authorizeLatest(input, record).catch((failure: unknown) => {
         throw isApiError(failure, "lease_lost") ? new ClaimSpent(true) : failure;
       });
@@ -864,7 +887,6 @@ async function beforeSign(
     if (rule.mode === "wait") throw new NoReply();
     if (rule.mode === "deny") return rule.reason;
   }
-  await current(input.options.log);
   return null;
 }
 
@@ -902,7 +924,7 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
     job,
   } = input;
   return fromNewestLog(input, async () => {
-    const snapshot = await current(log);
+    const snapshot = await newestLog(input);
     const judged = await judgeEffect(input, record, snapshot);
     const decision: EffectDecision =
       judged.kind === "allow" && input.refused !== undefined
@@ -925,6 +947,7 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
       ),
     );
     input.authorized = { seq: snapshot.head.seq, refusal };
+    input.known = snapshot;
     return decision;
   });
 }
@@ -985,14 +1008,14 @@ async function judgeEffect(
   return authorization;
 }
 
-/** The position of the appended record. Undefined: the log already holds a record of this kind for it. */
+/** Undefined: the log already holds a record of this kind for it. */
 export async function appendApproval(
   log: PermissionLog,
   snapshot: PermissionSnapshot,
   record: ApprovalRecord,
-): Promise<number | undefined> {
+): Promise<Extract<AppendResult, { result: "appended" }> | undefined> {
   const reply = await log.appendApproval?.(snapshot, record);
-  if (reply?.result === "appended") return reply.seq;
+  if (reply?.result === "appended") return reply;
   if (reply?.result === "tag_taken") return undefined;
   throw reply?.result === "behind" ? new LogMoved() : new NoReply();
 }

@@ -168,11 +168,14 @@ class DevicePermissionLog implements PermissionLog {
   private readonly anchor: Uint8Array;
   private stopped: PermissionLogDiagnostic | undefined;
   private lastSaved: SyncHead | undefined;
+  /** Whether an append relies on the server's comparison of the head instead of another read before it. */
+  private readonly direct: boolean;
 
   constructor(private readonly options: PermissionLogOptions) {
     const { api, accountId, key, db, anchor } = options;
     invariant(hex(accountId) && api.signer?.publicKey === key.publicKey);
     this.anchor = anchor.slice();
+    this.direct = options.jobWriter !== undefined && api.protocol === 2;
     this.store = new LogStore({
       db,
       origin: api.origin,
@@ -188,45 +191,49 @@ class DevicePermissionLog implements PermissionLog {
     try {
       requireRequest(u64(minimumSeq), "minimum_seq");
       const row = await this.refresh(minimumSeq);
-      const { state } = row;
-      invariant(state !== undefined);
-      const shared = sharedWithHistory(row);
-      const snapshot: PermissionSnapshot = {
-        head: { ...row.head },
-        anchor: row.anchor.slice(),
-        clients: clientView(state, this.options.api.protocol === 2),
-        pending: structuredClone(state.pending),
-        secrets: new Set(state.secrets),
-        ...bunkerView(row, state),
-        ...(this.checkWritable(row) ? {} : { writeBlocked: "update_required" as const }),
-        permissionsV2(client) {
-          const policy = state.clients.get(client);
-          return policy === undefined ? undefined : structuredClone(permissionsForShared(policy));
-        },
-        ...(shared === undefined ? {} : { shared }),
-        ...membership(row),
-        ...positions(state),
-        successorOf: (after) => successorIn(row, after),
-        currentRequest(client, requestId) {
-          const request = currentRequest(state, { client, requestId });
-          return request === undefined
-            ? undefined
-            : structuredClone({
-                original: withoutSecret(request.original),
-                currentJobId: request.currentJobId,
-                previousJobIds: request.previousJobIds,
-                ...(request.consumedSecret === undefined
-                  ? {}
-                  : { consumedSecret: request.consumedSecret }),
-                narrowed: narrowedSinceDecision(state, request),
-              });
-        },
-      };
-      this.snapshots.set(snapshot, row);
-      return { result: "current", snapshot };
+      return { result: "current", snapshot: this.snapshotOf(row) };
     } catch (error) {
       return failure(error);
     }
+  }
+
+  private snapshotOf(row: LocalLog): PermissionSnapshot {
+    const { state } = row;
+    invariant(state !== undefined);
+    const shared = sharedWithHistory(row);
+    const snapshot: PermissionSnapshot = {
+      head: { ...row.head },
+      anchor: row.anchor.slice(),
+      clients: clientView(state, this.options.api.protocol === 2),
+      pending: structuredClone(state.pending),
+      secrets: new Set(state.secrets),
+      ...bunkerView(row, state),
+      ...(this.checkWritable(row) ? {} : { writeBlocked: "update_required" as const }),
+      permissionsV2(client) {
+        const policy = state.clients.get(client);
+        return policy === undefined ? undefined : structuredClone(permissionsForShared(policy));
+      },
+      ...(shared === undefined ? {} : { shared }),
+      ...membership(row),
+      ...positions(state),
+      successorOf: (after) => successorIn(row, after),
+      currentRequest(client, requestId) {
+        const request = currentRequest(state, { client, requestId });
+        return request === undefined
+          ? undefined
+          : structuredClone({
+              original: withoutSecret(request.original),
+              currentJobId: request.currentJobId,
+              previousJobIds: request.previousJobIds,
+              ...(request.consumedSecret === undefined
+                ? {}
+                : { consumedSecret: request.consumedSecret }),
+              narrowed: narrowedSinceDecision(state, request),
+            });
+      },
+    };
+    this.snapshots.set(snapshot, row);
+    return snapshot;
   }
 
   diagnostic(): PermissionLogDiagnostic | undefined {
@@ -430,7 +437,9 @@ class DevicePermissionLog implements PermissionLog {
   private async appendRow(row: LocalLog, decision: LogRecord): Promise<AppendResult> {
     await this.store.assertActive();
     requireRequest(row.state !== undefined, "snapshot");
-    const latest = await this.refresh(row.head.seq);
+    // SW のジョブ（版 2）は、判断したばかりのログの後へ送る。進んでいればサーバが断るので、送る前には読み直さない。
+    const { direct } = this;
+    const latest = direct ? row : await this.refresh(row.head.seq);
     if (!this.checkWritable(latest)) throw updateRequired;
     // 送る直前の読み直しで、呼び手の行と別の復旧を確かめた（R-c で H+1 を越えた）: 古い行では送らず、読み直させる。
     if (!sameRepair(row, latest)) return { result: "behind", head: latest.head.seq };
@@ -440,22 +449,20 @@ class DevicePermissionLog implements PermissionLog {
     const { body, tags } = prepared;
     const reply = await this.options.api.request<AppendSyncReply>("POST", "/v1/sync/records", body);
     switch (reply.result) {
-      case "appended": {
+      case "appended":
         invariant(row.epoch > 0 && u64(reply.seq) && reply.seq === row.head.seq + 1);
-        const updated = await this.refresh(reply.seq);
-        const entry = updated.entries.get(reply.seq);
-        invariant(
-          entry?.kind === "record" &&
-            collisionAt(entry, tags) !== undefined &&
-            JSON.stringify(entry.record) === JSON.stringify(decision),
-        );
-        return { result: "appended", seq: reply.seq };
-      }
+        return this.confirmed(reply.seq, decision, tags);
       case "behind":
         invariant(u64(reply.head) && reply.head >= row.head.seq);
         return { result: "behind", head: reply.head };
       case "rotation_required":
         invariant(u64(reply.member_version));
+        if (direct) {
+          // 送る前に読み直さないので、新しい世代（端末の失効や復旧の後）がもう公開されていても、古い世代で送ってこの答えになる。
+          // ログが進んでいれば、呼び手に読み直して判断し直させる。
+          const { head } = await this.refresh(row.head.seq);
+          if (head.seq !== row.head.seq) return { result: "behind", head: head.seq };
+        }
         return { result: "rotation_required", member_version: reply.member_version };
       case "tag_taken": {
         invariant(u64(reply.seq) && reply.seq > 0);
@@ -468,6 +475,28 @@ class DevicePermissionLog implements PermissionLog {
       default:
         throw new Error("unknown append result");
     }
+  }
+
+  /** Reads the log back: the server's word alone does not prove that this very record is at that position. */
+  private async confirmed(
+    seq: number,
+    decision: LogRecord,
+    tags: string[],
+  ): Promise<Extract<AppendResult, { result: "appended" }>> {
+    const updated = await this.refresh(seq);
+    const entry = updated.entries.get(seq);
+    invariant(
+      entry?.kind === "record" &&
+        collisionAt(entry, tags) !== undefined &&
+        JSON.stringify(entry.record) === JSON.stringify(decision),
+    );
+    if (!this.direct) return { result: "appended", seq };
+    const snapshot = this.snapshotOf(updated);
+    return {
+      result: "appended",
+      seq,
+      ...(snapshot.writeBlocked === undefined ? { snapshot } : {}),
+    };
   }
 
   private prepareAppend(
