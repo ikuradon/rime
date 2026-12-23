@@ -47,6 +47,11 @@ type BindingContext =
   | { version: 2; clientGeneration?: number }
   | { version: 3; session: SessionBinding | undefined };
 
+/** Without the positions of the log nothing proves that the approval still stands. */
+function narrowedSince(snapshot: PermissionSnapshot, client: string, pendingSeq: number): boolean {
+  return snapshot.lastNarrowing === undefined || snapshot.lastNarrowing(client) > pendingSeq;
+}
+
 function invalidSource(
   snapshot: PermissionSnapshot,
   client: string,
@@ -54,16 +59,18 @@ function invalidSource(
 ): boolean {
   return (
     snapshot.members?.includes(source.choiceAuthor) !== true ||
-    snapshot.lastNarrowing === undefined ||
-    snapshot.lastNarrowing(client) > source.pendingSeq
+    narrowedSince(snapshot, client, source.pendingSeq)
   );
 }
 
-/** The app made or is making a new connection after this approval, which its short permit does not outlive (4.4.7). */
+/**
+ * The app made or is making a new connection after the user was asked. The user chose a new scope for that connection, so
+ * neither the choice for this request nor a short permit outlives it (4.4.7).
+ */
 function reconnectedSince(
   snapshot: PermissionSnapshot,
   client: string,
-  { pendingSeq }: Pick<ApprovalSource, "pendingSeq">,
+  pendingSeq: number,
 ): boolean {
   return (
     (snapshot.connectionSeq?.(client) ?? 0) > pendingSeq ||
@@ -107,8 +114,8 @@ export function sharedChoice(
   )
     return { kind: "reconfirm" };
   if (
-    snapshot.lastNarrowing === undefined ||
-    snapshot.lastNarrowing(request.client) > pending.originSeq
+    narrowedSince(snapshot, request.client, pending.originSeq) ||
+    reconnectedSince(snapshot, request.client, pending.originSeq)
   )
     return { kind: "reconfirm" };
   const choice = snapshot.shared?.choices.get(key);
@@ -175,7 +182,7 @@ export async function matchShortPermit(
       record.paramsHash !== intent.paramsHash ||
       now >= record.expiresAt ||
       invalidSource(snapshot, intent.client, record) ||
-      reconnectedSince(snapshot, intent.client, record) ||
+      reconnectedSince(snapshot, intent.client, record.pendingSeq) ||
       !validRetrySession(intent, record)
     )
       continue;
@@ -263,9 +270,9 @@ export function sharedEffect(
   if (
     narrowed ||
     (context.version === 2 && original.sessionBinding !== undefined) ||
-    (source !== undefined && invalidSource(snapshot, request.client, source)) ||
-    (original.onceSource !== undefined &&
-      reconnectedSince(snapshot, request.client, original.onceSource)) ||
+    (source !== undefined &&
+      (invalidSource(snapshot, request.client, source) ||
+        reconnectedSince(snapshot, request.client, source.pendingSeq))) ||
     (context.version === 3 &&
       (context.session === undefined || !matchingSession(original.sessionBinding, context.session)))
   ) {

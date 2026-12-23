@@ -1087,6 +1087,129 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   }, 60_000);
 
+  /** Device 1 saves 今後自動 for a kind 1 request and stops before `at`, the next step of the job. */
+  async function alwaysThenStop(key: Uint8Array, at: "claim" | "sign_user_event") {
+    approver = holdRequests;
+    const request = { method: "sign_event", params: [JSON.stringify(draft("pressed before"))] };
+    const { job, id, row } = await heldRequest((sent) => sendNip46(key, { id: sent, ...request }));
+    const stopped = Promise.withResolvers<void>();
+    intercept = (device, post) => {
+      if (device !== 1 || post.id !== job || (post.action !== at && stepOf(post.body) !== at))
+        return post.send();
+      stopped.resolve();
+      return stopDevice();
+    };
+    const now = fixture.server.signed().now();
+    expect(await deviceUnit(1).mailbox.submit(row, { action: "always" }, now)).toBe(true);
+    await Promise.all([deviceUnit(1).worker.resume(accountId, job), stopped.promise]);
+    const choices = (await current(d1.log)).shared?.choices;
+    expect(choices?.get(`${job}:${row.fence}`)?.record.action).toBe("always");
+    return {
+      job,
+      fence: row.fence,
+      answer: () => repliesTo(key).find((reply) => reply.id === id),
+      goOn: async () => {
+        await expect
+          .poll(async () => (await jobOutcome(job)).lease_expires_at, { timeout: 15_000 })
+          .toBeUndefined();
+        intercept = forwardJob;
+        await retake(1, job);
+      },
+    };
+  }
+
+  /** The app uses a new 最小 URI, and device 2 alone answers it. `old` is not delivered to it. */
+  async function connectOnBackup(key: Uint8Array, old: string): Promise<void> {
+    const secret = secretOf(await bunkerUri("minimal"));
+    route = (device, push) => device === 2 && push.job_id !== old;
+    const params = [signerKey, secret];
+    expect(await rawRequest(key, { method: "connect", params })).toMatchObject({ result: "ack" });
+    const pairing = async () => (await current(d1.log)).pairing?.({ secret });
+    await expect.poll(pairing, { timeout: 15_000 }).toMatchObject({ state: "connected" });
+    route = primaryOnly;
+  }
+
+  test("t540: 今後自動 pressed before a new connection gives nothing after it, and pressed again it does", async () => {
+    await ensureBackup();
+    const key = clientKey();
+    const client = await bunker(key, await bunkerUri("minimal"));
+    const post = (content: string) =>
+      asked(async () => verifyEvent({ ...(await client.signEvent(draft(content))) }));
+    try {
+      const old = await alwaysThenStop(key, "claim");
+      await connectOnBackup(key, old.job);
+      await old.goOn();
+      // The old request waits for a new press, and nothing was signed or granted.
+      const wait = await jobOutcome(old.job);
+      expect(wait.state).toBe("awaiting_approval");
+      expect(wait.approval?.fence).not.toBe(old.fence);
+      expect(signSteps(old.job)).toBe(0);
+      expect(await grantsOf(key)).toEqual([]);
+      approver = approveOnce;
+      expect(await post("a different post")).toEqual({ answer: true, asked: ["sign_event"] });
+
+      approver = () => ({ action: "always" });
+      await settle(1, old.job);
+      await expect.poll(() => old.answer()?.result, { timeout: 15_000 }).toBeDefined();
+      await expect.poll(() => grantsOf(key), { timeout: 15_000 }).toEqual([1]);
+      expect(await post("allowed by the new press")).toEqual({ answer: true, asked: [] });
+    } finally {
+      approver = approveOnce;
+      route = primaryOnly;
+      intercept = forwardJob;
+      await client.close();
+    }
+  }, 90_000);
+
+  test("t540: a request already allowed by 今後自動 is refused when a new connection comes before its signature", async () => {
+    await ensureBackup();
+    const key = clientKey();
+    await (await bunker(key, await bunkerUri("minimal"))).close();
+    try {
+      const old = await alwaysThenStop(key, "sign_user_event");
+      await connectOnBackup(key, old.job);
+      await old.goOn();
+      await expect
+        .poll(old.answer, { timeout: 15_000 })
+        .toMatchObject({ error: "permission_changed" });
+      await expect
+        .poll(async () => (await current(d1.log)).pending.has(old.job), { timeout: 15_000 })
+        .toBe(false);
+      expect(await grantsOf(key)).toEqual([]);
+    } finally {
+      approver = approveOnce;
+      route = primaryOnly;
+      intercept = forwardJob;
+    }
+  }, 90_000);
+
+  test("t540: 今後自動 pressed before a new connection that failed still counts", async () => {
+    const key = clientKey();
+    await (await bunker(key, await bunkerUri("minimal"))).close();
+    try {
+      const old = await alwaysThenStop(key, "claim");
+      const jobId = opId();
+      await append(d1.log, {
+        kind: "decision",
+        client: getPublicKey(key),
+        requestId: jobId,
+        requestHash: jobId,
+        jobId,
+        decision: { kind: "allow" },
+        effect: { kind: "connect", permissionsV2: expandTemplate("minimal", null) },
+        consumeSecret: secretOf(await bunkerUri("minimal")),
+      });
+      failedJob = jobId;
+      await old.goOn();
+      await expect.poll(() => old.answer()?.result, { timeout: 15_000 }).toBeDefined();
+      await expect.poll(() => grantsOf(key), { timeout: 15_000 }).toEqual([1]);
+    } finally {
+      failedJob = undefined;
+      approver = approveOnce;
+      intercept = forwardJob;
+    }
+  }, 60_000);
+
   test("t507: two apps use one URI at the same moment on two devices: one connects, the other gets an error, a resend repeats the answer", async () => {
     await ensureBackup();
     route = everyDevice;
