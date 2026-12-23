@@ -11,6 +11,21 @@ export function confirmsSession(request: Nip46Request | undefined, record: Decis
   );
 }
 
+/**
+ * A `connect` with the secret of the current bunker URI is a new connection, also for an app that is already connected:
+ * the user chose a scope for this URI. This holds for a secret that has expired or whose device was removed, so that such
+ * a `connect` is refused and never answered for the old session. Any other `connect` of a connected app confirms its
+ * session.
+ */
+export function startsConnection(
+  request: Nip46Request,
+  { bunker }: Pick<PermissionSnapshot, "bunker">,
+): boolean {
+  return (
+    request.method === "connect" && request.secret !== null && request.secret === bunker?.secret
+  );
+}
+
 export async function activeSession(
   jobs: Jobs,
   job: Pick<JobClaim, "client_generation">,

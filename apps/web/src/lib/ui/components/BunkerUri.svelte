@@ -9,7 +9,7 @@
   import { isDecryption } from "../../sync/shared-wire.ts";
   import { templateCards } from "../confirm-view.ts";
   import type { ConnectFlow } from "../connect-flow.svelte.ts";
-  import { FILE_EXCEPTION, scopeText } from "../scope-text.ts";
+  import { FILE_EXCEPTION, REPLACES_SCOPE, scopeText } from "../scope-text.ts";
   import CopyBox from "./CopyBox.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
@@ -119,7 +119,7 @@
     </div>
   {/if}
   <p class="muted">
-    先に、アプリに許す範囲を選びます。作った URI は {bunkerMinutes} 分だけ、一つのアプリに一回だけ使えます。貼り付けたアプリは、確認なしでこの範囲でつながります。新しく作ると、前の
+    先に、アプリに許す範囲を選びます。作った URI は {bunkerMinutes} 分だけ、一つのアプリに一回だけ使えます。貼り付けたアプリは、確認なしでこの範囲でつながります。{REPLACES_SCOPE}新しく作ると、前の
     URI は使えなくなります。
   </p>
   <TemplateChoice
