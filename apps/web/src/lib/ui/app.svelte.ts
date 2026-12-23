@@ -26,11 +26,12 @@ import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
 export type KitJob = { key: string; finish: () => Promise<void> };
+const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
+
 /** The log's own diagnostic, or a confirmed difference of the sync rules (t533), which the log does not tell apart. */
 type PermissionStop = Omit<PermissionLogDiagnostic, "reason"> & {
   readonly reason: PermissionLogDiagnostic["reason"] | "rules_mismatch";
 };
-const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
 async function permissionStop(
   { api, accountId, log }: Account,
