@@ -32,13 +32,17 @@ check-rust:
 
 # TS/Svelte: Oxfmt + Oxlint + type check (vp check), ESLint and Prettier for
 # .svelte, svelte-check, tests.
-check-ts:
+check-ts: test-release-files
   pnpm run check
 
 # check-ts without the apps/web tests.
-check-ts-ci:
+check-ts-ci: test-release-files
   pnpm run check:static
   pnpm exec vp run --filter './apps/*' --filter './packages/*' --filter '!@rime/web' test
+
+# The two release steps of docs/server-storage.md against a local HTTP server.
+test-release-files:
+  node --test scripts/release-files.test.mjs
 
 # Apply every available formatter and autofix.
 fix:
