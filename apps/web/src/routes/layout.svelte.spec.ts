@@ -253,14 +253,18 @@ test("t542: while the storage does not answer, the line 承認待ち says so ins
   }
 });
 
+const keptAsIs = () => ({
+  busy: newer.options?.busy(),
+  underWay: newer.options?.underWay(),
+});
+
 test("t542: while the storage does not answer, a request may wait, so an old page is not replaced", () => {
   const url = new URL(confirmUrl("a".repeat(64), "b".repeat(64), 2000), "https://rime.example");
   renderReady(`${url.pathname}${url.search}`);
   expect(approvals.pending).toBeUndefined();
-  const state = () => ({ busy: newer.options?.busy(), underWay: newer.options?.underWay() });
-  const before = state();
+  const before = keptAsIs();
   approvals.stalled = true;
-  const during = state();
+  const during = keptAsIs();
   approvals.stalled = false;
   expect([before, during]).toEqual([
     { busy: false, underWay: false },

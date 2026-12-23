@@ -30,7 +30,7 @@ async function pass(ms: number): Promise<void> {
   }
 }
 
-function turn(state: DocumentVisibilityState): void {
+function look(state: DocumentVisibilityState): void {
   vi.spyOn(document, "visibilityState", "get").mockReturnValue(state);
   document.dispatchEvent(new Event("visibilitychange"));
 }
@@ -57,12 +57,12 @@ test("a hidden page withdraws its question, asks nothing, and asks again once it
   void tellStall(work.promise, show);
   // Hidden before the question has timed out: that says nothing about the storage.
   await pass(5000);
-  turn("hidden");
+  look("hidden");
   await pass(30_000);
   expect([stall.stalled, stall.aborts]).toEqual([1, 1]);
   expect(show).not.toHaveBeenCalled();
 
-  turn("visible");
+  look("visible");
   await pass(30_000);
   expect(stall.stalled).toBe(2);
   expect(show.mock.calls).toEqual([[true]]);

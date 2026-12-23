@@ -267,8 +267,7 @@
     const newer = followNewerVersion({
       ask: updates.ask,
       stopped: () => app.permissionDiagnostic?.reason === "rules_mismatch",
-      underWay: () =>
-        focused ? approvalMayWait() : enrolling() || app.kitWait !== undefined,
+      underWay: () => (focused ? approvalMayWait() : enrolling() || app.kitWait !== undefined),
       busy: () => pageKept() || approvalMayWait() || app.kitWait !== undefined,
     });
     const db = new Connection();
