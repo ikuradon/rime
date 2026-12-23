@@ -657,8 +657,9 @@ outcome の到着と通知の再列挙に依存し、コードから見積もる
   画面の移動とクリック配送は別々に記録する。
 - `approval-anchor-accepted`／`approval-anchor-rejected` の `source=load|hashchange|pageshow`、
   `route` と拒否理由を見る。`route` はアンカーを読んだ文書のパスの種類で、文書をまたいだ場合は手元の開始画面の記録と照合する。
-  `confirmation-route-committed source=native` と `approval-landed` で native のルート確定を確認する。
-  `confirmation-route-requested` は `source=banner|automatic|worker` を照合し、`confirmation-route-failed` があれば
+  `confirmation-route-committed source=native` と `approval-landed source=native` で native のルート確定を確認する。
+  `approval-landed source=return` は、OS がアドレスを届けず、前面に戻ったページが自分で開いた着地（t541）。
+  `confirmation-route-requested` は `source=banner|automatic|worker|return` を照合し、`confirmation-route-failed` があれば
   その後に確認の文書が開いたかも記録する。通常のタイトルや本文、URL、キー、資格情報は控えず、試行 ID、通知の個体 ID、
   ジョブ ID、時刻で突き合わせる。
 - E2 は版 2 の再接続を一件送り、判断して確認ページを前面のままにする。画面の短い補足文と

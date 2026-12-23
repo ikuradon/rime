@@ -23,6 +23,7 @@ import { WORKER_RUN_FIELD } from "../worker/worker-run.ts";
 import { replacing } from "./worker-update.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
+import { within } from "./storage-stall.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
 /**
@@ -30,6 +31,9 @@ type Hint = NonNullable<ReturnType<typeof sharedHint>>;
  * every sheet shows the banner or the band, and the user opens the confirmation from there.
  */
 const isHome = (pathname: string): boolean => pathname === "/";
+/** The newest first: its app is the one that most likely still waits (30 to 60 s), and its notice is on top. */
+const newestFirst = (a: SharedApprovalRow, b: SharedApprovalRow): number =>
+  b.deadline - a.deadline || a.job.localeCompare(b.job);
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 type PageUrl = Pick<Location, "pathname" | "search">;
 
@@ -247,19 +251,19 @@ export async function requestArrivedAt(account: Account, job: string): Promise<n
   return times.length === 0 ? undefined : Math.min(...times);
 }
 
-/** The first other request that still waits for this device's decision, by the mailbox and the server. */
+/** The newest other request that still waits for this device's decision, by the mailbox and the server. */
 export async function nextApproval(account: Account, ended: string): Promise<string | undefined> {
   const rows = await settleOnStall("mailbox-list", (signal) =>
     new SharedMailbox(account.rt.db).list(account.accountId, account.key.publicKey, signal),
   );
   const waiting = rows
     .filter((row) => row.job !== ended && row.phase === "ready" && row.deadline > account.api.now())
-    .toSorted((a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job));
+    .toSorted(newestFirst);
   // A stale or unreachable row must not hide the ones after it.
   const open = await Promise.all(
     waiting.map((row) =>
       approvalOutcome(account, row.job).then(
-        (outcome) => currentForm(row, outcome, account.api.now()),
+        (outcome) => undecided(row, outcome, account.api.now()),
         () => false,
       ),
     ),
@@ -280,12 +284,37 @@ export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: nu
   return matchesApproval(row, outcome) && now < row.deadline;
 }
 
+/**
+ * True only while the server waits for a decision. An approval under a running lease (`open`) is one that a device
+ * already processes, so no page opens it by itself. A decision that no device has taken up yet is not visible here.
+ */
+function undecided(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {
+  return outcome.state === "awaiting_approval" && currentForm(row, outcome, now);
+}
+
+export interface WaitingApproval {
+  job: string;
+  url: string;
+  /** Its confirmation was open in this document. */
+  opened: boolean;
+}
+
+/** Set when the page opens a confirmation after a return to the front (t541), not by the rule of home. */
+export type OpenedBy = "return" | undefined;
+
 export interface SharedApprovalWatchOptions {
   /**
    * True while a sheet holds automatic navigation (docs/ui-sheets.md 3.4): from the start of opening until
    * closing is settled, including a refused back that is being restacked. Read wherever a route is checked.
    */
   held?: () => boolean;
+  /**
+   * True while leaving the page would take something from the user (unsaved input, a running operation, a guard), or
+   * while an address is landing. Then the return to the front leaves the page as it is, with the line 承認待ち.
+   */
+  stay?: () => boolean;
+  /** Every request that waits for this device, newest first, on each change (the line on the confirmation). */
+  waiting?: (rows: readonly WaitingApproval[]) => void;
   /** The mailbox the check reads. Defaults to the account's; the sheet harness passes a fixed one. */
   mailbox?: Pick<SharedMailbox, "list" | "read">;
   /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
@@ -313,6 +342,34 @@ export const APPROVAL_POLL_MS = 2000;
 export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
 
 /**
+ * t541: a tap on a notice brings Rime to the front, but iOS does not always deliver the notice's address. The page
+ * waits this long for the address, then opens the newest waiting request itself, from any page (docs/ui-sheets.md 3.4).
+ */
+export const RETURN_WAIT_MS = 1000;
+/**
+ * Until then after the return, a request that shows up late can still open, and one without an answer is asked about
+ * again. One that got a "no" is not.
+ */
+export const RETURN_WINDOW_MS = 10_000;
+/** The parts of a check that have no limit of their own (the ledger, the browser's worker) get this one. */
+const CHECK_STEP_MS = 4000;
+
+/** One return to the front. */
+interface Arrival {
+  /** API time of the return. */
+  at: number;
+  /** The wait for the address is over. */
+  due: boolean;
+  /** The requests that already waited here at the end of that wait. */
+  rows: Set<string> | undefined;
+  /** The requests that got a "no": they do not open in this return, and are not asked about again. */
+  refused: Set<string>;
+  /** The server still waits for a decision on one of the requests asked about. */
+  pending: boolean;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
  * Only a visible page with a verified account wakes the worker or offers a confirmation.
  *
  * Two clocks share one read at a time (a trigger that arrives during a read is folded into one follow-up):
@@ -323,15 +380,20 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  *   pending about every 5 s with a longer wait after a failure) also wakes the worker (`approval.tick`) and asks
  *   for the outcome, as before R1d-2.
  * Hidden, `pagehide` and `freeze` stop both clocks until the return, and a check that started before is not
- * shown or followed and sets no clock. Only home navigates on its own (`home`).
+ * shown or followed and sets no clock.
+ *
+ * Only home navigates on its own (`home`), and every page once after a real return to the front (`Arrival`). Both open
+ * a job/fence at most once, and only after the server has confirmed that it still waits.
  */
 // oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timers share the lifetime of this page
 export function watchSharedApprovals(
   account: Account,
-  navigate: (url: string) => void,
+  navigate: (url: string, by?: OpenedBy) => void,
   updateBanner: (count: number, url: string | undefined, head?: SurfaceHead) => void,
   {
     held = () => false,
+    stay = () => false,
+    waiting = () => {},
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
     home = isHome,
@@ -348,6 +410,7 @@ export function watchSharedApprovals(
   let retry = 5000;
   let readFailures = 0;
   let shownBanner: string | undefined;
+  let shownWaiting = "";
   // R1d-2: the ready job/fence pairs already found in this foreground interval. A hidden page ends the interval,
   // and a read that started in an earlier interval does not count as found.
   let interval = 0;
@@ -356,8 +419,37 @@ export function watchSharedApprovals(
   // Frozen or hidden by `pagehide` (the document may still report "visible"): no clock and no read until
   // `resume`, `pageshow` or a visible `visibilitychange`.
   let paused = false;
+  // Hidden while the document stayed (another app in front). Leaving the document (`pagehide`) does not count: coming
+  // back to it from the page cache is a step in the history, not a return to Rime.
+  let away = document.visibilityState !== "visible";
+  let arrival: Arrival | undefined;
   const visible = () => !stopped && !paused && document.visibilityState === "visible";
-  const canNavigate = () => visible() && !held() && home(location.pathname);
+  // During the wait for the address, home does not open a request either.
+  const canNavigate = () =>
+    visible() && arrival?.due !== false && !held() && home(location.pathname);
+  const canLand = (from: Arrival) => visible() && arrival === from && from.due && !stay();
+
+  function endArrival(): void {
+    clearTimeout(arrival?.timer);
+    arrival = undefined;
+  }
+
+  function startArrival(): void {
+    endArrival();
+    const started: Arrival = {
+      at: api.now(),
+      due: false,
+      rows: undefined,
+      refused: new Set(),
+      pending: false,
+      timer: setTimeout(() => {
+        started.due = true;
+        started.timer = setTimeout(endArrival, RETURN_WINDOW_MS - RETURN_WAIT_MS);
+        void check(false, "timer", false);
+      }, RETURN_WAIT_MS),
+    };
+    arrival = started;
+  }
 
   function confirmationJob(url: PageUrl): string | undefined {
     if (url.pathname !== "/confirm") return undefined;
@@ -367,7 +459,10 @@ export function watchSharedApprovals(
 
   async function recordConfirmation(url: PageUrl): Promise<void> {
     const job = confirmationJob(url);
-    if (stopped || job === undefined || opening.has(job)) return;
+    if (stopped || job === undefined) return;
+    // A confirmation is open, by the address, a link or this watcher: the return has landed.
+    endArrival();
+    if (opening.has(job)) return;
     opening.add(job);
     try {
       const row = await settleOnStall("mailbox-read", (signal) =>
@@ -388,7 +483,76 @@ export function watchSharedApprovals(
     pollTimer = undefined;
   }
 
+  function showWaiting(ready: readonly SharedApprovalRow[]): void {
+    const rows = ready.map((row) => ({
+      job: row.job,
+      url: confirmUrl(accountId, row.job, row.deadline),
+      opened: visited.has(visitKey(row)),
+    }));
+    const next = rows.map(({ url, opened }) => `${url} ${opened}`).join(" ");
+    if (next === shownWaiting) return;
+    shownWaiting = next;
+    waiting(rows);
+  }
+
+  /** The newest of the `unopened` requests that was announced before `from` and still waits by the server. */
+  async function landing(
+    from: Arrival,
+    unopened: readonly SharedApprovalRow[],
+  ): Promise<SharedApprovalRow | undefined> {
+    const waits = async (row: SharedApprovalRow): Promise<boolean> => {
+      if (!undecided(row, await approvalOutcome(account, row.job), api.now())) return false;
+      from.pending = true;
+      if (from.rows?.has(visitKey(row)) === true) return true;
+      // Found late: only a request from before the return can be what the user tapped. Without an answer from the
+      // ledger that is not confirmed, and the line is enough.
+      const arrived = await within(requestArrivedAt(account, row.job), CHECK_STEP_MS, void 0);
+      return arrived !== undefined && arrived <= from.at;
+    };
+    // All are asked at once, and the newest that waits wins without a wait for the older ones.
+    const answers = unopened.map((row) => ({ row, open: waits(row).catch(() => "unknown") }));
+    let unknown = false;
+    for (const { row, open: answer } of answers) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the requests run already
+      const result = await answer;
+      if (result === true) return row;
+      if (result === false) from.refused.add(visitKey(row));
+      unknown ||= result === "unknown";
+    }
+    // Unknown is not "over": the next read of this return tries again.
+    if (unknown) throw new Error("a request could not be checked");
+    return undefined;
+  }
+
+  /** Open `target` once, if the page may (`can`) and the row is still the one the server confirmed. */
+  async function open(
+    target: SharedApprovalRow,
+    can: () => boolean,
+    by?: OpenedBy,
+  ): Promise<boolean> {
+    // A newer projection or a submitted choice can arrive while the outcome is in flight.
+    const latest = await settleOnStall("mailbox-read", (signal) => mailbox.read(target, signal));
+    if (
+      !can() ||
+      latest?.phase !== "ready" ||
+      latest.fence !== target.fence ||
+      latest.digest !== target.digest ||
+      // The deadline can pass while the last read waits.
+      api.now() >= latest.deadline ||
+      visited.has(visitKey(target)) ||
+      opening.has(target.job)
+    )
+      return false;
+    visited.add(visitKey(target));
+    endArrival();
+    const url = confirmUrl(accountId, target.job, target.deadline);
+    if (by === undefined) navigate(url);
+    else navigate(url, by);
+    return true;
+  }
+
   function showBanner(ready: readonly SharedApprovalRow[]): void {
+    showWaiting(ready);
     const first = ready[0];
     const url = first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline);
     // The same read again changes nothing on screen.
@@ -428,6 +592,8 @@ export function watchSharedApprovals(
     }
     running = true;
     clearTimeout(pollTimer);
+    // The page has something to keep: the line is enough, also when the work ends a moment later.
+    if (arrival?.due === true && stay()) endArrival();
     let probing = probe;
     if (probing) clearTimeout(timer);
     let pending = false;
@@ -442,10 +608,14 @@ export function watchSharedApprovals(
             : workerRunQuestion(diagnostics, { ...runQuery, trigger });
         runQuery = undefined;
         // The lookup of the worker can settle after the page was hidden, frozen or left: no tick then.
-        await wakeApproval(
-          { type: "approval.tick", account: accountId },
-          question,
-          () => visible() && readInterval === interval,
+        await within(
+          wakeApproval(
+            { type: "approval.tick", account: accountId },
+            question,
+            () => visible() && readInterval === interval,
+          ),
+          CHECK_STEP_MS,
+          void 0,
         );
         if (!visible() || readInterval !== interval) return;
       }
@@ -455,9 +625,7 @@ export function watchSharedApprovals(
       read = true;
       // A read from before a hidden interval is not shown or followed; the return reads again.
       if (!visible() || readInterval !== interval) return;
-      const ordered = rows.toSorted(
-        (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
-      );
+      const ordered = rows.toSorted(newestFirst);
       const active = ordered.filter((row) => row.deadline > api.now());
       const ready = active.filter((row) => row.phase === "ready");
       for (const row of ready) {
@@ -481,6 +649,27 @@ export function watchSharedApprovals(
       const viewed = ready.find((row) => row.job === currentJob);
       if (viewed !== undefined) visited.add(visitKey(viewed));
       showBanner(ready);
+      const from = arrival;
+      if (from !== undefined && canLand(from)) {
+        from.rows ??= new Set(ready.map((row) => visitKey(row)));
+        const unopened = ready.filter(
+          (row) =>
+            !visited.has(visitKey(row)) &&
+            !opening.has(row.job) &&
+            !from.refused.has(visitKey(row)),
+        );
+        if (unopened.length > 0) {
+          probing = true;
+          clearTimeout(timer);
+          const target = await landing(from, unopened);
+          pending = from.pending || active.length > 1;
+          if (target !== undefined && (await open(target, () => canLand(from), "return"))) return;
+          if (!canNavigate()) {
+            retry = 5000;
+            return;
+          }
+        }
+      }
       if (!probing) return;
       const candidate = canNavigate()
         ? ready.find((row) => !visited.has(visitKey(row)))
@@ -490,26 +679,9 @@ export function watchSharedApprovals(
         const observed = await approvalOutcome(account, target.job);
         const matches = currentForm(target, observed, api.now());
         pending = matches || active.length > 1;
-        if (matches && candidate !== undefined && canNavigate() && readInterval === interval) {
-          // A newer projection or a submitted choice can arrive while the outcome is in flight.
-          const latest = await settleOnStall("mailbox-read", (signal) =>
-            mailbox.read(target, signal),
-          );
-          if (
-            canNavigate() &&
-            readInterval === interval &&
-            latest?.phase === "ready" &&
-            latest.fence === target.fence &&
-            latest.digest === target.digest &&
-            // The deadline can pass while the last read waits.
-            api.now() < latest.deadline &&
-            !visited.has(visitKey(target)) &&
-            !opening.has(target.job)
-          ) {
-            visited.add(visitKey(target));
-            navigate(confirmUrl(accountId, target.job, target.deadline));
-          }
-        }
+        const can = (): boolean => canNavigate() && readInterval === interval;
+        if (candidate !== undefined && undecided(target, observed, api.now()) && can())
+          await open(target, can);
       }
       retry = 5000;
     } catch {
@@ -544,6 +716,7 @@ export function watchSharedApprovals(
 
   const leaveForeground = (): void => {
     interval += 1;
+    endArrival();
     found.clear();
     runQuery = undefined;
     queued = undefined;
@@ -554,9 +727,19 @@ export function watchSharedApprovals(
     leaveForeground();
   };
   const onVisibility = () => {
-    if (document.visibilityState === "visible") paused = false;
-    else leaveForeground();
+    if (document.visibilityState === "visible") {
+      paused = false;
+      if (away) startArrival();
+      away = false;
+    } else {
+      away = !paused;
+      leaveForeground();
+    }
     void check(true, "visible");
+  };
+  const onPageHide = () => {
+    pause();
+    away = false;
   };
   const onPageShow = () => {
     paused = false;
@@ -580,7 +763,9 @@ export function watchSharedApprovals(
   document.addEventListener("freeze", pause);
   document.addEventListener("resume", onResume);
   globalThis.addEventListener("pageshow", onPageShow);
-  globalThis.addEventListener("pagehide", pause);
+  globalThis.addEventListener("pagehide", onPageHide);
+  // The address is on its way: it loads a document, unless the page is home already.
+  globalThis.addEventListener("beforeunload", endArrival);
   globalThis.addEventListener("focus", onFocus);
   navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
   void recordConfirmation(location);
@@ -592,11 +777,13 @@ export function watchSharedApprovals(
   function stop(): void {
     stopped = true;
     stopClocks();
+    endArrival();
     document.removeEventListener("visibilitychange", onVisibility);
     document.removeEventListener("freeze", pause);
     document.removeEventListener("resume", onResume);
     globalThis.removeEventListener("pageshow", onPageShow);
-    globalThis.removeEventListener("pagehide", pause);
+    globalThis.removeEventListener("pagehide", onPageHide);
+    globalThis.removeEventListener("beforeunload", endArrival);
     globalThis.removeEventListener("focus", onFocus);
     navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     stopChanges();

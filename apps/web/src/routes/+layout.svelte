@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- 画面の配線の入口。観測（既定のビルドでは何もしない）と機能の検査の import がある
+  // oxlint-disable import/max-dependencies, eslint/max-lines -- 画面の配線の入口。観測（既定のビルドでは何もしない）と機能の検査の import がある
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import { afterNavigate, goto } from "$app/navigation";
@@ -24,6 +24,8 @@
     startApprovalPageDiagnostics,
     type SurfaceHead,
   } from "../lib/ui/approval-diagnostics.ts";
+  import type { OpenedBy } from "../lib/ui/shared-navigation.ts";
+  import { settleForm } from "../lib/ui/settle-form.ts";
   import { leaveFromPage } from "../lib/ui/sheet/leave-guard.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
@@ -60,6 +62,8 @@
   let approvalBanner = $state<{ count: number; query: string; head?: SurfaceHead }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
+  /** 前面に戻ったときの着地（t541）の行き先。通知のアドレスによる着地（`pendingLanding`）と診断で分ける。 */
+  let returnLanding: URL | undefined;
   let approvalWatcher: ReturnType<typeof watchApprovalsForSheets> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   let observer = $state<PageObserver>();
@@ -74,13 +78,17 @@
     if (type === "enter") return;
     const job = confirmationJob(to.url);
     if (job === undefined) return;
-    const native = pendingLanding?.href === to.url.href;
+    const landed = [
+      { source: "native", target: pendingLanding },
+      { source: "return", target: returnLanding },
+    ] as const;
+    const source = landed.find(({ target }) => target?.href === to.url.href)?.source;
     diagnostics?.local("confirmation-route-committed", {
       job,
-      ...(native && { source: "native" }),
+      ...(source !== undefined && { source }),
       ...(from !== null && { route: landingRoute(from.url.pathname) }),
     });
-    if (native) diagnostics?.local("approval-landed", { job });
+    if (source !== undefined) diagnostics?.local("approval-landed", { job, source });
   });
 
   // 下のタブ（広い画面では左のメニュー）。`match` はそのタブの下にある画面。
@@ -103,9 +111,6 @@
   }[];
   // 確認ページは、一つの判断に集中する画面なので、メニューを出さない。
   const focused = $derived(page.url.pathname === "/confirm");
-  const onTab = $derived(
-    tabs.some(({ match }) => match.some((path) => path === page.url.pathname)),
-  );
 
   // 試験用のビルドだけ、本物の入口の試験のために作り物の起動を選べる（docs/ui-sheets.md 6.3）。製品には入らない。
   const harnessApp = RIME_UI_HARNESS ? import("./ui-harness/harness-app.ts") : undefined;
@@ -120,43 +125,48 @@
     else void harnessApp.then(({ startHarnessApp }) => startHarnessApp(app));
   });
 
+  /** 見張りが確認ページを開く: ホームの決まり、または前面に戻ったときの着地（`by`。t541）。 */
+  function openConfirmation(url: string, by?: OpenedBy): void {
+    if (pendingLanding !== undefined) return;
+    const target = new URL(url, window.location.origin);
+    const job = confirmationJob(target);
+    const details = {
+      source: by ?? "automatic",
+      route: landingRoute(location.pathname),
+      ...(job !== undefined && { job }),
+    } as const;
+    diagnostics?.local("confirmation-route-requested", details);
+    if (by === "return") {
+      returnLanding = target;
+      settleForm(job);
+    }
+    const path = resolve(`/confirm?${target.searchParams.toString()}`);
+    // 前の依頼の確認ページからは置き換える（終わった結果や前の依頼を、戻る先に積まない）。
+    const moved = location.pathname === "/confirm" ? goto(path, { replace: true }) : goto(path);
+    void moved
+      .catch(() => {
+        diagnostics?.local("confirmation-route-failed", details);
+        window.location.assign(url);
+      })
+      .finally(() => {
+        if (returnLanding === target) returnLanding = undefined;
+      });
+  }
+
   $effect(() => {
     const account = app.account;
     // シートの開き始めから閉じる確定まで自動遷移を止め、閉じる確定で見直す（docs/ui-sheets.md 3.4）。
     // Safari のタブでは承認を見張らない（確認ページへ自動で移らず、バナーも出さない）。
     approvalWatcher =
       !safariTab && app.phase === "ready" && account?.api.protocol === 2
-        ? watchApprovalsForSheets(
-            account,
-            (url) => {
-              if (pendingLanding !== undefined) return;
-              const target = new URL(url, window.location.origin);
-              const details = {
-                source: "automatic",
-                route: landingRoute(location.pathname),
-              } as const;
-              const job = confirmationJob(target);
-              diagnostics?.local("confirmation-route-requested", {
-                ...details,
-                ...(job !== undefined && { job }),
-              });
-              void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() => {
-                diagnostics?.local("confirmation-route-failed", {
-                  ...details,
-                  ...(job !== undefined && { job }),
-                });
-                window.location.assign(url);
-              });
-            },
-            (count, url, head) => {
-              if (url === undefined) {
-                approvalBanner = undefined;
-                return;
-              }
-              const query = new URL(url, location.origin).searchParams.toString();
-              approvalBanner = head === undefined ? { count, query } : { count, query, head };
-            },
-          )
+        ? watchApprovalsForSheets(account, openConfirmation, (count, url, head) => {
+            if (url === undefined) {
+              approvalBanner = undefined;
+              return;
+            }
+            const query = new URL(url, location.origin).searchParams.toString();
+            approvalBanner = head === undefined ? { count, query } : { count, query, head };
+          })
         : undefined;
     return () => {
       approvalWatcher?.stop();
@@ -165,12 +175,12 @@
     };
   });
 
-  // バナーを操作できる間（タブの画面で、シートが開いていない間）だけ、表示の診断に渡す（R1d-2）。
+  // バナーを操作できる間（確認ページ以外で、シートが開いていない間）だけ、表示の診断に渡す（R1d-2）。
   $effect(() => {
     const banner = approvalBanner;
     reportApprovalSurface(
       "banner",
-      banner === undefined || !onTab || autoNavigation.holds > 0
+      banner === undefined || focused || autoNavigation.holds > 0
         ? undefined
         : (banner.head ?? { count: banner.count }),
     );
@@ -321,7 +331,7 @@
         <RepairStatus count={app.list.repair_target_count} mode="banner" />
       {/if}
       <PermissionNotice />
-      {#if approvalBanner !== undefined && onTab}
+      {#if approvalBanner !== undefined && !focused}
         <a
           class="banner"
           href={resolve(`/confirm?${approvalBanner.query}`)}
