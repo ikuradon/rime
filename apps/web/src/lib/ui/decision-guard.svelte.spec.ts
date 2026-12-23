@@ -119,6 +119,23 @@ async function setup() {
   return { holder, diagnostics, reread, guard, doc, stop };
 }
 
+/**
+ * `ms` go by. A stalled probe closes its connection (t544), and the next one opens another: the fake database does that
+ * in turns of the real event loop, which the fake timers alone never give it.
+ */
+async function pass(ms: number): Promise<void> {
+  for (let left = ms; left > 0; left -= 100) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- time and turns alternate
+    await vi.advanceTimersByTimeAsync(Math.min(left, 100));
+    for (let turn = 0; turn < 5; turn += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+      await new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+    }
+  }
+}
+
 let cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const clean of cleanups.splice(0)) clean();
@@ -132,16 +149,16 @@ test("B1 (t443 rework 2): a holder that outlasts 30 s and then releases still en
     holder.restore();
   });
 
-  await vi.advanceTimersByTimeAsync(2500);
+  await pass(2500);
   expect(guard.state).toBe("stalled");
-  await vi.advanceTimersByTimeAsync(45_000);
+  await pass(45_000);
   expect(guard.state).toBe("stalled");
   // The backoff: about 2, 4, 8, 16, 30 s between the starts, not one probe every 2 s.
   expect(holder.probes).toBeGreaterThanOrEqual(4);
   expect(holder.probes).toBeLessThanOrEqual(6);
 
   holder.release();
-  await vi.advanceTimersByTimeAsync(31_000);
+  await pass(31_000);
   expect(guard.state).toBe("rechecking");
   expect(guard.blocked).toBe(true);
   expect(reread).toHaveBeenCalledOnce();
@@ -162,12 +179,12 @@ test("B1 (t443 rework 2): a read already in flight when the recovery probe commi
   cleanups.push(stop, () => {
     holder.restore();
   });
-  await vi.advanceTimersByTimeAsync(2500);
+  await pass(2500);
   expect(guard.state).toBe("stalled");
 
   const before = guard.read();
   holder.release();
-  await vi.advanceTimersByTimeAsync(5000);
+  await pass(5000);
   expect(guard.state).toBe("rechecking");
   guard.confirmed(before);
   expect(guard.blocked).toBe(true);
@@ -181,17 +198,17 @@ test("B1 (t443 rework 2): the backoff starts again from 2 s when the page become
     holder.restore();
   });
   // Probes start at 0, 2, 6, 14, 30 and 60 s: the pause after that one is 30 s.
-  await vi.advanceTimersByTimeAsync(63_000);
+  await pass(63_000);
   const reached = holder.probes;
   expect(guard.state).toBe("stalled");
 
   doc.set("hidden");
-  await vi.advanceTimersByTimeAsync(60_000);
+  await pass(60_000);
   expect(holder.probes).toBe(reached);
   doc.set("visible");
-  await vi.advanceTimersByTimeAsync(100);
+  await pass(100);
   expect(holder.probes).toBe(reached + 1);
-  await vi.advanceTimersByTimeAsync(2000);
+  await pass(2000);
   expect(holder.probes).toBe(reached + 2);
 });
 
@@ -202,16 +219,16 @@ test("B1 (t443 rework 2): a page hidden only for a moment probes at once and sta
     holder.restore();
   });
   // The probe of 60 s has timed out; the pause before the next one runs until 90 s.
-  await vi.advanceTimersByTimeAsync(63_000);
+  await pass(63_000);
   const reached = holder.probes;
   expect(guard.state).toBe("stalled");
 
   doc.set("hidden");
-  await vi.advanceTimersByTimeAsync(1000);
+  await pass(1000);
   doc.set("visible");
-  await vi.advanceTimersByTimeAsync(100);
+  await pass(100);
   expect(holder.probes).toBe(reached + 1);
-  await vi.advanceTimersByTimeAsync(2000);
+  await pass(2000);
   expect(holder.probes).toBe(reached + 2);
 });
 
@@ -220,11 +237,11 @@ test("B1 (t443 rework 2): no probe starts after the stop", async () => {
   cleanups.push(() => {
     holder.restore();
   });
-  await vi.advanceTimersByTimeAsync(2500);
+  await pass(2500);
   stop();
   const reached = holder.probes;
   holder.release();
-  await vi.advanceTimersByTimeAsync(60_000);
+  await pass(60_000);
   expect(holder.probes).toBe(reached);
   expect(guard.state).toBe("stalled");
 });

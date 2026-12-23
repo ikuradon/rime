@@ -75,7 +75,7 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function putMeta(db: Connection | Writer, signal: AbortSignal): Promise<string> {
+function putMeta(db: Connection | Writer, signal?: AbortSignal): Promise<string> {
   return runTransaction(
     db,
     [STORES.meta],
@@ -162,6 +162,27 @@ test("without the wrapper a stopped write settles too, but never while its outco
   call.catch(() => {});
   expect(await within(call, 500)).toBe(PENDING);
   expect(stall.aborts).toBe(1);
+});
+
+test("a write without a signal outlasts any number of steps beside it that give up", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  stall = stallTransactions("never");
+  const patient = putMeta(db);
+  patient.catch(() => {});
+  // More of them than the tries of one step: each takes the connection away from the write.
+  for (let round = 1; round <= 10; round += 1) {
+    const control = new AbortController();
+    const beside = putMeta(db, control.signal);
+    beside.catch(() => {});
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other: both wait on the same connection
+    await expect.poll(() => stall?.stalled).toBe(2 * round);
+    if (round === 10) stall.restore();
+    control.abort(new Error("gave up"));
+    // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+    await expect(beside).rejects.toThrow("gave up");
+  }
+  await expect(patient).resolves.toBe("written");
 });
 
 test("a Writer-owned write whose outcome is unknown stays open, and the next one waits for it", async () => {
@@ -292,6 +313,34 @@ test("the mailbox submit and list settle when every transaction stalls", async (
       100,
     ),
   ).rejects.toBeInstanceOf(StorageStalledError);
+});
+
+test("the journal also receives a wrapped call that its timeout ended at once, but not one its owner left", async () => {
+  const db = tab(freshFactory());
+  await rawDb(db);
+  const journal: [string, StallRecord][] = [];
+  watchStalls({
+    unsettled: (record) => {
+      journal.push(["unsettled", record]);
+    },
+    settled: (record) => {
+      journal.push(["settled", record]);
+    },
+  });
+  stall = stallTransactions("never");
+  const owner = new AbortController();
+  const left = settleOnStall("mailbox-list", (signal) => putMeta(db, signal), owner.signal);
+  await expect.poll(() => stall?.stalled).toBe(1);
+  owner.abort(new DOMException("left", "AbortError"));
+  await expect(left).rejects.toMatchObject({ name: "AbortError" });
+  const call = settleOnStall("mailbox-read", (signal) => putMeta(db, signal), undefined, 100);
+  await expect(call).rejects.toBeInstanceOf(StorageStalledError);
+  await expect.poll(() => journal.length).toBe(2);
+  const { id } = defined(journal[0])[1];
+  expect(journal).toEqual([
+    ["unsettled", expect.objectContaining({ id, op: "mailbox-read" })],
+    ["settled", expect.objectContaining({ id, op: "mailbox-read", result: "failed" })],
+  ]);
 });
 
 test(

@@ -7,8 +7,8 @@
  * the page before it offers buttons that cannot save.
  *
  * The probe settles on the interactive bound (`settleOnStall`, 2 s). A stalled probe is still asked to abort, and its
- * late outcome is reported through `settled` (the stall time of the device check). Outside the sync-rules validation
- * closure.
+ * own outcome is reported through `settled`: at once if it never had an answer (t544), later if it was committing.
+ * Outside the sync-rules validation closure.
  */
 import type { Connection } from "./connection.ts";
 import { write } from "./db.ts";
@@ -50,7 +50,7 @@ export async function probeMainDatabase(db: Connection): Promise<MainDbProbe> {
     });
     return { result: "ok", durationMs: elapsed(), settled };
   } catch (error) {
-    // A timeout leaves the transaction running: `settled` follows it.
+    // After a timeout the transaction may still be committing: `settled` follows it.
     return {
       result: isStorageStalled(error) ? "timeout" : "failed",
       durationMs: elapsed(),

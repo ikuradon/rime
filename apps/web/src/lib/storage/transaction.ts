@@ -48,10 +48,20 @@ function report(abort: BrowserAbort): void {
 
 /** The errors of transactions the browser ended, or that were stopped because their connection had to go. */
 const endedByBrowser = new WeakSet<Error>();
+/**
+ * Those of them that were stopped only because the signal of another step on the connection fired. That says nothing
+ * about this step, and with a database that does not answer it happens every time such a signal fires.
+ */
+const endedBeside = new WeakSet<Error>();
 
 function browserEnd(error: Error): Error {
   endedByBrowser.add(error);
   return error;
+}
+
+/** A `DOMException` is an `Error` in browsers, but not in every realm (jsdom has its own `Error`). */
+function isError(error: unknown): error is Error {
+  return error instanceof Error || error instanceof DOMException;
 }
 
 /**
@@ -69,14 +79,14 @@ function endedAlone(tx: IDBTransaction, reported: DOMException | null | undefine
   );
 }
 
-/** What is open on each native connection: how to stop it when the connection has to go. */
-const open = new WeakMap<IDBDatabase, Set<() => void>>();
+/** Stops one transaction, because its connection has to go. `beside`: only the signal of another step says so. */
+type Stop = (beside: boolean) => void;
+
+/** What is open on each native connection. */
+const open = new WeakMap<IDBDatabase, Set<Stop>>();
 
 function asError(error: unknown, fallback: string): Error {
-  if (error instanceof Error) {
-    return error;
-  }
-  return new Error(fallback);
+  return isError(error) ? error : new Error(fallback);
 }
 
 /**
@@ -95,9 +105,10 @@ function asError(error: unknown, fallback: string): Error {
  * t544: WebKit can end a transaction by itself, and that connection then never serves another one (nor does any other
  * connection to the database, while this one is open). So the connection is closed in the abort event itself, before
  * any other code can start something on it, and what was open on it is stopped. The same happens when `signal` stops a
- * transaction that had no answer yet, because the browser may have ended it unheard. The caller is then told at once. With `repeats` the whole `body` (its
- * reads and checks too) then runs again on a new connection, a few times. The browser's word is no proof that nothing
- * was stored, so a repeated `body` must also be right when its own earlier values are already there.
+ * transaction that had no answer yet, because the browser may have ended it unheard. The caller is then told at once.
+ * With `repeats` the whole `body` (its reads and checks too) then runs again on a new connection, a few times (a stop
+ * by the signal of another step does not count). The browser's word is no proof that nothing was stored, so a repeated
+ * `body` must also be right when its own earlier values are already there.
  *
  * `label` is the caller's name for the operation (a code name). It changes nothing here: the transaction census
  * (`transaction-census.ts`) reads it while the transaction is started, to name the transaction in its diagnostics.
@@ -114,7 +125,7 @@ export async function runTransaction<T>(
 ): Promise<T> {
   let since: number | undefined;
   let database = "";
-  for (let tries = 1; ; tries += 1) {
+  for (let tries = 1; ;) {
     const lifetime = connectionState(backingConnection(source)).lifetime();
     const about = { label, mode, stores, tries };
     try {
@@ -127,8 +138,10 @@ export async function runTransaction<T>(
         report({ ...about, event: "resumed", database, durationMs: Date.now() - since });
       return result;
     } catch (error) {
-      const pause = PAUSES_MS[tries - 1];
-      if (!(error instanceof Error) || !endedByBrowser.has(error)) throw error;
+      if (!isError(error) || !endedByBrowser.has(error)) throw error;
+      // Without an end of its own the step is not used up: it goes on for as long as the others give up.
+      const beside = endedBeside.has(error);
+      const pause = PAUSES_MS[beside ? 0 : tries - 1];
       since ??= Date.now();
       if (!repeats || pause === undefined || signal?.aborted === true) {
         report({ ...about, event: "lost", database, durationMs: Date.now() - since });
@@ -138,6 +151,7 @@ export async function runTransaction<T>(
       await rest(pause * (0.5 + Math.random()), signal);
       // Closed by its owner meanwhile: nobody would close a connection opened now.
       if (lifetime.aborted) throw error;
+      if (!beside) tries += 1;
     }
   }
 }
@@ -192,27 +206,29 @@ function runOnce<T>(
      * The connection has to go, now. What is open on it is stopped first: a transaction that is stopped after the close
      * can keep the connection open in WebKit, and with it every later one waiting.
      */
-    const replace = (): void => {
-      for (const stopEach of others) stopEach();
+    const replace = (beside: boolean): void => {
+      for (const stopEach of others) stopEach(beside);
       connectionState(backingConnection(source)).replace(db);
     };
     const abort = (): void => {
       fail(signal?.reason);
       // The browser may have ended a transaction without an answer already, and this realm has not heard of it yet. Its
       // event would look like Rime's own abort, and the connection would never serve anything again.
-      if (stopped && !answered) replace();
+      if (stopped && !answered) replace(true);
     };
     const end = (): void => {
       signal?.removeEventListener("abort", abort);
       others.delete(stop);
     };
     /** The connection has to go. WebKit may never answer this abort, so nothing waits for its event. */
-    function stop(): void {
+    function stop(beside: boolean): void {
       if (!cancel()) return;
       end();
       giveUp(tx);
       if (signal?.aborted === true) failure ??= asError(signal.reason, "storage failure");
-      reject(failure ?? browserEnd(new DOMException("aborted", "AbortError")));
+      const error = failure ?? browserEnd(new DOMException("aborted", "AbortError"));
+      if (beside) endedBeside.add(error);
+      reject(error);
     }
     others.add(stop);
     signal?.addEventListener("abort", abort, { once: true });
@@ -236,7 +252,7 @@ function runOnce<T>(
       // Not `failure`: a signal may fire between the browser's abort and this event.
       if (!stopped && endedAlone(tx, reported)) {
         if (failure === undefined) browserEnd(error);
-        replace();
+        replace(false);
         report({
           ...about,
           event: "aborted",

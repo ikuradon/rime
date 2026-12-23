@@ -17,15 +17,15 @@
  * the guard never gives up while the page stays open: the next probe starts once the previous one has settled and a
  * pause has passed since it started, 2 s at first and doubling up to 30 s, so a holder that outlasts any fixed budget
  * still enables the decisions once it releases. The schedule starts again from 2 s when the page becomes visible
- * again. Chromium settles a stalled probe at once (it aborts the queued readwrite); WebKit only when the holder
- * releases, which then starts the next probe at once. A probe that fails outright is not a stall: the save itself
- * then reports its failure.
+ * again. A stalled probe ends with its timeout (t544: the storage layer waits for no event of a transaction that never
+ * answered, and closes the connection), so after a release the next probe of the schedule finds the database, not
+ * the stalled one. A probe that fails outright is not a stall: the save itself then reports its failure.
  *
  * Diagnostics rows only mark the changes of state, never each probe: the first probe's result (and, if it timed out,
- * its late outcome with the same `attempt`), and the probe that ended the stall with the number of probes (`count`).
+ * its own end with the same `attempt`), and the probe that ended the stall with the number of probes (`count`).
  *
- * Residual: a probe (or a decision's save) already queued when the page freezes cannot be withdrawn; WebKit runs or
- * aborts it only when the holder releases the database.
+ * Residual: a probe (or a decision's save) already queued when the page freezes cannot be withdrawn until the page
+ * runs again.
  */
 import {
   probeMainDatabase,
@@ -181,7 +181,7 @@ export class DecisionGuard {
     this.reread?.();
   }
 
-  /** The first probe timed out: its row now, and its late outcome (the stall time) once it settles. */
+  /** The first probe timed out: its row now, and its own outcome once it settles. */
   private stalledBy(probe: MainDbProbe): void {
     const attempt = crypto.randomUUID();
     this.diagnostics?.local("main-db-probe", {
