@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines-per-function, eslint/max-lines -- each case walks one stalled add on the real page
+// oxlint-disable eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- each case walks one stalled add on the real page
 // B1 (t477 Q1, t478): an add from 「端末」 never waits forever with no text when the main database is stalled.
 // The database is a real fake-indexeddb connection; `holdReadwrites` models a frozen client that holds a readwrite.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";

@@ -24,7 +24,6 @@ import {
   type QrScope,
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
-import type { KitGiveUp } from "./kit-offer.ts";
 import { withCleanupKey } from "./qr-cleanup-key.ts";
 import { snapshotOf } from "./client-settings.ts";
 
@@ -41,6 +40,9 @@ function validateRetained(list: DeviceList, peer: string, retained: string): voi
   )
     throw new QrChecking("saved");
 }
+
+/** `active`: the kit became active first, so nothing was cancelled. */
+export type KitGiveUp = "given-up" | "active";
 
 export interface BrowserOffer {
   finish(): Promise<void>;

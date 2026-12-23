@@ -13,9 +13,7 @@ import {
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
-
-/** `active`: the kit became active first, so nothing was cancelled. */
-export type KitGiveUp = "given-up" | "active";
+import type { BrowserOffer, KitGiveUp } from "./qr-offer.ts";
 
 /** False when the enrollment is active: the server does not cancel it. A failure without an answer is thrown. */
 async function closeEnrollment(api: ApiClient, id: string): Promise<boolean> {
@@ -38,11 +36,7 @@ export async function addKit(
   inviteUri: string,
   name: string,
   signal?: AbortSignal,
-): Promise<{
-  finish(): Promise<void>;
-  completed(): Promise<boolean>;
-  giveUp(): Promise<KitGiveUp>;
-}> {
+): Promise<BrowserOffer> {
   const invite = pairingInvite(inviteUri, rt.origin);
   const lease = await acquireRegistration(rt.db, {
     kind: "offer",
@@ -116,7 +110,7 @@ export async function addKit(
        * attempt, and the server refuses it for an active enrollment. A kit needs both, so it can no longer become
        * active once either is closed. Safe to repeat after a lost answer, and after the lease has ended.
        */
-      async giveUp() {
+      async giveUp(): Promise<KitGiveUp> {
         const request = client.withRequestTimeout(10_000).interruptOnAbort();
         const user = await closeEnrollment(request, pairs.user.enrollmentId);
         const signer = await closeEnrollment(request, pairs.signer.enrollmentId);

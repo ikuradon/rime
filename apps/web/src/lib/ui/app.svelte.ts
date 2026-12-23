@@ -13,7 +13,7 @@ import { observeCurrentDevice } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { kitProgress } from "./devices.ts";
-import type { KitGiveUp } from "./kit-offer.ts";
+import type { KitGiveUp } from "./qr-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { recordStorageLost } from "./storage-lost.ts";
