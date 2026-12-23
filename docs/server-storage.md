@@ -4,16 +4,17 @@
 
 サーバーと管理コマンドには共通のデータディレクトリと主鍵ファイルを指定する。ディレクトリと主鍵ファイルはインスタンス専用にし、実行ユーザーが読み書きできるローカルファイルシステムに置く。主鍵ファイルの初回形式は乱数 32 バイト。例えば、新規インスタンスの鍵は `umask 077` の環境で `openssl rand -out /path/to/master.key 32` により作成できる。
 
-| 環境変数                      | 設定                                                                                        |
-| ----------------------------- | ------------------------------------------------------------------------------------------- |
-| `RIME_DATA_DIR`               | データディレクトリ。既定は `rime-data`                                                      |
-| `RIME_MASTER_KEY_FILE`        | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする                  |
-| `RIME_PUBLIC_ORIGIN`          | 端末の署名と VAPID の `sub` に使う公開 HTTPS origin。プロキシは request-target を変更しない |
-| `RIME_KIT_ORIGIN`             | 復旧キットの cross-origin API リクエストを許可する場合の origin                             |
-| `RIME_VAPID_PRIVATE_KEY_FILE` | P-256 秘密鍵の生 32 バイトを保持する、モードが `0600` の通常ファイル                        |
-| `RIME_VAPID_PUBLIC_KEY`       | 非圧縮 P-256 公開鍵のパディングなし base64url。起動時に秘密鍵との一致を検査する             |
-| `RIME_RELAY_URL`              | 端末に公開する relay の `wss://` URL                                                        |
-| `REGISTRATION`                | `invite`（既定）、`open`、`closed` のいずれか                                               |
+| 環境変数                      | 設定                                                                                               |
+| ----------------------------- | -------------------------------------------------------------------------------------------------- |
+| `RIME_DATA_DIR`               | データディレクトリ。既定は `rime-data`                                                             |
+| `RIME_MASTER_KEY_FILE`        | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする                         |
+| `RIME_PUBLIC_ORIGIN`          | 端末の署名と VAPID の `sub` に使う公開 HTTPS origin。プロキシは request-target を変更しない        |
+| `RIME_KIT_ORIGIN`             | 復旧キットの cross-origin API リクエストを許可する場合の origin                                    |
+| `RIME_APP_ORIGIN`             | アプリを API と別の origin で配信する場合の、アプリの origin。未指定ならアプリは API と同じ origin |
+| `RIME_VAPID_PRIVATE_KEY_FILE` | P-256 秘密鍵の生 32 バイトを保持する、モードが `0600` の通常ファイル                               |
+| `RIME_VAPID_PUBLIC_KEY`       | 非圧縮 P-256 公開鍵のパディングなし base64url。起動時に秘密鍵との一致を検査する                    |
+| `RIME_RELAY_URL`              | 端末に公開する relay の `wss://` URL                                                               |
+| `REGISTRATION`                | `invite`（既定）、`open`、`closed` のいずれか                                                      |
 
 上表の設定がすべて未指定なら `/healthz` と `/relay`（`/relay/` も同じ）を提供する。いずれかを指定すると API も有効になり、主鍵・公開 HTTPS origin・VAPID の秘密鍵ファイルと公開鍵・relay URL が必要になる。API を有効にした場合は次の設定も利用できる。
 
@@ -24,6 +25,29 @@
 | `RIME_RELAY_PUBLIC`                 | 公開 Relay（`wss://`、443）への接続。既定は `1`（許可）。`0` で `RIME_RELAY_ALLOW` の宛先だけにする。詳細は [Relay](relay.md)      |
 | `RIME_JOB_PROTOCOL`                 | `shared`（既定、API 2）または明示 `legacy`（API 1）。サーバーとデータを開く管理コマンドは同じモードを使う                          |
 | `RIME_JOB_APPROVAL_TIMEOUT_SECONDS` | `shared` で最初の承認待ちを確定してからの秒数。120〜3600 の整数で、既定は 300。確定済みの締め切りは設定変更後も維持する            |
+
+### アプリ・API・キットの origin を分ける
+
+既定ではアプリと API を同じ origin で配信し、キットのページだけを別の origin に置く。アプリのファイルを rime-server とは別の
+静的ホストに置くと、サーバを取られてもアプリとキットのページは書き換えられない。その場合は三つの名前を決め、ビルドとサーバの
+両方に渡す。
+
+| 名前   | 例                        | ビルド（アプリとキットの両方） | サーバ               |
+| ------ | ------------------------- | ------------------------------ | -------------------- |
+| アプリ | `https://app.example.com` | `PUBLIC_RIME_WEB_ORIGIN`       | `RIME_APP_ORIGIN`    |
+| API    | `https://api.example.com` | `PUBLIC_RIME_API_ORIGIN`       | `RIME_PUBLIC_ORIGIN` |
+| キット | `https://kit.example.com` | `PUBLIC_RIME_KIT_ORIGIN`       | `RIME_KIT_ORIGIN`    |
+
+- **API の名前は、端末を一台でも登録したら変えられない。** 要求の署名、端末の保存、キットのファイルに刻まれるので、変えると
+  登録済みの端末は使えず、作ったキットも開けない。運用を始める前に、持ち続けられる名前を選ぶ。
+- 一つの origin で使ってきたサーバを分けるときは、いまの名前を API に残し、アプリに新しい名前を付ける。ブラウザの保存は
+  アプリの origin ごとなので、新しい名前のアプリには、端末を追加し直すかキットで復旧する。
+- `PUBLIC_RIME_API_ORIGIN` と `RIME_APP_ORIGIN` は対で使い、どちらも設定しなければ一つの origin のまま動く。ビルドだけを
+  分けると、サーバが許可しないのでアプリは API を呼べない。空の値や origin でない値では、ビルドもサーバの起動も失敗する。
+- `/v1` をブラウザの別の origin から呼べるのは、`RIME_APP_ORIGIN` と `RIME_KIT_ORIGIN` に完全に一致するページだけ。
+  ワイルドカード、サブドメインの一致、複数の値には対応しない。
+- ビルドは CSP の `connect-src` に API の origin を足す。静的ホストが CSP を HTTP ヘッダーでも付ける場合は、同じ値にする。
+- `RIME_RELAY_URL` は独立した設定で、rime-server が応える名前（例: `wss://api.example.com/relay`）を指定する。
 
 `rime-server vapid generate` は `RIME_VAPID_PRIVATE_KEY_FILE` のパスに新規ファイルを作り、`RIME_VAPID_PUBLIC_KEY` に設定する値を標準出力に返す。既存ファイルがある場合はエラーになる。
 

@@ -81,7 +81,8 @@ flowchart LR
 信頼の前提:
 
 - 端末: 利用者のもの。秘密を扱うページと Service Worker は専用のオリジンに置き、サードパーティのスクリプトを入れない
-  （CSP）。LP は別オリジン。
+  （CSP）。LP は別オリジン。API はページと同じオリジンか、ビルドで決めた別のオリジンに置く
+  （[server-storage.md](server-storage.md#アプリapiキットの-origin-を分ける)）。
 - サーバ: 正直に実行することを前提にするが、**単独では A・B で署名・復号できない**。サーバが嘘をついても端末は
   （a）自分で決めた内容にしか署名せず、（b）協調 ECDH の部分点を DLEQ で検証し、（c）再共有と保存確認の検査を自分で行う。
   サーバに対する TLS（オリジン）以外の認証はしない。
@@ -89,7 +90,7 @@ flowchart LR
 - **保証の前提と例外**（レビューの「致命的」の確認結果）: 正規の DKG・再共有から、サーバ単独で A・B の完全な鍵や端末の
   持ち分を得る経路はない。ただしこれは**端末に配られるコード（WebApp・Service Worker・rime-wasm）が信頼できる**ことが
   前提で、配布元が侵害されれば IndexedDB の秘密はすべて漏れる（配布元を API サーバと同じ管理にすれば、サーバの侵害が
-  そのまま及ぶ）。また既存 nsec の取り込みの間だけは端末に完全な A があり（`nsec-import.md` 2 章）、サーバは自分の持ち分と
+  そのまま及ぶ。アプリとキットのページを別の静的ホストに置き、API のオリジンを分ければ及ばない）。また既存 nsec の取り込みの間だけは端末に完全な A があり（`nsec-import.md` 2 章）、サーバは自分の持ち分と
   署名するイベントの ID（9.2 (a)）を見る。運用者と利用者に示す保証の説明には、この二つを例外として書く。
 
 ## 2. rime-core の公開 API
@@ -676,7 +677,8 @@ lint の対象外の形による生の IndexedDB への迂回は、製品コー�
   ```
 
   - 署名対象: タグ `rime/api/v1/request` のタグ付きハッシュ（`rime-core` と同じ、各部分に 4 バイトの長さ前置）に、
-    (1) **設定上の公開 origin**（`RIME_PUBLIC_ORIGIN`。`Host` ヘッダーは使わない）、(2) メソッド、(3) 送ったままの
+    (1) **設定上の公開 origin**（`RIME_PUBLIC_ORIGIN`。API の origin で、アプリのページの origin とは限らない。
+    `Host` ヘッダーは使わない）、(2) メソッド、(3) 送ったままの
     request-target、(4) 実際に送受信した本文バイトの SHA-256（再直列化しない）、(5) ts（8 バイト BE）、(6) nonce
     （16 バイト）、(7) 端末鍵（32 バイト）。
   - 正規化はしない。代わりに受け付ける形を狭くした: origin は小文字の `https://host[:port]`（既定ポートは書かない、
@@ -713,6 +715,11 @@ lint の対象外の形による生の IndexedDB への迂回は、製品コー�
   - NIP-98 にしなかったのは、端末鍵に Nostr のイベントを署名させないため（ドメイン分離）。セッショントークンは
     持たない（Service Worker が起きるたびに署名するだけで済む）。
 
+- **ブラウザの別オリジンからの要求（CORS）**: `/v1` は、設定したアプリの origin（`RIME_APP_ORIGIN`）とキットの origin
+  （`RIME_KIT_ORIGIN`）に完全に一致する `Origin` だけに許可を返す。Cookie は使わず、認証情報付きの要求も許可しない。
+- **API の origin とページの origin**: 署名・招待・照合コード・キットのファイル・端末の保存の見出しは API の origin
+  （`apiOrigin`、`Runtime.origin`）、画面を開く先・窓の相手の確認・通知の行き先はページの origin（`webOrigin`、
+  `location.origin`）を使う。API の origin はビルドの `PUBLIC_RIME_API_ORIGIN` だけで決まり、未設定ならページと同じ。
 - **サーバの認証**: TLS のオリジンだけ。端末はペアリング時の `PairingInvite.server` と同じオリジンにしか話さない。
 - **操作 ID と再送**（作成する操作の冪等性）: 新しい物を作る要求（`CreateAccountRequest`、`StartEnrollmentRequest`、
   `storage_challenge`）は端末が乱数で選んだ `op_id` を持つ。サーバは `(認証した鍵, op_id)` を一意のキーに、本文の

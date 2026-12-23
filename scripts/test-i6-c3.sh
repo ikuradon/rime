@@ -2,8 +2,8 @@
 set -euo pipefail
 
 base="${RIME_I6_C3_PORT_BASE:-4510}"
-if [[ ! "$base" =~ ^[1-9][0-9]{3,4}$ ]] || ((base < 1024 || base > 65533)); then
-  echo 'RIME_I6_C3_PORT_BASE must be an integer from 1024 to 65533' >&2
+if [[ ! "$base" =~ ^[1-9][0-9]{3,4}$ ]] || ((base < 1024 || base > 65531)); then
+  echo 'RIME_I6_C3_PORT_BASE must be an integer from 1024 to 65531' >&2
   exit 2
 fi
 export RIME_I6_C3_PORT_BASE="$base"
@@ -12,7 +12,7 @@ export PUBLIC_RIME_KIT_ORIGIN="http://127.0.0.1:$((base + 1))"
 export RIME_WEB_BUILD_DIR="$PWD/target/i6-c3/web"
 export RIME_KIT_BUILD_DIR="$PWD/target/i6-c3/kit"
 export CARGO_TARGET_DIR="$PWD/target"
-unset VITE_RIME_UI_HARNESS VITE_RIME_LEAVE_CONFIRM VITE_RIME_NOTIFICATION_PROBE
+unset PUBLIC_RIME_API_ORIGIN VITE_RIME_UI_HARNESS VITE_RIME_LEAVE_CONFIRM VITE_RIME_NOTIFICATION_PROBE
 unset RIME_JOB_PROTOCOL VITE_RIME_JOB_PROTOCOL VITE_RIME_L50_CUTOVER_CONFIRMED
 
 umask 077
@@ -36,6 +36,9 @@ build_products() {
   node apps/web/scripts/check-client-metadata-gate.mjs "$RIME_WEB_BUILD_DIR" "$RIME_KIT_BUILD_DIR"
 }
 build_products legacy "$RIME_WEB_BUILD_DIR-legacy" "$RIME_KIT_BUILD_DIR-legacy"
+# t528: the same product with the app, the API and the kit page on three origins.
+PUBLIC_RIME_API_ORIGIN="https://127.0.0.1:$((base + 3))" \
+  build_products default "$PWD/target/i6-c3/web-separate" "$PWD/target/i6-c3/kit-separate"
 build_products default "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"

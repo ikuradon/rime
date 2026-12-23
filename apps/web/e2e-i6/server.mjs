@@ -1,9 +1,9 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
-/* oxlint-disable import/max-dependencies -- Loopback server, TLS and durable observation share one fixture. */
+/* oxlint-disable import/max-dependencies, eslint/max-lines -- Loopback server, TLS and durable observation share one fixture. */
 import { execFileSync, spawn } from "node:child_process";
 import { createECDH, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer as httpsServer } from "node:https";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -17,6 +17,8 @@ const base = Number(process.env["RIME_I6_C3_PORT_BASE"]);
 export const webOrigin = `https://${host}:${base}`;
 export const kitOrigin = `http://${host}:${base + 1}`;
 export const relayUrl = `wss://${host}:${base}/relay`;
+/** Used only when the app, the API and the kit page each have an origin of their own (t528). */
+const separateApiOrigin = `https://${host}:${base + 3}`;
 const target = process.env["CARGO_TARGET_DIR"];
 const binary = join(target, "debug", "rime-server");
 
@@ -28,7 +30,7 @@ function stop(child) {
 }
 
 async function pointBuild(root, link, mode) {
-  const suffix = mode === "legacy" ? "-legacy" : "";
+  const suffix = mode === "legacy" || mode === "separate" ? `-${mode}` : "";
   await symlink(root + suffix, link + ".next");
   await rename(link + ".next", link);
 }
@@ -76,7 +78,9 @@ function pushAddress(port) {
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Fixture initialization and its cleanup own the same resources.
-export async function startServer(protocol) {
+export async function startServer(protocol, separate = false) {
+  const apiOrigin = separate ? separateApiOrigin : webOrigin;
+  const relay = `${apiOrigin.replace("https:", "wss:")}/relay`;
   const directory = await mkdtemp(join(target, "i6-c3", "case-"));
   const trusted = getCACertificates("default");
   const listeners = [];
@@ -114,7 +118,7 @@ export async function startServer(protocol) {
       webBuild = process.env["RIME_WEB_BUILD_DIR"],
       kitBuild = process.env["RIME_KIT_BUILD_DIR"],
     ) => Promise.all([pointBuild(webBuild, web, mode), pointBuild(kitBuild, kitRoot, mode)]);
-    await serveBuilds(protocol);
+    await serveBuilds(separate ? "separate" : protocol);
     const tls = process.env["RIME_C3_TLS"];
     const [cert, tlsKey] = await Promise.all([
       readFile(join(tls, "cert.pem")),
@@ -136,9 +140,10 @@ export async function startServer(protocol) {
       RIME_ADDR: `${host}:0`,
       RIME_MASTER_KEY_FILE: master,
       RIME_DATA_DIR: directory,
-      RIME_PUBLIC_ORIGIN: webOrigin,
+      RIME_PUBLIC_ORIGIN: apiOrigin,
       RIME_KIT_ORIGIN: kitOrigin,
-      RIME_RELAY_URL: relayUrl,
+      ...(separate && { RIME_APP_ORIGIN: webOrigin }),
+      RIME_RELAY_URL: relay,
       ...(protocol === "default" ? {} : { RIME_JOB_PROTOCOL: protocol }),
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: join(tls, "cert.der"),
       // Lets the server dial a loopback relay named by a nostrconnect:// URI.
@@ -159,33 +164,46 @@ export async function startServer(protocol) {
     let stopAfterClaim = false;
     let held = false;
     const refusals = [];
-    const proxy = keep(
-      serveRimeOrigin(
-        { listen: `${host}:${base + 2}`, upstream, root: web },
-        {
-          hold(method, path) {
-            if (!stopAfterClaim || method !== "POST" || !path.endsWith("/steps")) return false;
-            held = true;
-            return true;
-          },
-          response(method, path, status, { authorization = "" }) {
-            if (![401, 403].includes(status)) return;
-            const key = /key=([0-9a-f]{64}),/u.exec(authorization)?.[1];
-            refusals.push({ key, job: /^\/v1\/jobs\/([0-9a-f]{64})\//u.exec(path)?.[1] });
-          },
-        },
-      ),
-    );
-    await once(proxy, "listening");
+    const api = {
+      hold(method, path) {
+        if (!stopAfterClaim || method !== "POST" || !path.endsWith("/steps")) return false;
+        held = true;
+        return true;
+      },
+      response(method, path, status, { authorization = "" }) {
+        if (![401, 403].includes(status)) return;
+        const key = /key=([0-9a-f]{64}),/u.exec(authorization)?.[1];
+        refusals.push({ key, job: /^\/v1\/jobs\/([0-9a-f]{64})\//u.exec(path)?.[1] });
+      },
+    };
+    // With three origins the app's and the kit's hosts have files only: port 1 answers nothing, and a call that
+    // still goes to a page's own origin is recorded.
+    const strays = [];
+    const files = {
+      hold(method, path) {
+        strays.push(`${method} ${path}`);
+        return false;
+      },
+      response() {},
+    };
+    const serve = async (port, root, observe, to = upstream) => {
+      const server = keep(
+        serveRimeOrigin({ listen: `${host}:${port}`, upstream: to, root }, observe),
+      );
+      await once(server, "listening");
+    };
+    if (separate) {
+      const nothing = join(directory, "no-files");
+      await mkdir(nothing);
+      await serve(base + 4, nothing, api);
+      await listen(keep(tunnel({ cert, key: tlsKey }, base + 4, sockets)), base + 3);
+      await serve(base + 2, web, files, `${host}:1`);
+      await serve(base + 1, kitRoot, files, `${host}:1`);
+    } else {
+      await serve(base + 2, web, api);
+      await serve(base + 1, kitRoot);
+    }
     await listen(keep(tunnel({ cert, key: tlsKey }, base + 2, sockets)), base);
-    const kit = keep(
-      serveRimeOrigin({
-        listen: `${host}:${base + 1}`,
-        upstream,
-        root: kitRoot,
-      }),
-    );
-    await once(kit, "listening");
     db = new DatabaseSync(join(directory, "main.db"), { readOnly: true });
     const local = new DatabaseSync(join(directory, "local.db"), { readOnly: true });
     const latest = db.prepare(
@@ -205,6 +223,10 @@ export async function startServer(protocol) {
       await upstreamPort(child);
     };
     return {
+      apiOrigin,
+      relayUrl: relay,
+      /** API and Relay calls that reached the app's or the kit's own origin although the API has another one. */
+      strays: () => [...strays],
       close: async () => {
         local.close();
         await close();
