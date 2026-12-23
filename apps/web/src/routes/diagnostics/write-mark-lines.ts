@@ -95,13 +95,14 @@ function liveLines(marks: readonly WriteMark[], rows: readonly Diagnostic[], now
 
 /** The mark fields of a recorded row, for the list of rows. */
 export function markRowFields(row: Diagnostic): [string, string | undefined][] {
-  const { holder, holderId, clientId, label, since } = row;
+  const { holder, holderId, clientId, label, since, asleepMs } = row;
   return [
     ["holder", holder],
     ["holderId", holderId],
     ["clientId", clientId],
     ["label", label],
     ["since", since === undefined ? undefined : iso(since)],
+    ["asleepMs", asleepMs?.toString()],
   ];
 }
 
@@ -119,9 +120,15 @@ function outcomeLines(outcome: Diagnostic | undefined, queued: boolean): string[
   if (outcome === undefined)
     return queued ? ["  待っていた書き込みがその後どうなったかの記録はありません"] : [];
   const seconds = Math.round((outcome.durationMs ?? 0) / 1000);
-  return outcome.result === "ok"
-    ? [`  この停止を記録した書き込みは ${seconds} 秒待って始まりました`]
-    : [`  この停止を記録した書き込みは、始まらないまま ${seconds} 秒で中止されました`];
+  const asleep = Math.round((outcome.asleepMs ?? 0) / 1000);
+  return [
+    outcome.result === "ok"
+      ? `  この停止を記録した書き込みは ${seconds} 秒待って始まりました`
+      : `  この停止を記録した書き込みは、始まらないまま ${seconds} 秒で中止されました`,
+    ...(asleep === 0
+      ? []
+      : [`  うち ${asleep} 秒はスリープなどで動いていませんでした（保存の停止とは限りません）`]),
+  ];
 }
 
 function snapshotLines(snapshot: Diagnostic, rows: readonly Diagnostic[]): string[] {
@@ -148,10 +155,11 @@ function snapshotLines(snapshot: Diagnostic, rows: readonly Diagnostic[]): strin
   ];
 }
 
-/** How long a recorded stall lasted. Unless its write is known to have started, it has no end. */
+/** How long a recorded stall lasted. Unless its write is known to have started, or slept, it has no end. */
 function stallLength(snapshot: Diagnostic, rows: readonly Diagnostic[]): number {
   const outcome = outcomeOf(snapshot, rows);
-  return outcome?.result === "ok" ? (outcome.durationMs ?? 0) : Number.POSITIVE_INFINITY;
+  const { result, durationMs = 0, asleepMs = 0 } = outcome ?? {};
+  return result === "ok" || asleepMs > 0 ? durationMs - asleepMs : Number.POSITIVE_INFINITY;
 }
 
 /** The longer stall; of two as long, the one with a holder, then the newer. */

@@ -88,7 +88,7 @@ export interface NewerVersionOptions {
   ask: () => Promise<void>;
   /** The sync rules of the server differ from this version's: nothing can be signed or written here. */
   stopped: () => boolean;
-  /** A decision, a kit or an enrolment is under way: the worker is not replaced under it, unless `stopped`. */
+  /** A decision or an enrolment is under way: the worker is not replaced under it, unless `stopped`. */
   underWay: () => boolean;
   /** The user would lose something with a load, or a request is about to open. */
   busy: () => boolean;

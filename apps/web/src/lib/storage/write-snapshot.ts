@@ -4,6 +4,7 @@
  * `attempt`. Nothing is recorded when no context runs to see the stall. Outside the sync-rules validation closure.
  */
 import type { Connection } from "./connection.ts";
+import type { DiagnosticFields } from "./diagnostic-fields.ts";
 import { WorkerDiagnostics } from "./diagnostics.ts";
 import { loadWriteMarks, sortWriteMarks, type WriteMark } from "./write-mark-records.ts";
 
@@ -25,8 +26,11 @@ function markFields(mark: WriteMark) {
   };
 }
 
-/** Called with how the write that saw the stall left the queue: started, or given up, and after how long. */
-export type Waited = (started: boolean, durationMs: number) => void;
+/**
+ * Called with how the write that saw the stall left the queue: started, or given up, after how long, and how much of
+ * that the context slept.
+ */
+export type Waited = (started: boolean, durationMs: number, asleepMs: number) => void;
 /** Records a stall. The returned function adds how long the write that saw it had waited, if it was recorded. */
 export type Stalled = () => Waited;
 
@@ -64,13 +68,11 @@ function snapshotRows(main: Connection, context: WriteMark["context"], instance:
 
   const waitedFor = async (
     recorded: Promise<string | null | undefined>,
-    started: boolean,
-    durationMs: number,
+    wait: Pick<DiagnosticFields, "result" | "durationMs" | "asleepMs">,
   ): Promise<void> => {
     const attempt = await recorded;
     if (typeof attempt !== "string") return;
-    const result = started ? "ok" : "failed";
-    diagnostics?.local("write-waited", { ...origin, attempt, result, durationMs });
+    diagnostics?.local("write-waited", { ...origin, attempt, ...wait });
     await persist();
   };
 
@@ -93,8 +95,10 @@ export function writeSnapshot(
       .finally(() => {
         busy = false;
       });
-    return (started, durationMs) => {
-      void waitedFor(recorded, started, durationMs).catch(() => {});
+    return (started, durationMs, asleepMs) => {
+      const result = started ? "ok" : "failed";
+      const wait = { result, durationMs, ...(asleepMs > 0 && { asleepMs }) } as const;
+      void waitedFor(recorded, wait).catch(() => {});
     };
   };
 }

@@ -37,6 +37,8 @@ function row(id = job, deadline = 2000, fence = 1): SharedApprovalRow {
   };
 }
 
+const urlOf = ({ job: id, deadline }: SharedApprovalRow) => confirmUrl(account, id, deadline);
+
 function sendHint(
   transport: EventTarget | undefined,
   { accountId = account, jobId = job, source = null as object | null, trusted = true } = {},
@@ -176,6 +178,35 @@ test("each job fence auto-navigates once while the home banner remains available
   await r.check();
   expect(r.navigate).toHaveBeenCalledTimes(2);
   stop();
+});
+
+test("t556: going home leaves the waiting requests in the line, and only a new one opens by itself", async () => {
+  const r = setup();
+  const [older, newer, late] = [row(), row("f".repeat(64), 2100), row("9".repeat(64), 2200)];
+  r.setRows([older, newer]);
+  const watcher = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(urlOf(newer));
+  r.location.pathname = "/";
+  r.location.search = "";
+  watcher.wentHome();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(r.navigate).toHaveBeenCalledOnce();
+  expect(r.banner.mock.lastCall?.[0]).toBe(2);
+  r.setRows([older, newer, late]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.navigate).toHaveBeenLastCalledWith(urlOf(late));
+  // A tap on the notice of the one left in the line still opens it.
+  r.location.pathname = "/";
+  watcher.wentHome();
+  r.doc.visibilityState = "hidden";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+  r.doc.visibilityState = "visible";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(RETURN_WAIT_MS);
+  expect(r.navigate).toHaveBeenLastCalledWith(urlOf(older), "return");
+  expect(r.navigate).toHaveBeenCalledTimes(3);
+  watcher.stop();
 });
 
 test("leaving a manually opened confirmation does not auto-navigate back to its fence", async () => {

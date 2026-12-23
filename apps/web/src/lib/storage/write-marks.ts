@@ -47,6 +47,43 @@ function holdLock(locks: LockManager, name: string): () => void {
 /** The timer of a stall fires this long after `WAITING_MS`, so that the write it is for counts as waiting. */
 const TIMER_SLACK_MS = 50;
 
+/** After that the clock is looked at this often, until the write starts or ends. */
+const LOOK_MS = 1000;
+/** A timer this late did not run because its context did not: a busy context is late by less. */
+const ASLEEP_MS = 5000;
+
+/**
+ * Calls `stalled` once the wait is long enough, and tells at its end how much of it the context slept (t556): timers do
+ * not run in a suspended context while the clock goes on, so a sleep shows as a late timer. A clock that was set forward
+ * looks the same.
+ */
+function watchWait(stalled: Stalled, asked: number): (started: boolean) => void {
+  let waited: ReturnType<Stalled> | undefined;
+  let asleep = 0;
+  let due = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const count = (): void => {
+    const late = Date.now() - due;
+    if (late >= ASLEEP_MS) asleep += late;
+  };
+  const next = (ms: number): void => {
+    due = Date.now() + ms;
+    timer = setTimeout(() => {
+      count();
+      waited ??= stalled();
+      next(LOOK_MS);
+    }, ms);
+  };
+  next(WAITING_MS + TIMER_SLACK_MS);
+  return (started) => {
+    clearTimeout(timer);
+    // What ends the write can run before the late timer.
+    count();
+    waited?.(started, Date.now() - asked, asleep);
+    waited = undefined;
+  };
+}
+
 /** Marks the readwrites given to it: `waiting` when asked for, `started` once they start. */
 function marker(locks: LockManager, context: MarkContext, instance: string, stalled: Stalled) {
   const version = buildId();
@@ -62,16 +99,8 @@ function marker(locks: LockManager, context: MarkContext, instance: string, stal
       return holdLock(locks, markName(named, number));
     };
     let release = mark("waiting", asked);
-    let waited: ReturnType<Stalled> | undefined;
-    const timer = setTimeout(() => {
-      waited = stalled();
-    }, WAITING_MS + TIMER_SLACK_MS);
     /** The write is no longer queued: it started, or it ended without having started. */
-    const over = (started: boolean): void => {
-      clearTimeout(timer);
-      waited?.(started, Date.now() - asked);
-      waited = undefined;
-    };
+    const over = watchWait(stalled, asked);
 
     const start = (): void => {
       transaction.removeEventListener("success", start, true);
