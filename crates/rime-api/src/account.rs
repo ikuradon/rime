@@ -189,7 +189,8 @@ pub struct DeviceList {
   )]
   pub current_kit_generation: Option<u64>,
   /// Every device, revoked ones included (their pairs are part of the list
-  /// of known shares).
+  /// of known shares). A recovery kit whose enrollments all closed before it
+  /// became active is left out: it has no pair and takes no kit slot.
   pub devices: Vec<DeviceInfo>,
 }
 

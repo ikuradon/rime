@@ -100,7 +100,7 @@ test("the kit page creates an invite without a popup and completes only after re
   );
   expect(mocks.verify).not.toHaveBeenCalled();
   await fireEvent.change(readBack, { target: { files: [file(fileBytes)] } });
-  expect(await screen.findByText(/公開した権限ログを確認しています/u)).toBeTruthy();
+  expect(await screen.findByText(/「端末」のページに戻ってください/u)).toBeTruthy();
   expect(screen.queryByText(/新しいキットを確認しました/u)).toBeNull();
   expect(mocks.verify).toHaveBeenCalledTimes(1);
   verified.resolve();

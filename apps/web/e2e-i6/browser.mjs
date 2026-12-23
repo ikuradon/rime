@@ -201,21 +201,27 @@ async function saveKit(page, path) {
   await status(page, "新しいキットを確認しました。");
 }
 
-export async function createKit(page, kit, path) {
+export async function createKit(page, kit, path, name = "Original kit") {
+  await offerKit(page, kit, name);
+  // The WebApp must publish the pairing offer before the kit reads it.
+  await button(kit, "ファイルの作成へ進む").click();
+  await saveKit(kit, path);
+}
+
+/** Up to the point where Rime accepted the kit page's code and waits for the file. */
+export async function offerKit(page, kit, name) {
   await kit.goto(kitOrigin);
   await button(kit, "最初のキットを作る・作り直す").click();
   const code = kit.getByRole("textbox", { name: "招待コード", exact: true });
   await expect(code).toBeVisible();
-  await button(page, "端末を追加する").click();
   const add = page.getByRole("dialog", { name: "端末を追加" });
+  // After giving up an attempt, the sheet is still open.
+  if (!(await add.isVisible())) await button(page, "端末を追加する").click();
   await add.getByLabel("招待コード", { exact: true }).fill(await code.inputValue());
-  await add.getByLabel("名前", { exact: true }).fill("Original kit");
+  await add.getByLabel("名前", { exact: true }).fill(name);
   await add.getByLabel("種類").selectOption("recovery_kit");
   await button(add, "追加する").click();
   await status(add, "キットのページでファイルを保存して読み戻してください。");
-  // The WebApp must publish the pairing offer before the kit reads it.
-  await button(kit, "ファイルの作成へ進む").click();
-  await saveKit(kit, path);
 }
 
 // The message about the kit follows its state in the list: it goes away while the kit is being revoked.

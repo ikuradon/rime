@@ -97,6 +97,16 @@ test("a lost storage connection leaves one local diagnostic row with the name an
   }
 });
 
+test("a kit that the server no longer lists ends the wait at once and releases the registration", async () => {
+  const { app, db, finish, job } = await waiting();
+  try {
+    await expect(app.settleKit(job, new AbortController().signal)).resolves.toBe("ended");
+    expect(finish).toHaveBeenCalledTimes(1);
+  } finally {
+    db.close();
+  }
+});
+
 test("other failures of the wait are rethrown without a storage-lost row", async () => {
   const { app, db, job } = await waiting([new DOMException("quota", "QuotaExceededError")]);
   try {

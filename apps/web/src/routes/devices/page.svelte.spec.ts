@@ -1,5 +1,5 @@
 // oxlint-disable eslint/max-lines -- The device route tests share the account, SAS and camera fixtures.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
@@ -14,7 +14,12 @@ const mocks = vi.hoisted(() => ({
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
   invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
-  addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
+  addDevice:
+    vi.fn<
+      (
+        ...args: unknown[]
+      ) => Promise<{ finish: () => Promise<void>; giveUp?: () => Promise<string> }>
+    >(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
   unreachable: false,
@@ -210,6 +215,34 @@ test("a kit's publication failure remains retryable without offering the kit aga
   expect(screen.queryByText(/キットのページで/u, { selector: '[role="status"]' })).toBeNull();
   expect(mocks.settle).toHaveBeenCalledTimes(2);
   expect(mocks.finish).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { name: "the kit became active first", outcome: () => Promise.resolve("active"), text: /このキットは有効で、取り消していません/u },
+  { name: "the answer is lost", outcome: () => Promise.reject(new Error("offline")), text: /やめられたか、確かめられませんでした/u },
+])("giving up a kit when $name keeps the attempt and says so", async ({ outcome, text }) => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [{ ...kit("active", 0), state: "enrolling" }],
+  };
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  const giveUp = vi.fn<() => Promise<string>>(outcome);
+  mocks.addDevice.mockResolvedValue({ finish: mocks.finish, giveUp });
+  render(Page);
+  await openAdd();
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "このキットをやめる" }));
+  const question = await screen.findByRole("alertdialog", { name: "このキットをやめますか？" });
+  expect(giveUp).not.toHaveBeenCalled();
+  await fireEvent.click(within(question).getByRole("button", { name: "このキットをやめる" }));
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(giveUp).toHaveBeenCalledTimes(1);
+  // Nothing is presented as ended: the attempt can still be continued or given up.
+  expect(screen.getByRole("button", { name: "このキットをやめる" })).toBeTruthy();
 });
 
 test("an activated kit appears as awaiting publication until its key is in a verified checkpoint", async () => {
