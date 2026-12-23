@@ -10,20 +10,24 @@ import { DecisionGuard } from "./decision-guard.svelte.ts";
 interface Holder {
   /** Readwrites of the main database that the holder made wait. */
   readonly probes: number;
+  /** Those that still wait: not ended by an `abort()`. */
+  readonly waiting: number;
   release(): void;
   restore(): void;
 }
 
 /**
  * Chromium's behaviour behind a frozen holder: a readwrite of the main database waits for the holder, but `abort()`
- * ends it at once (WebKit defers the abort until the holder releases). After `release()` a readwrite commits.
+ * ends it at once (WebKit defers the abort until the holder releases). After `release()` a readwrite commits. Those that
+ * waited commit too with `runsWaiting`; without it they are lost, as on a connection that serves nothing any more.
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- one stub of the database for the whole holder
-function chromiumHolder(): Holder {
+function chromiumHolder(runsWaiting: boolean): Holder {
   // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted database
   const original = FakeDatabase.prototype.transaction;
   let held = true;
   let probes = 0;
+  const waiting = new Set<() => void>();
   const request: object = new Proxy(
     {},
     {
@@ -43,7 +47,11 @@ function chromiumHolder(): Holder {
         for (const listener of listeners.get(type) ?? []) listener(new Event(type));
       });
     };
-    if (!held) fire("complete");
+    const commit = (): void => {
+      fire("complete");
+    };
+    if (held) waiting.add(commit);
+    else commit();
     return {
       mode,
       error: null,
@@ -52,6 +60,7 @@ function chromiumHolder(): Holder {
         listeners.set(type, [...(listeners.get(type) ?? []), listener]);
       },
       abort: () => {
+        waiting.delete(commit);
         fire("abort");
       },
     };
@@ -75,8 +84,13 @@ function chromiumHolder(): Holder {
     get probes() {
       return probes;
     },
+    get waiting() {
+      return waiting.size;
+    },
     release() {
       held = false;
+      if (runsWaiting) for (const commit of waiting) commit();
+      waiting.clear();
     },
     restore() {
       Object.defineProperty(FakeDatabase.prototype, "transaction", {
@@ -105,17 +119,20 @@ function page() {
   };
 }
 
-async function setup() {
+async function setup(runsWaiting = false) {
   // Open the database first (with the real timers): only the guard's probes meet the holder.
   const db = tab(freshFactory());
   await probeMainDatabase(db);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-  const holder = chromiumHolder();
+  const holder = chromiumHolder(runsWaiting);
   const diagnostics = { local: vi.fn<(event: string, details: object) => void>() };
   const reread = vi.fn<() => void>();
   const guard = new DecisionGuard(db, diagnostics, reread);
   const doc = page();
   const stop = guard.start(doc);
+  cleanups.push(stop, () => {
+    holder.restore();
+  });
   return { holder, diagnostics, reread, guard, doc, stop };
 }
 
@@ -136,18 +153,14 @@ async function pass(ms: number): Promise<void> {
   }
 }
 
-let cleanups: (() => void)[] = [];
+const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const clean of cleanups.splice(0)) clean();
-  cleanups = [];
   vi.useRealTimers();
 });
 
 test("B1 (t443 rework 2): a holder that outlasts 30 s and then releases still enables the decisions after a fresh read (Chromium abort)", async () => {
-  const { holder, diagnostics, reread, guard, stop } = await setup();
-  cleanups.push(stop, () => {
-    holder.restore();
-  });
+  const { holder, diagnostics, reread, guard } = await setup();
 
   await pass(2500);
   expect(guard.state).toBe("stalled");
@@ -174,11 +187,50 @@ test("B1 (t443 rework 2): a holder that outlasts 30 s and then releases still en
   ]);
 });
 
+// t544: the probe that waits when the holder releases ends the stall. The next one of the schedule may be 30 s away.
+test.each([
+  [1, 0],
+  [9, 1],
+  [17, 1],
+  [33, 1],
+  [65, 1],
+])(
+  "a holder that releases after %i s gives the decisions back at once",
+  async (seconds, rereads) => {
+    const { holder, reread, guard } = await setup(true);
+    await pass(seconds * 1000);
+    expect(holder.waiting).toBe(1);
+    expect(guard.blocked).toBe(true);
+    const { probes } = holder;
+    holder.release();
+    await pass(500);
+    guard.confirmed(guard.read());
+    expect(guard.state).toBe("ok");
+    expect(reread).toHaveBeenCalledTimes(rereads);
+    expect(holder.probes).toBe(probes);
+  },
+);
+
+test("a hidden page and a stopped guard leave no probe waiting", async () => {
+  const { holder, guard, doc, stop } = await setup(true);
+  await pass(9000);
+  expect(holder.waiting).toBe(1);
+  doc.set("hidden");
+  expect(holder.waiting).toBe(0);
+  await pass(60_000);
+  expect(holder.waiting).toBe(0);
+  doc.set("visible");
+  await pass(100);
+  expect(holder.waiting).toBe(1);
+  stop();
+  expect(holder.waiting).toBe(0);
+  await pass(60_000);
+  expect(holder.waiting).toBe(0);
+  expect(guard.blocked).toBe(true);
+});
+
 test("B1 (t443 rework 2): a read already in flight when the recovery probe commits does not enable the decisions", async () => {
-  const { holder, guard, stop } = await setup();
-  cleanups.push(stop, () => {
-    holder.restore();
-  });
+  const { holder, guard } = await setup();
   await pass(2500);
   expect(guard.state).toBe("stalled");
 
@@ -193,10 +245,7 @@ test("B1 (t443 rework 2): a read already in flight when the recovery probe commi
 });
 
 test("B1 (t443 rework 2): the backoff starts again from 2 s when the page becomes visible again", async () => {
-  const { holder, guard, doc, stop } = await setup();
-  cleanups.push(stop, () => {
-    holder.restore();
-  });
+  const { holder, guard, doc } = await setup();
   // Probes start at 0, 2, 6, 14, 30 and 60 s: the pause after that one is 30 s.
   await pass(63_000);
   const reached = holder.probes;
@@ -214,10 +263,7 @@ test("B1 (t443 rework 2): the backoff starts again from 2 s when the page become
 
 // t450 (t449 M13): a hide shorter than the running pause restarts the schedule too.
 test("B1 (t443 rework 2): a page hidden only for a moment probes at once and starts the backoff again from 2 s", async () => {
-  const { holder, guard, doc, stop } = await setup();
-  cleanups.push(stop, () => {
-    holder.restore();
-  });
+  const { holder, guard, doc } = await setup();
   // The probe of 60 s has timed out; the pause before the next one runs until 90 s.
   await pass(63_000);
   const reached = holder.probes;
@@ -234,9 +280,6 @@ test("B1 (t443 rework 2): a page hidden only for a moment probes at once and sta
 
 test("B1 (t443 rework 2): no probe starts after the stop", async () => {
   const { holder, guard, stop } = await setup();
-  cleanups.push(() => {
-    holder.restore();
-  });
   await pass(2500);
   stop();
   const reached = holder.probes;

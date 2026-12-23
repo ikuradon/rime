@@ -87,9 +87,22 @@ async function waiting(failures: Error[] = [], list: DeviceList = roster) {
   return { account, app, db: real, finish, job, transport };
 }
 
+/** All tries of one step (t544): a loss that lasts. */
+const lasting = (lost: Error): Error[] => Array.from({ length: 7 }, () => lost);
+
+test("a storage connection lost for a moment does not end the wait", async () => {
+  const { app, db, finish, job } = await waiting([new DOMException("lost", "UnknownError")]);
+  try {
+    await expect(app.settleKit(job, new AbortController().signal)).resolves.toBe("ended");
+    expect(finish).toHaveBeenCalledTimes(1);
+  } finally {
+    db.close();
+  }
+});
+
 test("a lost storage connection ends the wait with the exception, not a result, and keeps the job", async () => {
   const lost = new DOMException("Connection to Indexed Database server lost.", "UnknownError");
-  const { app, db, finish, job } = await waiting([lost]);
+  const { app, db, finish, job } = await waiting(lasting(lost));
   const stop = new AbortController();
   try {
     await expect(app.settleKit(job, stop.signal)).rejects.toBe(lost);
@@ -106,7 +119,7 @@ test("a lost storage connection ends the wait with the exception, not a result, 
 
 test("a lost storage connection leaves one local diagnostic row with the name and a fixed code only", async () => {
   const secret = "platform-detail-that-must-not-be-kept";
-  const { app, db, job } = await waiting([new DOMException(secret, "UnknownError")]);
+  const { app, db, job } = await waiting(lasting(new DOMException(secret, "UnknownError")));
   try {
     await expect(app.settleKit(job, new AbortController().signal)).rejects.toMatchObject({
       name: "UnknownError",

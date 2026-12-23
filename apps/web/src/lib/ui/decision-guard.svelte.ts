@@ -14,18 +14,21 @@
  * - `ok`: decisions may be saved.
  *
  * A probe runs only while the page is visible (a hidden or freezing page starts no readwrite). After a timed-out probe
- * the guard never gives up while the page stays open: the next probe starts once the previous one has settled and a
- * pause has passed since it started, 2 s at first and doubling up to 30 s, so a holder that outlasts any fixed budget
- * still enables the decisions once it releases. The schedule starts again from 2 s when the page becomes visible
- * again. A stalled probe ends with its timeout (t544: the storage layer waits for no event of a transaction that never
- * answered, and closes the connection), so after a release the next probe of the schedule finds the database, not
- * the stalled one. A probe that fails outright is not a stall: the save itself then reports its failure.
+ * the guard never gives up while the page stays open: the next probe starts once a pause has passed since the previous
+ * one started, 2 s at first and doubling up to 30 s, so a holder that outlasts any fixed budget still enables the
+ * decisions once it releases. The schedule starts again from 2 s when the page becomes visible again.
+ *
+ * The timed-out probe waits on through that pause: it commits as soon as the holder releases, and that ends the stall
+ * at once. The next probe, a hidden page and the stop of the guard end it first. The storage layer then closes the
+ * connection with it (t544), so a connection that serves nothing any more is replaced with every probe, and there is
+ * never a second probe behind the first. A probe that fails outright is not a stall: the save itself then reports its
+ * failure.
  *
  * Diagnostics rows only mark the changes of state, never each probe: the first probe's result (and, if it timed out,
  * its own end with the same `attempt`), and the probe that ended the stall with the number of probes (`count`).
  *
- * Residual: a probe (or a decision's save) already queued when the page freezes cannot be withdrawn until the page
- * runs again.
+ * Residual: a decision's save (or a probe in its first 2 s) already queued when the page freezes cannot be withdrawn
+ * until the page runs again.
  */
 import {
   probeMainDatabase,
@@ -63,11 +66,17 @@ function visible(doc: Lifecycle, signal: AbortSignal): Promise<void> {
 
 /**
  * Settles after `ms`, or early when `doc` becomes visible again after it was hidden, or when `signal` aborts. Resolves
- * whether the page was hidden at some point meanwhile (the schedule then starts again).
+ * whether the page was hidden at some point meanwhile (the schedule then starts again); `onHidden` runs right then.
  */
-function pause(doc: Lifecycle, signal: AbortSignal, ms: number): Promise<boolean> {
+function pause(
+  doc: Lifecycle,
+  signal: AbortSignal,
+  ms: number,
+  onHidden: () => void,
+): Promise<boolean> {
   return new Promise((resolve) => {
     let hidden = doc.visibilityState !== "visible";
+    if (hidden) onHidden();
     const finish = (): void => {
       clearTimeout(timer);
       doc.removeEventListener("visibilitychange", changed);
@@ -75,8 +84,10 @@ function pause(doc: Lifecycle, signal: AbortSignal, ms: number): Promise<boolean
       resolve(hidden);
     };
     const changed = (): void => {
-      if (doc.visibilityState !== "visible") hidden = true;
-      else if (hidden) finish();
+      if (doc.visibilityState !== "visible") {
+        hidden = true;
+        onHidden();
+      } else if (hidden) finish();
     };
     const timer = setTimeout(finish, ms);
     doc.addEventListener("visibilitychange", changed);
@@ -134,8 +145,13 @@ export class DecisionGuard {
       if (await this.hidden(doc, signal)) wait = FIRST_PAUSE_MS;
       if (signal.aborted) return;
       const started = Date.now();
+      const until = new AbortController();
+      const withdraw = (): void => {
+        until.abort();
+      };
+      signal.addEventListener("abort", withdraw, { once: true });
       // oxlint-disable-next-line eslint/no-await-in-loop -- the next probe waits for this one
-      const probe = await probeMainDatabase(this.db);
+      const probe = await probeMainDatabase(this.db, until.signal);
       if (signal.aborted) return;
       if (probe.result !== "timeout") {
         this.answered(probe, probes);
@@ -143,13 +159,31 @@ export class DecisionGuard {
       }
       if (this.state === "pending") this.stalledBy(probe);
       this.state = "stalled";
-      // oxlint-disable-next-line eslint/no-await-in-loop -- never a second probe queued behind the first
-      await probe.settled;
-      if (signal.aborted) return;
       const rest = Math.max(0, wait - (Date.now() - started));
-      // oxlint-disable-next-line eslint/no-await-in-loop -- the backoff between probes
-      wait = (await pause(doc, signal, rest)) ? FIRST_PAUSE_MS : Math.min(wait * 2, MAX_PAUSE_MS);
+      const paused = pause(doc, signal, rest, withdraw);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the backoff between probes, while this one waits on
+      await Promise.race([paused, this.committed(probe)]);
+      withdraw();
+      // oxlint-disable-next-line eslint/no-await-in-loop -- never a second probe queued behind the first
+      const late = await probe.settled;
+      signal.removeEventListener("abort", withdraw);
+      if (signal.aborted) return;
+      if (late.result === "ok") {
+        this.answered(late, probes);
+        return;
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+      wait = (await paused) ? FIRST_PAUSE_MS : Math.min(wait * 2, MAX_PAUSE_MS);
     }
+  }
+
+  /** Settles once `probe` has committed, and never if it fails: the pause then goes on. */
+  private committed(probe: MainDbProbe): Promise<void> {
+    return new Promise((resolve) => {
+      void (async () => {
+        if ((await probe.settled).result === "ok") resolve();
+      })();
+    });
   }
 
   /** Wait until the page is visible; resolves whether it had to wait. */
@@ -160,7 +194,7 @@ export class DecisionGuard {
   }
 
   /** A probe committed (or failed outright): the first enables the decisions, a later one ends the stall. */
-  private answered(probe: MainDbProbe, probes: number): void {
+  private answered(probe: Pick<MainDbProbe, "result" | "durationMs">, probes: number): void {
     const row = {
       attempt: crypto.randomUUID(),
       op: "main-db-probe" as const,

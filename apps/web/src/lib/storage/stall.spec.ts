@@ -164,6 +164,17 @@ test("without the wrapper a stopped write settles too, but never while its outco
   expect(stall.aborts).toBe(1);
 });
 
+/** A step starts beside the others on `db`, and gives up once `stalled` of them have waited in all. */
+async function giveUpBeside(db: Connection, stalled: number, last = (): void => {}) {
+  const control = new AbortController();
+  const beside = putMeta(db, control.signal);
+  beside.catch(() => {});
+  await expect.poll(() => stall?.stalled).toBe(stalled);
+  last();
+  control.abort(new Error("gave up"));
+  await expect(beside).rejects.toThrow("gave up");
+}
+
 test("a write without a signal outlasts any number of steps beside it that give up", async () => {
   const db = tab(freshFactory());
   await rawDb(db);
@@ -171,17 +182,9 @@ test("a write without a signal outlasts any number of steps beside it that give 
   const patient = putMeta(db);
   patient.catch(() => {});
   // More of them than the tries of one step: each takes the connection away from the write.
-  for (let round = 1; round <= 10; round += 1) {
-    const control = new AbortController();
-    const beside = putMeta(db, control.signal);
-    beside.catch(() => {});
-    // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other: both wait on the same connection
-    await expect.poll(() => stall?.stalled).toBe(2 * round);
-    if (round === 10) stall.restore();
-    control.abort(new Error("gave up"));
-    // oxlint-disable-next-line eslint/no-await-in-loop -- as above
-    await expect(beside).rejects.toThrow("gave up");
-  }
+  // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other: both wait on the same connection
+  for (let round = 1; round < 10; round += 1) await giveUpBeside(db, 2 * round);
+  await giveUpBeside(db, 20, () => stall?.restore());
   await expect(patient).resolves.toBe("written");
 });
 
