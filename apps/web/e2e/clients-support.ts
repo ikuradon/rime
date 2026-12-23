@@ -112,7 +112,7 @@ const STAGE_CHANGED = "状態が変わりました。もう一度選んでくだ
 /**
  * シートの見出しの閉じるボタンを一度押し、押したボタンの名前を返す。名前は、ガードの有無で「閉じる」と「閉じる…」に
  * 替わる。先に名前を見てから押すと、間に替わったときに無いボタンを待ち続けるので、そのときあるほうを押し、どちら
- * だったかはクリックそのものから読む。押す途中に替わって、どのボタンも押せなかったら空。
+ * だったかはクリックそのものから読む。どのボタンも押せなかったら（押す途中に替わった）空。
  */
 async function pressClose(page: Page): Promise<string> {
   const press = await page.evaluateHandle(() => {
@@ -137,37 +137,23 @@ async function pressClose(page: Page): Promise<string> {
 }
 
 /**
- * 「閉じる…」を押した後: 確かめの窓は必ず出る（出なければ失敗）。窓の「閉じる」を押せたら true。窓を出している間に
- * ガードの段階が変わり、窓が消えて選び直しの一行が出たら false。一行は窓を出すときに消えるので、前の一行とは混ざらない。
- */
-async function confirmClose(page: Page): Promise<boolean> {
-  const changed = clientSheet(page).getByText(STAGE_CHANGED, { exact: true });
-  const leave = button(confirmWindow(page), "閉じる");
-  await expect(leave.or(changed)).toBeVisible();
-  if (await changed.isVisible()) return false;
-  try {
-    await leave.click({ timeout: 5000 });
-  } catch (error) {
-    if (await changed.isVisible()) return false;
-    throw error;
-  }
-  return true;
-}
-
-/**
- * 開いているシートを閉じる（ガードがあれば、確かめの窓の「閉じる」で閉じる。どの場合も操作は止めない）。途中でガードが
- * 外れる・段階が変わるときは、今の状態に合わせて押し直す。
+ * 開いているシートを閉じる（ガードがあれば、確かめの窓の「閉じる」で閉じる。どの場合も操作は止めない）。「閉じる…」を
+ * 押したら、確かめの窓が出て、押すまで残ることを求める。窓が出ない・段階が変わって窓が消えるときは失敗する（押し直さ
+ * ない）。押す前にガードが外れていたことは、ここでは分からない。自分でガードを外す試験は、「閉じる」に替わるのを
+ * 待ってから呼ぶ。
  */
 export async function closeClientSheet(page: Page): Promise<void> {
   const sheet = clientSheet(page);
   if (!(await sheet.isVisible())) return;
-  let closed = false;
-  while (!closed) {
-    // oxlint-disable-next-line no-await-in-loop -- 押した結果を見てから、押し直すかを決める
-    const pressed = await pressClose(page);
-    // oxlint-disable-next-line no-await-in-loop -- 同上
-    if (pressed === "閉じる…") closed = await confirmClose(page);
-    else closed = pressed === "閉じる";
+  const pressed = await pressClose(page);
+  expect(pressed, "押した閉じるボタン").toMatch(/^閉じる…?$/u);
+  if (pressed === "閉じる…") {
+    // 前の一行は窓を出すときに消えるので、ここで見えるのは、今の窓が消されたときの一行だけ。
+    const changed = sheet.getByText(STAGE_CHANGED, { exact: true });
+    const leave = button(confirmWindow(page), "閉じる");
+    await expect(leave.or(changed)).toBeVisible();
+    await expect(changed).toHaveCount(0);
+    await leave.click();
   }
   await expect(sheet).toBeHidden();
   await expect(page).not.toHaveURL(/[?&]sheet=/u);
