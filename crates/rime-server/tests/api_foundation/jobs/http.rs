@@ -48,7 +48,7 @@ impl Fixture {
     )
   }
 
-  async fn outcome_http(&self, id: Id) -> JobOutcome {
+  pub(super) async fn outcome_http(&self, id: Id) -> JobOutcome {
     ok(&self.job_http(&self.device, id, "outcome", vec![]).await)
   }
 

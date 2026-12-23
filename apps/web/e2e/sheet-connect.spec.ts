@@ -367,6 +367,9 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(
       sheet.getByText(/作った URI は 10 分だけ、一つのアプリに一回だけ使えます/u),
     ).toBeVisible();
+    await expect(
+      sheet.getByText(/すでにつながっているアプリでは、前の許可がこの範囲に替わります/u),
+    ).toBeVisible();
     const make = async (label: string) => {
       await sheet.getByRole("radio", { name: new RegExp(`^${label}`, "u") }).check();
       await sheet

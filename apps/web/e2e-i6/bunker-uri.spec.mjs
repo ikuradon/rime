@@ -7,7 +7,39 @@ import { button, register } from "./browser.mjs";
 import { jobAfter, makeBunkerUri, signsPostsAndAsksTheRest, stage, test } from "./flow.mjs";
 import { relayUrl, webOrigin } from "./server.mjs";
 
-test("with nothing chosen, a pasted URI signs posts and reactions only; the sheet shows the app and the way to disconnect it", async ({
+/** t540: the connected app uses a new URI, whose scope takes the place of the first one. */
+async function replacesTheScope({ server, device, page, status, client }) {
+  const answered = async (send) => {
+    const before = server.latest(client.key).job;
+    const id = await send();
+    await device.deliver(await jobAfter(server, client, before));
+    return id;
+  };
+  const asksForAPost = async () => {
+    await answered(() => client.askKind(1));
+    await expect
+      .poll(() => server.latest(client.key))
+      .toMatchObject({ state: "awaiting_approval", signed: 0 });
+  };
+  await stage("connect the same app again with a new URI for 「最小」", async () => {
+    await page.goto(`${webOrigin}/connect`);
+    const next = await makeBunkerUri(page, "最小");
+    await expect(status).toContainText("アプリの接続を待っています");
+    const second = await next.inputValue();
+    const request = await answered(() => client.connect(null, second));
+    await expect.poll(() => client.connected(request)).toBe(true);
+    await expect(status).toContainText("アプリがつながりました。");
+    await expect(status).toContainText("追加した自動署名: なし");
+  });
+  await stage("ask for a post that the first scope signed", asksForAPost);
+  await stage("the first URI again changes nothing", async () => {
+    const request = await answered(() => client.connect(null));
+    await expect.poll(() => client.connected(request)).toBe(true);
+    await asksForAPost();
+  });
+}
+
+test("with nothing chosen, a pasted URI signs posts and reactions only; the sheet shows the app and the way to disconnect it; a new URI replaces its scope", async ({
   world,
 }) => {
   const { server } = world;
@@ -52,6 +84,7 @@ test("with nothing chosen, a pasted URI signs posts and reactions only; the shee
     await stage("sign a post and a reaction with no tap, and ask for the rest", () =>
       signsPostsAndAsksTheRest(server, device, client, (kind) => client.askKind(kind)),
     );
+    await replacesTheScope({ server, device, page, status, client });
   } finally {
     client.close();
   }

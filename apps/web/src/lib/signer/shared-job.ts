@@ -23,7 +23,7 @@ import type { OnAsking, PushResult, SignerOptions } from "./index.ts";
 import { consistentClaim, hex32, isApiError } from "./jobs.ts";
 import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
 import { perform, type Answer, type Carry } from "./methods.ts";
-import { activeSession, confirmsSession } from "./reconnect.ts";
+import { activeSession, confirmsSession, startsConnection } from "./reconnect.ts";
 import { notify } from "./stage.ts";
 import { decodeSharedRequest, LogMoved, NoReply, verifiedRequest } from "./request.ts";
 import {
@@ -394,6 +394,7 @@ async function proposedDecision(
   const wait = outcome.approval;
   if (
     parsed.request.method === "connect" &&
+    !startsConnection(parsed.request, snapshot) &&
     (await activeSession(jobs, job, snapshot, options.signerKey, identity.client))
   ) {
     return { ...base, decision: { kind: "allow" } };
