@@ -52,7 +52,11 @@ export function isPermissions(x: unknown): x is Permissions {
   );
 }
 
-function isNarrowing(x: unknown, version: LogVersion): x is Narrowing {
+function isNarrowing(
+  x: unknown,
+  version: LogVersion,
+  allow?: { decryptAll: boolean },
+): x is Narrowing {
   if (!isRecord(x)) return false;
   switch (x["kind"]) {
     case "logout":
@@ -71,6 +75,9 @@ function isNarrowing(x: unknown, version: LogVersion): x is Narrowing {
         isRecord(scope) &&
         ((only(scope, "signKind") && kind(scope["signKind"])) ||
           (only(scope, "method peer") && isCryptoMethod(scope["method"]) && hex(scope["peer"])) ||
+          (allow?.decryptAll === true &&
+            only(scope, "decryptAll") &&
+            scope["decryptAll"] === true) ||
           (version === 3 && isScope(scope)))
       );
     }
@@ -79,11 +86,15 @@ function isNarrowing(x: unknown, version: LogVersion): x is Narrowing {
   }
 }
 
-function encodedPermissions(x: Record<string, unknown>, version: LogVersion): boolean {
+function encodedPermissions(
+  x: Record<string, unknown>,
+  version: LogVersion,
+  allow?: { decryptAll: boolean },
+): boolean {
   if (!only(x, "kind permissions permissionsV2")) return false;
   return version === 1
     ? isPermissions(x["permissions"]) && x["permissionsV2"] === undefined
-    : x["permissions"] === undefined && isPermissionsV2(x["permissionsV2"]);
+    : x["permissions"] === undefined && isPermissionsV2(x["permissionsV2"], allow);
 }
 
 function isWidening(x: unknown, version: LogVersion): x is Widening {
@@ -131,7 +142,7 @@ export function isDecision(x: unknown, version: LogVersion = 1): x is LogDecisio
         u64(x["expectedGeneration"]) &&
         isRecord(effect) &&
         (effect["kind"] === "unblock" || effect["kind"] === "reauthorize") &&
-        encodedPermissions(effect, version) &&
+        encodedPermissions(effect, version, { decryptAll: effect["kind"] === "reauthorize" }) &&
         only(x, "kind client operationId expectedGeneration effect clientMetadata signerKey") &&
         (version === 3 ? hex(x["signerKey"]) : x["signerKey"] === undefined) &&
         (x["clientMetadata"] === undefined ||
@@ -154,7 +165,7 @@ export function isDecision(x: unknown, version: LogVersion = 1): x is LogDecisio
       return (
         hex(x["client"]) &&
         hex(x["operationId"]) &&
-        isNarrowing(x["effect"], version) &&
+        isNarrowing(x["effect"], version, { decryptAll: true }) &&
         only(x, "kind client operationId effect")
       );
     default:

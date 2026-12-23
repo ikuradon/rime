@@ -7,9 +7,9 @@ import type {
   PolicyState,
   SignDetail,
 } from "../sync/shared-types.ts";
-import type { DecisionRecord } from "../sync/state.ts";
+import { connecting, type DecisionRecord } from "../sync/state.ts";
 import type { PermissionSnapshot, PermissionsV2 } from "../sync/types.ts";
-import { u64 } from "../sync/shared-wire.ts";
+import { isDecryption, u64 } from "../sync/shared-wire.ts";
 import { alwaysConfirm, scopedOrConditional, signRule } from "./sign-rules.ts";
 import {
   canonicalPermissionClaims,
@@ -171,10 +171,12 @@ export function sharedProposal(
     };
   }
   if (row?.connected !== true) return { kind: "deny", reason: "not_connected" };
-  const permissions = snapshot.permissionsV2?.(client);
+  // A new connection with its own scope is being made: what the old one allowed is asked again until that is settled.
+  const replacing = connecting(snapshot, client, context.now);
+  const permissions = replacing ? undefined : snapshot.permissionsV2?.(client);
   if (request.method === "sign_event") {
     const { kind } = request.event;
-    const scopes = context.policy?.scopes.get(client);
+    const scopes = replacing ? undefined : context.policy?.scopes.get(client);
     const knownRelays = [...(context.policy?.scopes.values() ?? [])].flatMap((entries) =>
       [...entries.values()].flatMap((scope) => ("relayUrl" in scope ? [scope.relayUrl] : [])),
     );
@@ -222,6 +224,8 @@ export function sharedProposal(
   if ("peer" in request)
     return {
       kind:
+        // DM reading covers every peer (each NIP-17 message comes from a new key), and decryption only.
+        (permissions?.decryptAll === true && isDecryption(request.method)) ||
         permissions?.crypto.some(
           ({ method, peer }) => method === request.method && peer === request.peer,
         ) === true

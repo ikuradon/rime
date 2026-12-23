@@ -7,7 +7,7 @@ import {
   nostrConnectClient,
 } from "../../../packages/crypto-interop/tools/nostrconnect-client.ts";
 import { button, register } from "./browser.mjs";
-import { jobAfter, stage, test } from "./flow.mjs";
+import { jobAfter, signsPostsAndAsksTheRest, stage, test } from "./flow.mjs";
 import { relayUrl, webOrigin } from "./server.mjs";
 
 async function paste(page, uri) {
@@ -32,7 +32,7 @@ test("a pasted nostrconnect:// code connects the client, which then gets a signa
 
   await stage("say why a code whose Relays cannot be used does not connect", async () => {
     const sheet = await paste(page, client.code(["wss://192.0.2.1", "ws://relay.example"]));
-    await sheet.getByRole("button", { name: /^つなぐ（最小/u }).click();
+    await sheet.getByRole("button", { name: /^つなぐ（基本/u }).click();
     await expect(
       sheet.getByText("Relay のどれも、このサーバーから使えません", { exact: false }),
     ).toBeVisible();
@@ -44,8 +44,7 @@ test("a pasted nostrconnect:// code connects the client, which then gets a signa
   const connecting = client.listen(uri);
   const signer = await stage("approve the code and answer the client", async () => {
     const sheet = await paste(page, uri);
-    const scope = sheet.getByRole("group", { name: "つなぐ範囲を選ぶ" });
-    await scope.getByRole("radio", { name: /^基本/u }).check();
+    // Nothing is chosen, and the code asks for `sign_event` with no kind: the preselected scope stays whole.
     await sheet.getByRole("button", { name: /^つなぐ（基本/u }).click();
     await expect(sheet.getByText("接続の応答を確認しました。", { exact: false })).toBeVisible();
     return connecting;
@@ -57,6 +56,9 @@ test("a pasted nostrconnect:// code connects the client, which then gets a signa
       await device.deliver(await jobAfter(server, client));
       expect(await signing).toBe(server.keys().find(({ purpose }) => purpose === "user").key);
     });
+    await stage("sign a post and a reaction with no tap, and ask for the rest", () =>
+      signsPostsAndAsksTheRest(server, device, client, (kind) => signer.askKind(kind)),
+    );
   } finally {
     await signer.close();
   }

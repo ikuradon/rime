@@ -52,8 +52,8 @@ export function kindLabel(kind: number): string {
 export const TEMPLATE_CARDS: Readonly<
   Record<PermissionTemplate, { label: string; recommended?: true }>
 > = {
-  minimal: { label: "最小", recommended: true },
-  basic: { label: "基本" },
+  minimal: { label: "最小" },
+  basic: { label: "基本", recommended: true },
   broad: { label: "広め" },
 };
 

@@ -113,7 +113,9 @@ async function buildCandidate(
     ...(rulesId === undefined ? {} : { rules_id: rulesId }),
   };
   const state =
-    api.protocol === 2 ? await reconcileForCheckpoint(row.state, new Jobs(api), now) : row.state;
+    api.protocol === 2
+      ? await reconcileForCheckpoint(row.state, new Jobs(api), now, rulesId)
+      : row.state;
   return sealCandidate(reader, row.epoch + 1, state, draft, checkpointVersion, grant);
 }
 

@@ -31,6 +31,10 @@ export function isCryptoMethod(value: unknown): value is CryptoMethod {
   return typeof value === "string" && cryptoMethods.has(value);
 }
 
+export function isDecryption(method: unknown): boolean {
+  return method === "nip04_decrypt" || method === "nip44_decrypt";
+}
+
 export function kind(x: unknown): x is number {
   return u64(x) && x <= 65535;
 }
@@ -40,10 +44,16 @@ export function only(record: Record<string, unknown>, keys: string): boolean {
   return Object.keys(record).every((key) => allowed.has(key));
 }
 
-export function isPermissionsV2(value: unknown): value is PermissionsV2 {
-  if (!isRecord(value) || !only(value, "signKinds legacyKindRanges crypto")) return false;
-  const { signKinds, legacyKindRanges, crypto } = value;
+/** `decryptAll` is refused unless the caller names it: only a reauthorization and a checkpoint may carry it. */
+export function isPermissionsV2(
+  value: unknown,
+  allow?: { decryptAll: boolean },
+): value is PermissionsV2 {
+  if (!isRecord(value) || !only(value, "signKinds legacyKindRanges crypto decryptAll"))
+    return false;
+  const { signKinds, legacyKindRanges, crypto, decryptAll } = value;
   return (
+    (decryptAll === undefined || (allow?.decryptAll === true && decryptAll === true)) &&
     Array.isArray(signKinds) &&
     signKinds.every((x: unknown, i) => kind(x) && (i === 0 || signKinds[i - 1] < x)) &&
     (legacyKindRanges === undefined ||

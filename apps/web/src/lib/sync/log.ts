@@ -23,6 +23,7 @@ import {
   narrowedSinceDecision,
   permissionsForShared,
   type recordTags,
+  waitingConnects,
   withoutSecret,
 } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
@@ -95,6 +96,19 @@ function pairingIn(row: LocalLog, by: { secret: string } | { jobId: string }): P
       : entry?.connected === true && entry.connectionSeq === request.originSeq
         ? "connected"
         : "ended",
+  };
+}
+
+function positions(
+  state: NonNullable<LocalLog["state"]>,
+): Pick<PermissionSnapshot, "lastNarrowing" | "connectionSeq" | "waitingConnects"> {
+  return {
+    lastNarrowing(client) {
+      const entry = state.clients.get(client);
+      return entry === undefined ? 0 : lastNarrowing(entry);
+    },
+    connectionSeq: (client) => state.clients.get(client)?.connectionSeq ?? 0,
+    waitingConnects: (client) => waitingConnects(state, client),
   };
 }
 
@@ -191,13 +205,7 @@ class DevicePermissionLog implements PermissionLog {
         },
         ...(shared === undefined ? {} : { shared }),
         ...membership(row),
-        lastNarrowing(client) {
-          const entry = state.clients.get(client);
-          return entry === undefined ? 0 : lastNarrowing(entry);
-        },
-        connectionSeq(client) {
-          return state.clients.get(client)?.connectionSeq ?? 0;
-        },
+        ...positions(state),
         successorOf: (after) => successorIn(row, after),
         currentRequest(client, requestId) {
           const request = currentRequest(state, { client, requestId });

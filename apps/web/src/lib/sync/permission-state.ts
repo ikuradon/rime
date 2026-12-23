@@ -43,11 +43,13 @@ function clientOf(state: State, key: string): ClientState {
   return entry;
 }
 
+/** `replaces`: a new connection takes the place of the old authority even when a later grant settled first. */
 export function applyEffect(
   state: State,
   key: string,
   effect: Narrowing | Widening | SessionApproval["effect"],
   seq: number,
+  replaces = false,
 ): void {
   const client = clientOf(state, key);
   client.narrowingSeq = lastNarrowing(client);
@@ -65,6 +67,7 @@ export function applyEffect(
     }
     client.narrowingSeq = Math.max(client.narrowingSeq, seq);
   }
+  const fresh = replaces && effect.kind === "connect" && seq > client.connectionSeq;
   const connect =
     effect.kind === "connect" || effect.kind === "reauthorize" || effect.kind === "unblock";
   if ((effect.kind === "block" || effect.kind === "unblock") && seq > (client.blockSeq ?? 0)) {
@@ -80,11 +83,33 @@ export function applyEffect(
   }
   if (
     seq > client.permissionSeq ||
+    fresh ||
     (effect.kind === "grant" && "permissionsV2" in effect && seq > client.connectionSeq)
   ) {
     client.permissionSeq = Math.max(seq, client.permissionSeq);
     applyPermissions(client, effect);
   }
+}
+
+/**
+ * A new connection that a later restriction overtook. The restriction stands, and the old authority does not
+ * outlive the scope chosen for the new connection: only what both of them allow is left.
+ */
+export function keepCommon(client: ClientState, chosen: PermissionsV2, seq: number): void {
+  if (!client.connected || seq <= client.connectionSeq) return;
+  const { signKinds, crypto, legacyKindRanges = [] } = permissionsForShared(client);
+  client.connectionSeq = seq;
+  client.permissionsV2 = {
+    signKinds: chosen.signKinds.filter(
+      (kind) =>
+        signKinds.includes(kind) ||
+        legacyKindRanges.some(({ from, to }) => from <= kind && kind <= to),
+    ),
+    crypto: chosen.crypto.filter(({ method, peer }) =>
+      crypto.some((item) => item.method === method && item.peer === peer),
+    ),
+  };
+  client.permissions = legacyProjection(client.permissionsV2);
 }
 
 export function legacyProjection(permissions: PermissionsV2): Permissions {
@@ -129,6 +154,10 @@ function removeScope(
         ({ method, peer }) => method !== scope.method || peer !== scope.peer,
       ),
     };
+  if ("decryptAll" in scope) {
+    const { decryptAll: _, ...rest } = current;
+    return rest;
+  }
   if (!("signKind" in scope)) return current;
   const { signKind } = scope;
   const ranges = current.legacyKindRanges?.flatMap(({ from, to }) => {

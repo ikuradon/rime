@@ -7,7 +7,12 @@ import { appDataKey, scopeKey } from "../sync/scope.ts";
 import type { PolicyScope, PolicyState } from "../sync/shared-types.ts";
 import type { PermissionSnapshot, PermissionsV2 } from "../sync/types.ts";
 import { displayFor, sharedProposal, validSelection } from "./shared-proposal.ts";
-import { expandTemplate, parsePermissionClaims, templates } from "./templates.ts";
+import {
+  canonicalPermissionClaims,
+  expandTemplate,
+  parsePermissionClaims,
+  templates,
+} from "./templates.ts";
 
 const user = "aa".repeat(32);
 const client = "cc".repeat(32);
@@ -138,15 +143,30 @@ test("perms intersects only declared well-formed known kinds and keeps crypto fo
   expect(parsePermissionClaims(claims)).toEqual({
     declared: true,
     signKinds: [1, 20],
+    anySign: false,
     crypto: ["nip44_encrypt"],
   });
   expect(expandTemplate("minimal", claims).signKinds).toEqual([]);
   expect(expandTemplate("basic", claims).signKinds).toEqual([1]);
   expect(expandTemplate("broad", claims).signKinds).toEqual([1, 20]);
   expect(expandTemplate("basic", "").signKinds).toEqual(templates.basic);
-  expect(expandTemplate("basic", "sign_event").signKinds).toEqual([]);
   expect(expandTemplate("basic", "a,".repeat(64) + "sign_event:1").signKinds).toEqual([]);
   expect(expandTemplate("basic", "sign_event:1," + "あ".repeat(683)).signKinds).toEqual([]);
+});
+
+test("t508: a bare sign_event names no kind, so the template stays whole; nothing else widens or adds DM reading", () => {
+  for (const raw of ["sign_event", " sign_event ,nip44_decrypt", "unknown,sign_event"]) {
+    expect(expandTemplate("basic", raw)).toEqual({ signKinds: templates.basic, crypto: [] });
+    expect(expandTemplate("minimal", raw)).toEqual({ signKinds: [], crypto: [] });
+    // What the approval keeps and shows expands to the same scope.
+    const kept = canonicalPermissionClaims(raw);
+    expect(kept).toContain("sign_event");
+    expect(expandTemplate("basic", String(kept)).signKinds).toEqual(templates.basic);
+  }
+  // A named kind still narrows, and what Rime does not know neither widens nor counts as unspecified.
+  expect(expandTemplate("basic", "sign_event,sign_event:7").signKinds).toEqual([7]);
+  for (const raw of ["unknown", "sign_event:9999", "nip44_decrypt", "decryptAll", ","])
+    expect(expandTemplate("basic", raw)).toEqual({ signKinds: [], crypto: [] });
 });
 
 test("62 displays each Relay or ALL_RELAYS and rejects invalid or missing destinations", () => {
@@ -350,6 +370,50 @@ test("DM and crypto grant only the exact app, method and self/other key", () => 
   ).toBe(true);
   for (const kind of [13, 10050, 1059])
     expect(displayFor(client, user, sign(kind), id).summary).toMatch(/DM|送信元/u);
+});
+
+test("t508: DM reading allows decryption for any peer of that app, and neither encryption nor a signature", () => {
+  const reads = { signKinds: [], crypto: [], decryptAll: true } satisfies PermissionsV2;
+  for (const from of [peer, user, "12".repeat(32)]) {
+    for (const method of ["nip44_decrypt", "nip04_decrypt"] as const) {
+      const request = { id, method, peer: from, ciphertext: "cipher" };
+      expect(evaluate(request, reads).kind).toBe("allow");
+      expect(evaluate(request).kind).toBe("ask");
+      expect(evaluate(request, reads, undefined, [], peer).kind).toBe("ask");
+    }
+    for (const method of ["nip44_encrypt", "nip04_encrypt"] as const)
+      expect(evaluate({ id, method, peer: from, plaintext: "text" }, reads).kind).toBe("ask");
+  }
+  for (const kind of [1, 13, 1059, 10050]) expect(evaluate(sign(kind), reads).kind).toBe("ask");
+});
+
+test("t508: a new connection that is not settled makes the app ask, for 48 hours by either clock", () => {
+  const before = {
+    signKinds: [1],
+    crypto: [{ method: "nip44_encrypt", peer }],
+    decryptAll: true,
+  } satisfies PermissionsV2;
+  const requests: Nip46Request[] = [
+    sign(1),
+    { id, method: "nip44_decrypt", peer, ciphertext: "cipher" },
+    { id, method: "nip44_encrypt", peer, plaintext: "text" },
+  ];
+  const limit = 48 * 3600;
+  const at = limit * 2;
+  const decided = (approvedAt: number[], app = client) => {
+    const waitingConnects = (key: string) => approvedAt.filter(() => key === app);
+    const state = { ...snapshot(before), waitingConnects };
+    const context = { now: at, userKey: user, relays: [] };
+    const kinds = requests.map((request) => sharedProposal(state, client, request, context).kind);
+    return [...new Set(kinds)];
+  };
+  expect(decided([])).toEqual(["allow"]);
+  expect(decided([at])).toEqual(["ask"]);
+  expect(decided([at], peer)).toEqual(["allow"]);
+  expect(decided([at - limit + 1])).toEqual(["ask"]);
+  expect(decided([at - limit])).toEqual(["allow"]);
+  // A record signed by a clock that ran far ahead does not hold the app either.
+  expect(decided([at + limit])).toEqual(["allow"]);
 });
 
 test("session control, unknown methods, and connect keep their policy order", () => {

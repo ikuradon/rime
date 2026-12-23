@@ -20,7 +20,7 @@ import type {
   ReviewedConnection,
   SharedOutbound,
 } from "../signer/outbound-results.ts";
-import { expandTemplate, type PermissionTemplate } from "../signer/templates.ts";
+import { defaultTemplate, expandTemplate, type PermissionTemplate } from "../signer/templates.ts";
 import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
 import { bunkerSettled, bunkerStatus, type BunkerStatus } from "./bunker-status.ts";
@@ -150,7 +150,7 @@ export class ConnectFlow {
   /** 作った bunker URI。シートを閉じると消す（4.2: 閉じると、この URI はもう表示しない）。 */
   bunker = $state("");
   /** 次に作る URI で許す範囲（版 2。作る前に選ぶ）。 */
-  bunkerTemplate = $state<PermissionTemplate>("minimal");
+  bunkerTemplate = $state<PermissionTemplate>(defaultTemplate);
   /** 出している URI と、それを作ったアカウント・範囲（版 2。4.5）。 */
   #issued = $state.raw<{ account: Account; secret: string; template: PermissionTemplate }>();
   /** 最後に読めた様子。まだ読めていなければ無い。 */
@@ -168,7 +168,7 @@ export class ConnectFlow {
   confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo }>();
   reviewed = $state<ReviewedConnection>();
   reviewUnavailable = $state(false);
-  template = $state<PermissionTemplate>("minimal");
+  template = $state<PermissionTemplate>(defaultTemplate);
 
   readonly shared = $derived(app.account !== undefined && connectEnv().shared(app.account));
   readonly outbound = $derived(
@@ -378,8 +378,8 @@ export class ConnectFlow {
   }
 
   #confirm(uri: string, info: NostrConnectInfo): void {
-    // 確認の対象が変わったら、テンプレートの選択も既定（最小）に戻す。
-    this.template = "minimal";
+    // 確認の対象が変わったら、テンプレートの選択も既定に戻す。
+    this.template = defaultTemplate;
     this.confirmed = { id: (this.#confirmations += 1), uri, info };
     this.reviewed = undefined;
     this.reviewUnavailable = false;
@@ -576,14 +576,14 @@ export class ConnectFlow {
   sheetClosed(): void {
     this.#bunkerRun += 1;
     this.#forgetBunker();
-    this.bunkerTemplate = "minimal";
+    this.bunkerTemplate = defaultTemplate;
     this.error = "";
     this.scanning = false;
     this.pasted = "";
     this.confirmed = undefined;
     this.reviewed = undefined;
     this.reviewUnavailable = false;
-    this.template = "minimal";
+    this.template = defaultTemplate;
   }
 
   /** 誤りの文だけを消す（今の画面と同じく、成功の文は次の確認・読み取りまで残す）。 */

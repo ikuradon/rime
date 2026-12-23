@@ -27,6 +27,8 @@ export interface PermissionsV2 {
   signKinds: number[];
   legacyKindRanges?: Permissions["kinds"];
   crypto: { method: CryptoMethod; peer: string }[];
+  /** DM の読み取り: どの相手とのやりとりも復号できる（暗号化と署名は含まない）。アプリの詳細の承認し直しだけが付ける。 */
+  decryptAll?: true;
 }
 
 type EncodedPermissions = { permissions: Permissions } | { permissionsV2: PermissionsV2 };
@@ -40,7 +42,11 @@ export type Narrowing =
   | { kind: "revoke" }
   | {
       kind: "revoke_scope";
-      scope: { signKind: number } | { method: CryptoMethod; peer: string } | PolicyScope;
+      scope:
+        | { signKind: number }
+        | { method: CryptoMethod; peer: string }
+        | { decryptAll: true }
+        | PolicyScope;
     };
 
 /** Correlates a settings approval with StartSessionRequest.op_id. */
@@ -105,7 +111,7 @@ export interface PermissionSnapshot {
   permissionsV2?(client: string): PermissionsV2 | undefined;
   readonly pending: ReadonlyMap<
     string,
-    { readonly originSeq: number; readonly record: LogDecision }
+    { readonly originSeq: number; readonly record: LogDecision; readonly version?: number }
   >;
   /** Unspent secrets of the legacy format (API 1), which carry no scope. API 2 refuses them. */
   readonly secrets: ReadonlySet<string>;
@@ -130,6 +136,8 @@ export interface PermissionSnapshot {
   lastNarrowing?(client: string): number;
   /** Position of the last connection, logout or block in the verified log. */
   connectionSeq?(client: string): number;
+  /** When each new connection of this app was approved that the log has not settled and that can still take effect. */
+  waitingConnects?(client: string): readonly number[];
   /**
    * The verified entry at `head.seq + 1`, only when this log verified it as the strict successor of `head`
    * (the same position and hash as its parent). A conditional append made after `head` can land nowhere else.

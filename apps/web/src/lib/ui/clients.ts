@@ -27,6 +27,8 @@ export {
   continueApproval,
   copySaved,
   discardUnverifiable,
+  refuseWhileConnecting,
+  requireRecordable,
   resumeApprovals,
   type ShownRow,
 } from "./client-approval.ts";

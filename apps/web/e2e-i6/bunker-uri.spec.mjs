@@ -4,10 +4,10 @@
 import { expect } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
 import { button, register } from "./browser.mjs";
-import { jobAfter, makeBunkerUri, stage, test } from "./flow.mjs";
+import { jobAfter, makeBunkerUri, signsPostsAndAsksTheRest, stage, test } from "./flow.mjs";
 import { relayUrl, webOrigin } from "./server.mjs";
 
-test("the open connect sheet shows the app that used the URI, its scope and the way to disconnect it", async ({
+test("with nothing chosen, a pasted URI signs posts and reactions only; the sheet shows the app and the way to disconnect it", async ({
   world,
 }) => {
   const { server } = world;
@@ -26,7 +26,7 @@ test("the open connect sheet shows the app that used the URI, its scope and the 
   const client = await c3Client(await uri.inputValue(), relayUrl);
   try {
     await client.ready;
-    const request = await client.connect();
+    const request = await client.connect(null);
     await stage("connect without an approval", async () => {
       await device.deliver(await jobAfter(server, client));
       await expect.poll(() => client.connected(request)).toBe(true);
@@ -36,9 +36,11 @@ test("the open connect sheet shows the app that used the URI, its scope and the 
     await stage("show the connected app and its scope in the sheet", async () => {
       await expect(status).toContainText("アプリがつながりました。");
       await expect(status).toContainText("自己申告");
-      // The app asked for kind 1 only, so the chosen scope is narrowed to it.
       await expect(
-        status.getByText("追加した自動署名: ノート（投稿）", { exact: true }),
+        status.getByText(
+          "追加した自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト ほか 1 種類",
+          { exact: true },
+        ),
       ).toBeVisible();
       await expect(uri).toHaveCount(0);
     });
@@ -47,6 +49,9 @@ test("the open connect sheet shows the app that used the URI, its scope and the 
       await expect(page).toHaveURL(new RegExp(`sheet=client&c=${client.key.slice(0, 16)}`, "u"));
       await expect(button(page, "切断")).toBeVisible();
     });
+    await stage("sign a post and a reaction with no tap, and ask for the rest", () =>
+      signsPostsAndAsksTheRest(server, device, client, (kind) => client.askKind(kind)),
+    );
   } finally {
     client.close();
   }
