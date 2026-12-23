@@ -48,10 +48,13 @@
   import { NO_META } from "../client-meta.ts";
   import { confirmView, templateCards } from "../confirm-view.ts";
   import { alwaysConfirmKinds, kindLabel } from "../kinds.ts";
+  import { takeOpened } from "../settle-form.ts";
+  import { keepPage } from "../sheet/auto-navigation.svelte.ts";
   import type { Account } from "../account-flow.ts";
   import Countdown from "./Countdown.svelte";
   import Icon from "./Icon.svelte";
-  import NextApproval, { takeOpened } from "./NextApproval.svelte";
+  import NextApproval from "./NextApproval.svelte";
+  import OtherApprovals from "./OtherApprovals.svelte";
   import Steps, { type Step } from "./Steps.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
@@ -104,7 +107,22 @@
     return () => clearInterval(timer);
   });
 
-  // 結果の画面から開いた依頼は、フォームを初めて出してから少しの間、判断のボタンを止める。
+  // 前面に戻っても、判断がまだで期限のある依頼と、判断を送っている依頼から、別の依頼へ移らない（t541）。読んでいた
+  // 画面が似た画面に入れ替わると、別の依頼を承認してしまう。読み直しに失敗している間（row が無い）も残る。
+  let lastDeadline: number | undefined;
+  $effect(() =>
+    keepPage(
+      () =>
+        phase === "waiting" &&
+        !unknown &&
+        (submitting ||
+          (row !== undefined && row.phase !== "ready") ||
+          lastDeadline === undefined ||
+          account.api.now() < lastDeadline),
+    ),
+  );
+
+  // 自分では押していないのに開いた依頼は、フォームを初めて出してから少しの間、判断のボタンを止める。
   const formReady = $derived(row?.phase === "ready");
   $effect(() => {
     if (!settling || !formReady) return;
@@ -222,6 +240,7 @@
         }
         now = account.api.now();
         row = current;
+        lastDeadline = current?.deadline ?? lastDeadline;
         if (current !== undefined) untrack(() => void learnArrival());
         // A late commit of a stalled save shows as submitted: the notice is answered.
         if (current !== undefined && current.phase !== "ready") saveStalled = false;
@@ -355,6 +374,9 @@
   }
 </script>
 
+{#if phase === "waiting"}
+  <OtherApprovals {job} />
+{/if}
 <h1>{view?.title ?? "要求の確認"}</h1>
 {#if phase === "completed" && result === "signature_expired"}
   <p class="warning" role="status">{requestExpiredNotice}</p>

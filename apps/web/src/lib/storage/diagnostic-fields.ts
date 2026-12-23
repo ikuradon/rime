@@ -13,6 +13,8 @@ const sources = [
   "worker",
   "banner",
   "automatic",
+  /** t541: Rime came to the front, no address came, and the page opened the announced request itself. */
+  "return",
 ] as const;
 const routes = ["home", "connect", "other"] as const;
 const notices = [

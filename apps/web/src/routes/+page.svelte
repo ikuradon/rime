@@ -42,6 +42,7 @@
     kinds: RIME_UI_HARNESS ? { kit: {}, connect: {}, harness: {} } : { kit: {}, connect: {} },
     guard: () => (sheets.sheet?.kind === "connect" ? connect.guard : (harnessGuard?.() ?? null)),
     available: (target) => (target.kind === "harness" ? "ok" : afterStartup(app.phase)),
+    working: () => connect.sending || connect.scanning || connect.bunker !== "",
   });
   // サーバーが依頼を受け取れないあいだは、通知の状態より先にそれを言う。
   const trouble = $derived(
