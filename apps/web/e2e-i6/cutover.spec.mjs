@@ -14,6 +14,23 @@ async function protocolRefusal(server, protocol) {
   expect(server.state()).toEqual(before);
 }
 
+/**
+ * t521: wakes the old worker at the moment the new one has installed, as a message or a push of any origin can. In
+ * Chromium the swap then stalls (measured: 15 of 16) unless the product finishes it.
+ */
+function wakeDuringSwap(page) {
+  return page.addInitScript(async () => {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    registration?.addEventListener("updatefound", () => {
+      const { active, installing } = registration;
+      installing.addEventListener("statechange", () => {
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- a service worker
+        if (installing.state === "installed") active?.postMessage("rime.cleanup-notifications");
+      });
+    });
+  });
+}
+
 test.describe("cutover", () => {
   test.use({ protocol: "legacy" });
 
@@ -65,6 +82,7 @@ async function migration({ world }) {
 
   await stage("update both profiles, keep A and B, and verify the existing client", async () => {
     await server.restart("default");
+    await Promise.all([wakeDuringSwap(first.page), wakeDuringSwap(second.page)]);
     await Promise.all([first.ready(owner.key, versions[0]), second.ready(paired.key, versions[1])]);
     await client.reconnect();
     const { request, job } = await requestSignature(server, client, "C3 migrated signature");

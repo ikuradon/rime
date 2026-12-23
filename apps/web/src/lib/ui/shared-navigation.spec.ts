@@ -10,7 +10,7 @@ import {
 import { confirmUrl } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 import { pageDocument, type SurfaceHead } from "./approval-diagnostics.ts";
-import { listenForSharedChanges, watchSharedApprovals } from "./shared-navigation.ts";
+import { listenForSharedChanges, wakeApproval, watchSharedApprovals } from "./shared-navigation.ts";
 
 const account = "a".repeat(64);
 const device = "b".repeat(64);
@@ -322,6 +322,28 @@ function throwOnPost(r: ReturnType<typeof setup>): void {
 function noChannel(): never {
   throw new Error("no channel");
 }
+
+test("t521: a tick waits for the worker that is taking over, and a decision does not", async () => {
+  const r = setup();
+  const next: { waiting: unknown } = { waiting: {} };
+  Object.assign(r.serviceWorker, {
+    getRegistration: () =>
+      Promise.resolve({ scope: `${origin}/`, active: r.controller, installing: null, ...next }),
+  });
+  const watcher = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.postMessage).not.toHaveBeenCalled();
+  await wakeApproval({ type: "approval.resume", account, job });
+  expect(r.postMessage).toHaveBeenCalledExactlyOnceWith({ type: "approval.resume", account, job });
+  next.waiting = null;
+  r.serviceWorker.dispatchEvent(new Event("controllerchange"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.postMessage).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: "approval.tick", account }),
+    expect.anything(),
+  );
+  watcher.stop();
+});
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- one watcher's R1d-2 rows across its foreground intervals
 test("R1d-2: discovery rows are written once per job fence and foreground, and the run query rides on wakes", async () => {

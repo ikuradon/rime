@@ -11,8 +11,13 @@
   import type { IconName } from "../icons.ts";
   import Icon from "./Icon.svelte";
 
-  // checking: 結果をサーバに尋ねている。
-  let { view, now, checking }: { view: HistoryView; now: number; checking: boolean } = $props();
+  // checking: 結果をサーバに尋ねている。incomplete: 確かめられない、またはまだ尋ねていない要求がある。
+  let {
+    view,
+    now,
+    checking,
+    incomplete,
+  }: { view: HistoryView; now: number; checking: boolean; incomplete: boolean } = $props();
 
   type Filter = "all" | "automatic" | "manual" | "denied";
   const FILTERS: readonly { id: Filter; text: string }[] = [
@@ -93,7 +98,7 @@
     {/each}
   </ul>
 {:else}
-  {#if checking}
+  {#if checking || incomplete}
     <!-- まだ無いとは言えない。 -->
   {:else if view.rows.length > 0}
     <p class="muted">この絞り込みに当てはまる記録はありません。</p>

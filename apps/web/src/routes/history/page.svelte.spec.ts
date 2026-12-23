@@ -82,6 +82,58 @@ test("requests that only the log's candidates record are listed once the server 
   expect(fixtures.asked).toHaveLength(53);
 });
 
+test("a request that could not be checked is never followed by a claim that there is no record", async () => {
+  const snapshot = shared();
+  snapshot.historyCandidates.set(id(1), job(1, "automatic", "ok", NOW - 60));
+  fixtures.shared = snapshot;
+  render(History);
+  expect(await screen.findByText(/結果を確かめられない要求が 1 件あります/u)).toBeTruthy();
+  expect(screen.queryByText("直近 24 時間の記録はありません")).toBeNull();
+});
+
+test("a waiting approval is listed before slower answers, and a return meanwhile starts no second batch", async () => {
+  const slow = Promise.withResolvers<unknown>();
+  const snapshot = shared();
+  snapshot.pendingApprovals.set("waiting", {
+    record: {
+      jobId: id(5),
+      client: id(6),
+      display: { method: "sign_event" },
+      approvalFence: 1,
+      validUntilMax: NOW + 3600,
+    },
+    createdAt: NOW - 10,
+  });
+  snapshot.historyCandidates.set(id(1), job(1, "automatic", "ok", NOW - 60));
+  fixtures.outcomes.set(id(5), {
+    job_id: id(5),
+    state: "awaiting_approval",
+    approval: { fence: 1, deadline: NOW + 60 },
+    session_applied: false,
+  });
+  fixtures.outcomes.set(id(1), slow.promise);
+  fixtures.shared = snapshot;
+  render(History);
+  expect(await screen.findByRole("list", { name: "承認待ち" })).toBeTruthy();
+  expect(screen.getByText("結果を確かめています…")).toBeTruthy();
+
+  document.dispatchEvent(new Event("visibilitychange"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise((done) => {
+    setTimeout(done, 20);
+  });
+  expect(fixtures.asked).toEqual([id(5), id(1)]);
+
+  // The return is not lost: one read follows once the batch has ended, and it asks only what can still change.
+  slow.resolve(completed(1));
+  expect(await screen.findByRole("list", { name: "きょう" })).toBeTruthy();
+  await vi.waitFor(() => {
+    expect(fixtures.asked).toEqual([id(5), id(1), id(5)]);
+  });
+  expect(fixtures.catchUpCalls).toBe(2);
+  expect(screen.getByRole("list", { name: "承認待ち" })).toBeTruthy();
+});
+
 test("the filter chips narrow the rows", async () => {
   fixtures.shared = shared([
     job(1, "automatic", "ok", NOW - 600),
