@@ -1044,6 +1044,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   test("t540: a connected app is refused the current URI once it has expired, and keeps its scope", async () => {
     const key = clientKey();
     await (await bunker(key, await bunkerUri("basic"))).close();
+    // The device confirms the session in the log just after it answers; the next record must come after that.
+    await expect.poll(() => grantsOf(key), { timeout: 15_000 }).toEqual([...templates.basic]);
     const secret = await expiringSecret();
     await delay(2500);
     expect(await rawRequest(key, { method: "connect", params: [signerKey, secret] })).toMatchObject(
