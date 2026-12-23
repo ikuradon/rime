@@ -1,5 +1,11 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines -- the shared job mixes a lease, ledger and one in-memory conversation
-import type { JobClaim, JobOutcome, Lease, UnsignedNostrEvent } from "@rime/api-types";
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-classes-per-file -- the shared job mixes a lease, ledger and one in-memory conversation
+import type {
+  JobClaim,
+  JobClaimRequest,
+  JobOutcome,
+  Lease,
+  UnsignedNostrEvent,
+} from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
 import { approvalKey, matchesSource, onceSeconds, sameIdentity } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
@@ -16,16 +22,18 @@ import {
 import type { OnAsking, PushResult, SignerOptions } from "./index.ts";
 import { consistentClaim, hex32, isApiError } from "./jobs.ts";
 import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
-import { perform, type Answer } from "./methods.ts";
+import { perform, type Answer, type Carry } from "./methods.ts";
 import { activeSession, confirmsSession } from "./reconnect.ts";
 import { notify } from "./stage.ts";
-import { decodeSharedRequest, NoReply, verifiedRequest } from "./request.ts";
+import { decodeSharedRequest, LogMoved, NoReply, verifiedRequest } from "./request.ts";
 import {
-  authorizeSharedEffect,
+  authorizeHead,
   bindSharedRequest,
   matchShortPermit,
   mayRepublish,
   sharedChoice,
+  sharedEffect,
+  type EffectDecision,
 } from "./shared-ledger.ts";
 import { signingParts, type SignerConversation } from "./wasm.ts";
 import {
@@ -43,6 +51,11 @@ import {
 } from "./shared-display.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { signRule } from "./sign-rules.ts";
+
+/** How often one step is tried against a log that moves. Each failure means that another record was added. */
+const LOG_ATTEMPTS = 8;
+/** How many times one run may call `claim`, the one that replaces a lease it found included. */
+const CLAIM_LIMIT = 3;
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -72,20 +85,42 @@ export async function handleSharedJob(
     );
     if (choice.kind === "waiting") return { kind: "ignored" };
   }
-  let lease: Lease | undefined;
+  const held: { lease?: Lease } = {};
+  let claims = 0;
+  const take = async (request: JobClaimRequest) => {
+    if (claims === CLAIM_LIMIT) throw new NoReply();
+    claims += 1;
+    const next = checkedClaim(await jobs.claim(id, request), id);
+    // Each claim after the first exists to leave the lease before it behind.
+    if (next.lease.lease_id === held.lease?.lease_id) throw new NoReply();
+    held.lease = next.lease;
+    return next;
+  };
+  const fresh = wait === undefined ? {} : { approval_fence: wait.fence };
   try {
-    let claim = await jobs.claim(id, wait === undefined ? {} : { approval_fence: wait.fence });
-    claim = checkedClaim(claim, id);
-    lease = claim.lease;
+    let claim = await take(fresh);
     notify(options, wait === undefined ? "claimed" : "resumed", id);
     // An existing lease could have consumed a nonce before the worker stopped.
-    if (outcome.lease_expires_at !== undefined) {
-      claim = checkedClaim(await jobs.claim(id, { restart: lease }), id);
-      lease = claim.lease;
+    if (outcome.lease_expires_at !== undefined) claim = await take({ restart: claim.lease });
+    if (jobs.api.now() >= claim.lease.expires_at) throw new NoReply();
+    /* oxlint-disable eslint/no-await-in-loop -- each claim replaces the one before it */
+    for (;;) {
+      try {
+        return await inbound(options, context, claim, outcome, asking);
+      } catch (error) {
+        if (!(error instanceof ClaimSpent)) throw error;
+        claim = await take(error.ended ? fresh : { restart: claim.lease }).catch(
+          (failure: unknown) => {
+            // The server ended the lease before it could be replaced.
+            if (error.ended || !isApiError(failure, "lease_lost")) throw failure;
+            return take(fresh);
+          },
+        );
+      }
     }
-    if (jobs.api.now() >= lease.expires_at) throw new NoReply();
-    return await inbound(options, context, claim, outcome, asking);
+    /* oxlint-enable eslint/no-await-in-loop */
   } catch (error) {
+    const { lease } = held;
     if (lease !== undefined && !isApiError(error, "job_closed")) await jobs.release(id, lease);
     if (
       error instanceof NoReply ||
@@ -121,6 +156,8 @@ interface Inbound {
   display: ApprovalDisplay;
   request?: Nip46Request;
   asking?: OnAsking;
+  /** What the server last authorized this lease for: the position of the log, and the refusal if it is one. */
+  authorized?: { seq: number; refusal: string | undefined };
 }
 
 function inbound(
@@ -156,17 +193,54 @@ function inbound(
       ...(asking === undefined ? {} : { asking }),
     };
     const binding = await bindSharedRequest(context.jobs, job.job_id, job.lease, decoded.binding);
-    if (binding.ownerJobId !== job.job_id)
-      return follow(input, binding.ownerJobId, binding.replayEventId);
-    return represent(input, decoded.legacyHash);
+    const decided = await fromNewestLog(input, (fresh) =>
+      binding.ownerJobId === job.job_id
+        ? represent(fresh, decoded.legacyHash)
+        : follow(fresh, binding.ownerJobId, binding.replayEventId),
+    );
+    if ("record" in decided) return execute(decided.input, decided.record);
+    return "source" in decided ? republish(input, decided.source, decided.eventId) : decided;
   });
+}
+
+/** A decision that is in the log and may be carried out. */
+interface Decided {
+  input: Inbound;
+  record: DecisionRecord;
+}
+
+/** An earlier answer that may be sent again. */
+interface Replay {
+  source: JobOutcome;
+  eventId: string;
+}
+
+/**
+ * Judges the request again, from nothing but the newer log, when another record came first. `judge` must not send a
+ * signature share, or an effect that the next judgement could replace with another outcome. `republish` may send the
+ * stored answer, because its only other outcome is to send nothing.
+ */
+async function fromNewestLog<T>(input: Inbound, judge: (fresh: Inbound) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each judgement reads the log the last one lost to
+      return await judge({ ...input });
+    } catch (error) {
+      if (!(error instanceof LogMoved) || attempt === LOG_ATTEMPTS || leaseEnded(input))
+        throw error;
+    }
+  }
+}
+
+function leaseEnded({ context: { jobs }, job }: Inbound): boolean {
+  return jobs.api.now() >= job.lease.expires_at;
 }
 
 async function follow(
   input: Inbound,
   owner: string,
   replay: string | undefined,
-): Promise<PushResult> {
+): Promise<PushResult | Replay> {
   if (replay === undefined) return { kind: "handled" };
   const {
     context: { jobs },
@@ -179,16 +253,10 @@ async function follow(
   const decision = snapshot.currentRequest(identity.client, identity.requestId)?.original;
   if (decision !== undefined && decision.requestHash !== identity.requestHash) throw new NoReply();
   if (!mayRepublish(outcome, replay, snapshot, decision, { version: 2 })) throw new NoReply();
-  return republish(input, snapshot, outcome, replay);
+  return { source: outcome, eventId: replay };
 }
 
-// oxlint-disable-next-line eslint/max-lines-per-function -- authorize the same bound response after recording its history candidate
-async function republish(
-  input: Inbound,
-  snapshot: PermissionSnapshot,
-  source: JobOutcome,
-  eventId: string,
-): Promise<PushResult> {
+async function republish(input: Inbound, source: JobOutcome, eventId: string): Promise<PushResult> {
   const {
     context: { jobs },
     options: { log },
@@ -196,8 +264,7 @@ async function republish(
     identity,
     display,
   } = input;
-  if (snapshot.memberVersion === undefined) throw new NoReply();
-  await appendApproval(log, snapshot, {
+  await appendCandidate(input, {
     kind: "job_history",
     jobId: job.job_id,
     executionFence: job.lease.fence,
@@ -208,40 +275,51 @@ async function republish(
     mode: "replay",
     result: source.state === "expired_with_response" ? "error" : "ok",
   });
-  const latest = await current(log);
-  if (
-    latest.memberVersion === undefined ||
-    !mayRepublish(
-      source,
-      eventId,
-      latest,
-      latest.currentRequest(identity.client, identity.requestId)?.original,
-      { version: 2 },
-    )
-  )
-    throw new NoReply();
-  await jobs.step(
-    job.job_id,
-    {
-      step: "authorize",
-      lease: job.lease,
-      sync_head: latest.head,
-      member_version: latest.memberVersion,
-    },
-    "authorized",
-  );
-  const reply = await jobs.step(
-    job.job_id,
-    { step: "republish", lease: job.lease, response_event_id: eventId },
-    "republished",
-  );
+  const reply = await fromNewestLog(input, async () => {
+    const latest = await current(log);
+    const original = latest.currentRequest(identity.client, identity.requestId)?.original;
+    // Refused now: nothing more is authorized, and the caller releases the lease.
+    if (!mayRepublish(source, eventId, latest, original, { version: 2 })) throw new NoReply();
+    return atHead(log, latest, async () => {
+      await authorizeHead(jobs, job.job_id, job.lease, latest);
+      return jobs.step(
+        job.job_id,
+        { step: "republish", lease: job.lease, response_event_id: eventId },
+        "republished",
+      );
+    });
+  });
   if (reply.event_id !== eventId) throw new NoReply();
   notify(input.options, "completed", job.job_id);
   return { kind: "republished", eventId };
 }
 
+/** A candidate gives no permission, so it may follow any record. The authorization after it reads that log. */
+function appendCandidate(input: Inbound, record: ApprovalRecord): Promise<boolean> {
+  const { log } = input.options;
+  return fromNewestLog(input, async () => appendApproval(log, await current(log), record));
+}
+
+/** The server refuses a step with `conflict` for several reasons. Only a newer log is a reason to judge again. */
+async function atHead<T>(
+  log: PermissionLog,
+  { head }: PermissionSnapshot,
+  step: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (isApiError(error, "conflict") && (await current(log)).head.seq !== head.seq)
+      throw new LogMoved();
+    throw error;
+  }
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- keep the order of the checks before a decision visible
-async function represent(input: Inbound, legacyHash: string, attempts = 4): Promise<PushResult> {
+async function represent(
+  input: Inbound,
+  legacyHash: string,
+): Promise<PushResult | Decided | Replay> {
   const {
     options: { log },
     context: { jobs },
@@ -252,31 +330,25 @@ async function represent(input: Inbound, legacyHash: string, attempts = 4): Prom
   const prior = snapshot.currentRequest(identity.client, identity.requestId);
   if (prior !== undefined) {
     if (prior.original.jobId === job.job_id && prior.original.requestHash === identity.requestHash)
-      return execute(approvedDisplay(input, snapshot, prior.original), prior.original);
+      return { input: approvedDisplay(input, snapshot, prior.original), record: prior.original };
     if (prior.original.requestHash !== legacyHash || prior.narrowed) throw new NoReply();
     const outcome = await jobs.outcome(prior.currentJobId);
     if (outcome.state !== "completed" || !hex32(outcome.response_event_id)) throw new NoReply();
     if (!mayRepublish(outcome, outcome.response_event_id, snapshot, prior.original, { version: 2 }))
       throw new NoReply();
-    return republish(input, snapshot, outcome, outcome.response_event_id);
+    return { source: outcome, eventId: outcome.response_event_id };
   }
 
   const proposed = await proposedDecision(input, snapshot);
   if (proposed === "ask") return defer(input, snapshot);
-  if (proposed.consumeSecret !== undefined) {
-    // One append at this exact head uses the secret. A client waits only seconds for its answer, so a lost
-    // race is decided again at once from the newer log instead of at the next delivery.
-    const used = await log.appendDecision(snapshot, proposed);
-    if (used.result === "appended") return execute(input, proposed);
-    if (attempts === 0) throw new NoReply();
-    return represent(input, legacyHash, attempts - 1);
-  }
-  const latest = await current(log);
-  const moved = latest.head.seq !== snapshot.head.seq;
-  if (moved && proposed.approvalSource === undefined) throw new NoReply();
-  if (moved) {
+  // The append names the head that was judged, so a decision never enters a newer log than its own. A client waits
+  // only seconds for its answer: a lost race is judged again at once, not at the server's next delivery.
+  let judged = snapshot;
+  if (proposed.approvalSource !== undefined) {
+    // Carrying out a press can add its own record first. The press must still stand after it.
+    judged = await current(log);
     const selected = sharedChoice(
-      latest,
+      judged,
       identity,
       input.outcome,
       displayHash(input.display),
@@ -285,13 +357,20 @@ async function represent(input: Inbound, legacyHash: string, attempts = 4): Prom
     );
     if (
       selected.kind !== "ready" ||
-      selected.source.choiceSeq !== proposed.approvalSource?.choiceSeq
+      selected.source.choiceSeq !== proposed.approvalSource.choiceSeq
     )
-      throw new NoReply();
+      throw new LogMoved();
   }
-  const changed = await log.appendDecision(latest, proposed);
-  if (changed.result !== "appended") throw new NoReply();
-  return execute(input, proposed);
+  const changed = await log.appendDecision(judged, proposed);
+  if (changed.result === "appended") return { input, record: proposed };
+  // What took the secret or the request is in the newer log.
+  if (
+    changed.result === "behind" ||
+    changed.result === "tag_taken" ||
+    proposed.consumeSecret !== undefined
+  )
+    throw new LogMoved();
+  throw new NoReply();
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- keep the policy order visible
@@ -527,7 +606,7 @@ async function adopt(
       jobs.api.now(),
     );
     if (reevaluated.kind !== "ready" || reevaluated.source.choiceSeq !== source.choiceSeq)
-      throw new NoReply();
+      throw new LogMoved();
   }
   return {
     ...base,
@@ -629,42 +708,44 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   } = input;
   const reconnect = confirmsSession(input.request, record);
   const display = reconnect ? { appName: input.display.appName, method: "connect" } : input.display;
-  const auth = () => authorizeLatest(input, record);
-  const initial = await auth();
+  const initial = await authorizeLatest(input, record);
   notify(input.options, "signing", job.job_id);
-  let answer =
+  const answer =
     initial.kind === "deny" ? { error: initial.reason } : await performAuthorized(input, record);
-  let snapshot = await current(log);
-  let response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
+  const response = encryptedResponse(
+    context,
+    job,
+    identity.client,
+    identity.requestId,
+    answer,
+    key,
+  );
   notify(input.options, "signed", job.job_id);
-  const outcome = () =>
-    "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error";
-  const recordHistory = () =>
-    appendApproval(log, snapshot, {
-      kind: "job_history",
-      jobId: job.job_id,
-      executionFence: job.lease.fence,
-      responseEventId: wasm.eventId(response),
-      jobDeadline: job.deadline,
-      client: identity.client,
-      display:
-        "error" in answer && answer.error === "request_expired" && display.eventKind !== undefined
-          ? { ...display, summary: requestExpiredNotice }
-          : display,
-      mode: record.approvalSource === undefined ? "automatic" : "manual",
-      result: outcome(),
-    });
-  await recordHistory();
-  const latest = await auth();
-  if (latest.kind === "deny" && (!("error" in answer) || answer.error !== latest.reason)) {
-    answer = { error: latest.reason };
-    response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
-    snapshot = await current(log);
-    await recordHistory();
-    const confirmed = await auth();
-    if (confirmed.kind !== "deny" || confirmed.reason !== latest.reason) throw new NoReply();
-  }
-  const result = await completeResponse(context, job, identity.client, answer, share, response);
+  const outcome = "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error";
+  await appendCandidate(input, {
+    kind: "job_history",
+    jobId: job.job_id,
+    executionFence: job.lease.fence,
+    responseEventId: wasm.eventId(response),
+    jobDeadline: job.deadline,
+    client: identity.client,
+    display:
+      "error" in answer && answer.error === "request_expired" && display.eventKind !== undefined
+        ? { ...display, summary: requestExpiredNotice }
+        : display,
+    mode: record.approvalSource === undefined ? "automatic" : "manual",
+    result: outcome,
+  });
+  await authorizeLatest(input, record);
+  const result = await completeResponse(
+    context,
+    job,
+    identity.client,
+    answer,
+    share,
+    response,
+    (send) => carryOut(input, record, send),
+  );
   notify(input.options, "completed", job.job_id);
   if (record.effect?.kind === "connect" || record.effect?.kind === "grant")
     await finalize(log, context.jobs, job.job_id);
@@ -674,7 +755,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     display,
     automatic: record.approvalSource === undefined && !reconnect,
     pressed: record.approvalSource !== undefined,
-    result: outcome(),
+    result: outcome,
     ...("result" in answer && record.effect?.kind === "connect" && "permissionsV2" in record.effect
       ? { paired: record.effect.permissionsV2 }
       : {}),
@@ -689,9 +770,45 @@ function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Pro
     options: { relayCandidates },
   } = input;
   if (request === undefined) return { error: "invalid_request" };
-  return perform(context, job, request, [], relayCandidates ?? (() => []), (event) =>
+  const carry: Carry = (send) => carryOut(input, record, send);
+  return perform({ ...context, carry }, job, request, [], relayCandidates ?? (() => []), (event) =>
     beforeSign(input, record, event),
   );
+}
+
+/** Only a new claim, with new nonces and a new judgement, can go on. `ended`: the server closed the lease itself. */
+class ClaimSpent extends NoReply {
+  constructor(readonly ended: boolean) {
+    super();
+  }
+}
+
+/**
+ * The server carries out an effect only at the head it authorized. When another record came first, only the same
+ * outcome at the newer log sends the effect again. `send` repeats the same bytes, as after a lost reply, so a claim
+ * never gives a second signature share. A refusal before the server used its nonce keeps the lease. A later one ends
+ * it, and only a new claim goes on.
+ */
+async function carryOut<T>(
+  input: Inbound,
+  record: DecisionRecord,
+  send: () => Promise<T>,
+): Promise<T> {
+  /* oxlint-disable eslint/no-await-in-loop -- one authorization, then one attempt */
+  for (let attempt = 1; ; attempt += 1) {
+    const before = input.authorized?.seq;
+    try {
+      return await send();
+    } catch (error) {
+      if (!isApiError(error, "conflict") || attempt === LOG_ATTEMPTS || leaseEnded(input))
+        throw error;
+      await authorizeLatest(input, record).catch((failure: unknown) => {
+        throw isApiError(failure, "lease_lost") ? new ClaimSpent(true) : failure;
+      });
+      if (input.authorized?.seq === before) throw error;
+    }
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
 }
 
 async function beforeSign(
@@ -741,18 +858,53 @@ async function signatureTime(api: SignerOptions["api"]): Promise<number> {
   return api.hasServerTime() ? api.now() : Number.NaN;
 }
 
-async function authorizeLatest(
-  { options: { log, signerKey, userKey }, context: { jobs }, job, identity, request }: Inbound,
+/**
+ * Judges the decision at the newest log, and only then lets the server authorize it for that head. One lease has one
+ * outcome: an effect that was sent for the first one can still be on its way, even after its retry was answered, and
+ * the server would carry it out under any later authorization of that lease. A changed outcome writes nothing here. It
+ * needs a new claim, where the old effect meets a dead lease.
+ */
+function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<EffectDecision> {
+  const {
+    options: { log },
+    context: { jobs },
+    job,
+  } = input;
+  return fromNewestLog(input, async () => {
+    const snapshot = await current(log);
+    const decision = await judgeEffect(input, record, snapshot);
+    const refusal = decision.kind === "deny" ? decision.reason : undefined;
+    if (input.authorized !== undefined && input.authorized.refusal !== refusal)
+      throw new ClaimSpent(false);
+    await atHead(log, snapshot, () =>
+      authorizeHead(
+        jobs,
+        job.job_id,
+        job.lease,
+        snapshot,
+        decision.kind === "allow" ? decision.validBefore : undefined,
+      ),
+    );
+    input.authorized = { seq: snapshot.head.seq, refusal };
+    return decision;
+  });
+}
+
+/** Writes nothing, neither to the log nor to the server's job. */
+async function judgeEffect(
+  { options: { signerKey, userKey }, context: { jobs }, job, identity, request }: Inbound,
   record: DecisionRecord,
-) {
-  const snapshot = await current(log);
+  snapshot: PermissionSnapshot,
+): Promise<EffectDecision> {
   const sessionActive =
     !confirmsSession(request, record) ||
     (await activeSession(jobs, job, snapshot, signerKey, identity.client));
-  const authorization = await authorizeSharedEffect(jobs, identity, job.lease, snapshot, {
-    version: 2,
-    clientGeneration: job.client_generation,
-  });
+  const authorization = sharedEffect(
+    snapshot,
+    identity,
+    { version: 2, clientGeneration: job.client_generation },
+    jobs.api.now(),
+  );
   if (authorization.kind === "allow" && !sessionActive)
     return { kind: "deny", reason: "not_connected" } as const;
   if (authorization.kind === "deny" || request === undefined) return authorization;
@@ -782,5 +934,5 @@ export async function appendApproval(
   const reply = await log.appendApproval?.(snapshot, record);
   if (reply?.result === "appended") return true;
   if (reply?.result === "tag_taken") return false;
-  throw new NoReply();
+  throw reply?.result === "behind" ? new LogMoved() : new NoReply();
 }

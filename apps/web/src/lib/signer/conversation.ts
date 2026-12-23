@@ -2,7 +2,7 @@ import type { ClientSessionList, OutboundJob, UnsignedNostrEvent } from "@rime/a
 import type { DeviceShare } from "../account/wasm.ts";
 import { ApiFailure } from "../api/index.ts";
 import { isApiError } from "./jobs.ts";
-import { openShare, type Answer, type MethodContext } from "./methods.ts";
+import { once, openShare, type Answer, type Carry, type MethodContext } from "./methods.ts";
 import { NIP46_KIND, NoReply } from "./request.ts";
 import { fromWire, signingParts, type SignerWasm } from "./wasm.ts";
 
@@ -72,16 +72,18 @@ export async function completeResponse(
   answer: Answer,
   share: DeviceShare,
   response: UnsignedNostrEvent,
+  carry: Carry = once,
 ): Promise<{ kind: "completed"; eventId: string }> {
   const { api } = jobs;
   const session = "session" in answer ? answer.session : undefined;
+  const signed = {
+    lease: job.lease,
+    response,
+    ...signingParts(wasm, share, response, job.signer_commitment),
+    ...(session === undefined ? {} : { session }),
+  };
   try {
-    const reply = await jobs.complete(job.job_id, {
-      lease: job.lease,
-      response,
-      ...signingParts(wasm, share, response, job.signer_commitment),
-      ...(session === undefined ? {} : { session }),
-    });
+    const reply = await carry(() => jobs.complete(job.job_id, signed));
     if (reply.event_id !== wasm.eventId(response)) throw new ApiFailure("invalid_response");
     return { kind: "completed", eventId: reply.event_id };
   } catch (error) {

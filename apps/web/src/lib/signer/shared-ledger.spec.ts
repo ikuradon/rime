@@ -21,7 +21,7 @@ import {
 import type { LogDecision, PermissionSnapshot } from "../sync/types.ts";
 import { Jobs } from "./jobs.ts";
 import {
-  authorizeSharedEffect,
+  authorizeHead,
   bindSharedRequest,
   matchShortPermit,
   mayRepublish,
@@ -201,7 +201,7 @@ test("bindSharedRequest sends the lease and tags and returns the selected owner 
   expect(mock.request).toHaveBeenCalledOnce();
 });
 
-test("authorizeSharedEffect sends the verified head, member version and exclusive deadline", async () => {
+test("authorizeHead sends the verified head, member version and exclusive deadline", async () => {
   const state = setup();
   applyRecord(state, candidate, 4, 150, author, 3);
   const matched = await matchShortPermit(snapshot(state), jobs(complete), retryIdentity, 399);
@@ -224,10 +224,9 @@ test("authorizeSharedEffect sends the verified head, member version and exclusiv
     nextId,
   );
   vi.spyOn(mock.jobs.api, "now").mockReturnValue(399);
-  await expect(authorizeSharedEffect(mock.jobs, retry, lease, verified, v3)).resolves.toEqual({
-    kind: "allow",
-    validBefore: 400,
-  });
+  const decision = sharedEffect(verified, retry, v3, 399);
+  expect(decision).toEqual({ kind: "allow", validBefore: 400 });
+  await authorizeHead(mock.jobs, nextId, lease, verified, 400);
   expect(mock.request).toHaveBeenCalledOnce();
 });
 
