@@ -1,4 +1,4 @@
-import type { UserSignature } from "@rime/api-types";
+import type { JobOutcome, UserSignature } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import { SyncRulesMismatch } from "../api/error.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
@@ -181,6 +181,26 @@ async function earlierSignatures(jobs: Jobs, earlier: readonly string[]): Promis
   return signatures;
 }
 
+/** The server's answer for the job of an unfinished request. Undefined: it has none, or the job is not known here. */
+export async function outcomeOf(
+  jobs: Jobs,
+  snapshot: PermissionSnapshot,
+  record: DecisionRecord,
+  version: number | undefined,
+): Promise<JobOutcome | undefined> {
+  // A checkpoint drops requests after a day. Version 2 never moves a request to another job, so the record still names it.
+  const job =
+    matchingChain(snapshot, record)?.currentJobId ?? (version === 2 ? record.jobId : undefined);
+  if (job === undefined) return undefined;
+  try {
+    return await jobs.outcome(job);
+  } catch (error) {
+    // Private outbound jobs are only visible to the device that started them.
+    if (isApiError(error, "not_found")) return undefined;
+    throw error;
+  }
+}
+
 async function settleConnect(
   log: PermissionLog,
   jobs: Jobs,
@@ -188,15 +208,7 @@ async function settleConnect(
   record: DecisionRecord,
   version: number | undefined,
 ): Promise<boolean> {
-  // A checkpoint drops requests after a day. Version 2 never moves a request to another job, so the record still names it.
-  const job =
-    matchingChain(snapshot, record)?.currentJobId ?? (version === 2 ? record.jobId : undefined);
-  if (job === undefined) return false;
-  const outcome = await jobs.outcome(job).catch((error: unknown) => {
-    // Private outbound jobs are only visible to the device that started them.
-    if (isApiError(error, "not_found")) return;
-    throw error;
-  });
+  const outcome = await outcomeOf(jobs, snapshot, record, version);
   if (outcome === undefined || outcome.state === "open" || outcome.state === "awaiting_approval")
     return false;
   let confirmed = outcome.state === "completed" && outcome.session_applied;
@@ -268,11 +280,6 @@ export async function permissionsFor(
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw new ApiFailure("unavailable");
-}
-
-/** Settles the unfinished connections of an app as its next request does. The empty IDs match no request. */
-export async function settleConnections(log: PermissionLog, jobs: Jobs, client: string) {
-  await permissionsFor(log, jobs, 0, { client, requestId: "", requestHash: "", jobId: "" }, true);
 }
 
 export async function finalize(log: PermissionLog, jobs: Jobs, id: string): Promise<void> {

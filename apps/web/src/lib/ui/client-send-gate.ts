@@ -2,7 +2,7 @@
 import type { SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import { Jobs } from "../signer/jobs.ts";
-import { settleConnections } from "../signer/ledger.ts";
+import { settleConnections } from "../signer/settle-connections.ts";
 import { clientMarkStore } from "../storage/index.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { cancelMarkedApproval, continueApproval } from "./client-approval.ts";
