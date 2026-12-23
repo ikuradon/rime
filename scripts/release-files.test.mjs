@@ -100,6 +100,11 @@ void test("a new release holds the files of the last one, and the check sees eve
   const down = await run("bundle", "--first", kept, address, build);
   assert.equal(down.code, 1, "a host in trouble may have a release");
   wrong = "";
+  const used = join(root, "used");
+  write(used, { [newWasm]: "another release" });
+  const notNew = await run("bundle", "--first", used, address, build);
+  assert.equal(notNew.code, 1);
+  assert.match(notNew.output, /is not empty/u);
   const started = await run("bundle", "--first", kept, address, build);
   assert.equal(started.code, 0, started.output);
   publish();
