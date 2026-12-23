@@ -507,7 +507,7 @@
     {#if view.burst}
       <p class="warning">
         <span class="note-title">短時間に同じ種類の署名が続いています</span>
-        今回は「今後自動」を選べません。
+        1 分ほどでいつもの自動に戻ります。
       </p>
     {/if}
     {#if view.warning === "other"}
@@ -578,7 +578,11 @@
         <li>
           <span class="tx">
             <b>今回だけ</b>
-            <span>この 1 回だけ許可します。次に頼まれたら、また確認します。</span>
+            <span>
+              この 1 回だけ許可します。{view.burst
+                ? "続いている間は、また確認します。"
+                : "次に頼まれたら、また確認します。"}
+            </span>
           </span>
         </li>
         {#if alwaysOffered}
