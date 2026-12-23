@@ -18,9 +18,8 @@ import { installDialogShim } from "../../lib/ui/components/dialog-test-support.t
 import {
   ADD_PREPARING_UNCONFIRMED_NOTICE,
   ADD_PREPARING_WATCHDOG_MS,
-  KIT_PREPARING_GUARD,
-  KIT_WAITING_NOTICE,
 } from "../../lib/ui/device-sheets.ts";
+import { KIT_PREPARING_GUARD, KIT_WAITING_NOTICE } from "../../lib/ui/kit-sheet-texts.ts";
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 type Job = { finish: () => Promise<void>; completed: () => Promise<boolean> };

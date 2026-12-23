@@ -7,6 +7,7 @@ import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 
 const now = 2_000_000;
+type Offer = { finish: () => Promise<void>; giveUp?: () => Promise<string> };
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   settle: vi.fn<() => Promise<string>>(),
@@ -14,12 +15,7 @@ const mocks = vi.hoisted(() => ({
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
   invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
-  addDevice:
-    vi.fn<
-      (
-        ...args: unknown[]
-      ) => Promise<{ finish: () => Promise<void>; giveUp?: () => Promise<string> }>
-    >(),
+  addDevice: vi.fn<(...args: unknown[]) => Promise<Offer>>(),
   offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
   reason: null as "install" | "version" | null,
   unreachable: false,
@@ -218,8 +214,16 @@ test("a kit's publication failure remains retryable without offering the kit aga
 });
 
 test.each([
-  { name: "the kit became active first", outcome: () => Promise.resolve("active"), text: /このキットは有効で、取り消していません/u },
-  { name: "the answer is lost", outcome: () => Promise.reject(new Error("offline")), text: /やめられたか、確かめられませんでした/u },
+  {
+    name: "the kit became active first",
+    outcome: () => Promise.resolve("active"),
+    text: /このキットは有効で、取り消していません/u,
+  },
+  {
+    name: "the answer is lost",
+    outcome: () => Promise.reject(new Error("offline")),
+    text: /やめられたか、確かめられませんでした/u,
+  },
 ])("giving up a kit when $name keeps the attempt and says so", async ({ outcome, text }) => {
   mocks.list = {
     ...listWith(kit("active", 0)),

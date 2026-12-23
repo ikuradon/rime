@@ -7,6 +7,16 @@ import { stage, test } from "./flow.mjs";
 
 const MAKING = "復旧キットを作成中です。";
 
+async function giveUp(page) {
+  const add = page.getByRole("dialog", { name: "端末を追加" });
+  await button(add, "このキットをやめる").click();
+  const question = page.getByRole("alertdialog", { name: "このキットをやめますか？" });
+  await button(question, "このキットをやめる").click();
+  await expect(
+    add.getByRole("status").filter({ hasText: "このキットの作成をやめました。" }),
+  ).toBeVisible();
+}
+
 test("a kit whose page was lost is given up in Rime, and a new code makes an active kit at once", async ({
   world,
 }) => {
@@ -39,15 +49,7 @@ test("a kit whose page was lost is given up in Rime, and a new code makes an act
   });
 
   await stage("giving up ends that attempt only", async () => {
-    const add = page.getByRole("dialog", { name: "端末を追加" });
-    await button(add, "このキットをやめる").click();
-    await button(
-      page.getByRole("alertdialog", { name: "このキットをやめますか？" }),
-      "このキットをやめる",
-    ).click();
-    await expect(
-      add.getByRole("status").filter({ hasText: "このキットの作成をやめました。" }),
-    ).toBeVisible();
+    await giveUp(page);
     await expect(page.getByText("Lost kit")).toHaveCount(0);
     expect(states()).toMatchObject({ "Original kit": "active", "Lost kit": "enrolling" });
   });

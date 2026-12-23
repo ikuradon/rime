@@ -39,6 +39,9 @@
     DEVICE_SENDING_GUARD,
     deviceEnv,
     devicePrefix,
+    sasGuard,
+  } from "../../lib/ui/device-sheets.ts";
+  import {
     giveUpQuestion,
     KIT_ACTIVE_NOTICE,
     KIT_ENDED_NOTICE,
@@ -51,8 +54,7 @@
     KIT_ROW_NOTE,
     KIT_TOO_LATE_NOTICE,
     KIT_WAITING_NOTICE,
-    sasGuard,
-  } from "../../lib/ui/device-sheets.ts";
+  } from "../../lib/ui/kit-sheet-texts.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     countKits,

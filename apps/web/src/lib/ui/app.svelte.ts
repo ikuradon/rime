@@ -12,7 +12,7 @@ import { storageBlockedMessage } from "../account/recovery-runtime.ts";
 import { observeCurrentDevice } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
-import { kitUnfinished } from "./devices.ts";
+import { kitProgress } from "./devices.ts";
 import type { KitGiveUp } from "./kit-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
@@ -222,23 +222,14 @@ export class AppState {
         if (signal.aborted || this.account !== account) return "closed";
         const list = await this.refresh();
         if (signal.aborted || this.account !== account) return "closed";
-        const entry = list?.devices.find((device) => device.device_key === job.key);
-        const current = account.api.now();
-        // 登録が閉じたキットを、サーバは一覧に出さない。登録のロックを放し、すぐ新しいコードを追加できるようにする。
-        if (list !== undefined && (entry === undefined || kitUnfinished(entry))) {
+        const progress = kitProgress(list, job.key, account.api.now());
+        if (progress === "revoked") break;
+        if (progress === "ended") {
+          // 登録のロックを放し、すぐ新しいコードを追加できるようにする。
           await job.finish().catch(ignore);
           return "ended";
         }
-        if (
-          entry?.state === "revoked" ||
-          (entry?.revocation_at !== undefined && entry.revocation_at <= current)
-        )
-          break;
-        if (
-          entry?.kind === "recovery_kit" &&
-          (entry.state === "active" || entry.state === "revocation_pending") &&
-          (await this.refreshMembership())?.has(job.key) === true
-        ) {
+        if (progress === "member" && (await this.refreshMembership())?.has(job.key) === true) {
           await job.finish().catch(ignore);
           return "published";
         }

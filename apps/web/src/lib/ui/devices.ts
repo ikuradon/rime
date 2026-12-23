@@ -100,11 +100,26 @@ export function kitUnfinished(device: DeviceInfo): boolean {
   );
 }
 
+/**
+ * 登録と公開を待つキットの、今の一覧での様子。`ended` は、有効にならないまま登録が閉じた（サーバは一覧に出さない）。
+ * `member` は権限ログの公開だけを待つ。一覧を読めなければ `waiting`。
+ */
+export function kitProgress(
+  list: DeviceList | undefined,
+  key: string,
+  now: number,
+): "waiting" | "member" | "ended" | "revoked" {
+  if (list === undefined) return "waiting";
+  const entry = list.devices.find((device) => device.device_key === key);
+  if (entry === undefined || kitUnfinished(entry)) return "ended";
+  if (entry.state === "revoked" || (entry.revocation_at !== undefined && entry.revocation_at <= now))
+    return "revoked";
+  return entry.kind === "recovery_kit" && entry.state !== "enrolling" ? "member" : "waiting";
+}
+
 /** 作成中（登録が開いている）の復旧キットか。 */
 export function kitInProgress(device: DeviceInfo): boolean {
-  return (
-    device.kind === "recovery_kit" && device.state === "enrolling" && !kitUnfinished(device)
-  );
+  return device.kind === "recovery_kit" && device.state === "enrolling" && !kitUnfinished(device);
 }
 
 export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {
