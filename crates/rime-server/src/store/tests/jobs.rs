@@ -865,6 +865,85 @@ async fn a_push_names_the_connected_app_and_one_lane_for_all_other_senders() {
   }
 }
 
+#[tokio::test]
+async fn a_sender_that_is_not_connected_gets_its_pushes_one_request_at_a_time() {
+  const NEW: Id = [62; 32];
+  const KNOWN: Id = [63; 32];
+  let files = Files::new();
+  let store =
+    Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
+      .unwrap();
+  store
+    .run(|db| {
+      fixture(db);
+      db.main
+        .execute("INSERT INTO push_subscriptions VALUES (?1, 1)", [DEVICE])?;
+      db.main.execute(
+        "INSERT INTO sealed_records VALUES (?1, 'device-push', X'')",
+        [DEVICE],
+      )?;
+      db.main.execute(
+        "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, 'known', NULL, ?3, ?4)",
+        params![SIGNER, KNOWN, DEVICE, NOW],
+      )?;
+      // In the order in which they came. The IDs run the other way.
+      for (job, client, deadline) in [
+        (9_u8, CLIENT, 120),
+        (8, CLIENT, 120),
+        (7, CLIENT, 120),
+        (6, NEW, 120),
+        (5, KNOWN, 120),
+        (4, KNOWN, 120),
+        (3, NEW, 200),
+      ] {
+        db.main.execute(
+          "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at, shared)
+           VALUES (?1, ?2, ?3, ?4, X'', ?5, ?6, 1)",
+          params![[job; 32], TARGET, SIGNER, client, NOW + deadline, NOW],
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let take = async |offset: u64| {
+    let pushes = store.take_job_pushes(16, Arc::new(At(NOW + offset))).await;
+    let job = |(_, message): (Hex32, PushMessage)| match message {
+      PushMessage::Job { job_id, .. } => job_id.to_bytes()[0],
+      _ => panic!("unexpected push"),
+    };
+    pushes.unwrap().into_iter().map(job).collect::<Vec<u8>>()
+  };
+  let set = async |job: u8, state: &'static str| {
+    let set = "UPDATE jobs SET state = ?2, closed_at = iif(?2 = 'cancelled', ?3, NULL),
+       approval_deadline = iif(?2 = 'awaiting_approval', deadline, NULL) WHERE id = ?1";
+    store
+      .run(move |db| Ok(db.main.execute(set, params![[job; 32], state, NOW])?))
+      .await
+      .unwrap()
+  };
+  // The connected app gets both at once, every other sender only its oldest.
+  assert_eq!(take(0).await, [4, 5, 6, 9]);
+  assert_eq!(take(1).await, [0; 0]);
+  // When one ends or waits for the user, the next goes out, and the one after that still waits.
+  set(6, "cancelled").await;
+  assert_eq!(take(2).await, [3]);
+  set(9, "awaiting_approval").await;
+  assert_eq!(take(3).await, [8]);
+  // An unanswered one is pushed again after 15 seconds and holds the next no longer than it lives.
+  assert_eq!(take(18).await, [4, 5, 3, 8]);
+  store
+    .run(|db| {
+      Ok(db.main.execute(
+        "UPDATE jobs SET deadline = ?1 WHERE id = ?2",
+        params![NOW + 20, [8_u8; 32]],
+      )?)
+    })
+    .await
+    .unwrap();
+  assert_eq!(take(20).await, [7]);
+}
+
 fn claim_with_nonce(db: &mut Database) -> Result<JobAccess, JobError> {
   db.commit_claim_once(|db| {
     let pairs = ClaimPairs {
