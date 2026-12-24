@@ -34,8 +34,8 @@ interface Hooks {
   timeout: number;
   /** The user was asked about a request with this method and presses 「今回だけ許可」 right after this returns. */
   pressing: (method: string) => void;
-  /** Sees every push for a job. */
-  pushed?: (job: string) => void;
+  /** Sees every push for a job. The worker gets it when this is done. */
+  pushed?: (job: string) => void | Promise<void>;
   /** Sees every request of the worker before it is sent. */
   transport?: typeof fetch;
   /** The app moves to this relay after it connected. By default it stays on the relay of the server. */
@@ -110,7 +110,7 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   const disconnect = await fixture.push.subscribe(server.signed(device.key), async (value) => {
     const push = parsePushMessage(value);
     if (push?.type !== "job") return;
-    hooks.pushed?.(push.job_id);
+    await hooks.pushed?.(push.job_id);
     await worker.push(push);
     const row = await mailbox.read({
       account: device.account,
@@ -135,11 +135,16 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     log: device.log,
     ...(current === undefined ? {} : { current }),
   });
-  const pointer = await parseBunkerInput(await page.createBunkerUri(expandTemplate("broad", null)));
-  if (pointer === null) throw new Error("Unreadable bunker URI");
-  const appKey = generateSecretKey();
-  const app = BunkerSigner.fromBunker(appKey, pointer, { timeout: hooks.timeout });
-  await app.connect();
+  const connect = async () => {
+    const uri = await page.createBunkerUri(expandTemplate("broad", null));
+    const pointer = await parseBunkerInput(uri);
+    if (pointer === null) throw new Error("Unreadable bunker URI");
+    const key = generateSecretKey();
+    const app = BunkerSigner.fromBunker(key, pointer, { timeout: hooks.timeout });
+    await app.connect();
+    return { app, key };
+  };
+  const { app, key: appKey } = await connect();
   if (hooks.relay !== undefined && !(await app.switchRelays()))
     throw new Error("The app could not move to its relay");
   return {
@@ -147,6 +152,8 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     appKey,
     /** The Rime app on the phone. */
     page,
+    /** Connects one more app. The caller closes it. */
+    connect,
     device,
     signerKey: account.signerKey,
     async close(): Promise<void> {

@@ -3067,7 +3067,8 @@ async function phone(workMs: number, result: Partial<PushResult> = {}) {
     outcomes,
     platform,
     sw,
-    send: (id: string) => sw.push({ ...push, job_id: id }),
+    send: (id: string, lane?: string) =>
+      sw.push({ ...push, job_id: id, ...(lane !== undefined && { lane }) }),
     texts: () => platform.optionsShown.map(({ body }) => body),
   };
 }
@@ -3217,6 +3218,115 @@ describe("t567: a run that lost its claims to the other device's records", () =>
       expect(seen.runs).toBe(2);
       expect(seen.cutAt).toBeGreaterThan(11_900);
       expect(seen.cutAt).toBeLessThan(12_200);
+    });
+  });
+});
+
+/** The order in which the requests are worked on, `workMs` each. */
+async function line(workMs: number) {
+  const p = await phone(workMs);
+  const order: string[] = [];
+  const work = must(p.run.getMockImplementation());
+  p.run.mockImplementation((outcome, asking) => {
+    order.push(outcome.job_id);
+    return work(outcome, asking);
+  });
+  return { ...p, order };
+}
+
+describe("t570: connected apps take turns", () => {
+  const list = hex(20);
+  const note = hex(21);
+  const many = Array.from({ length: 10 }, (_, index) => hex(100 + index));
+
+  test("a list of one app holds back another app by one request, and all are answered", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1900);
+      await Promise.all([...many.map((id) => p.send(id, list)), p.send(job, note)]);
+      expect(p.order.slice(0, 2)).toEqual([many[0], job]);
+      expect(p.order.toSorted()).toEqual([...many, job].toSorted());
+    });
+  });
+
+  test("pushes without a lane, as an older server sends them, keep their order", async () => {
+    await onFakeClock(async () => {
+      const p = await line(500);
+      await Promise.all([...many.map((id) => p.send(id)), p.send(job)]);
+      expect(p.order).toEqual([...many, job]);
+    });
+  });
+
+  test("a request that waits in its lane has its notice after 5 s and is worked on later", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1900);
+      const start = Date.now();
+      const last = must(many.at(-1));
+      const shown: number[] = [];
+      const show = must(p.platform.notifier.show);
+      vi.spyOn(p.platform.notifier, "show").mockImplementation((...args) => {
+        shown.push(Date.now() - start);
+        return show.apply(p.platform.notifier, args);
+      });
+      await Promise.all(many.map((id) => p.send(id, list)));
+      expect(p.order.at(-1)).toBe(last);
+      // Every push has a notice by then, also those that still wait.
+      expect(shown.filter((at) => at <= 6000).length).toBeGreaterThanOrEqual(many.length);
+    });
+  });
+
+  test("a press goes before the lanes, although a push holds its request in one", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1000);
+      p.outcomes.set(job, wait);
+      await p.mailbox.project(account, device, wait, pending, undefined, stop);
+      const row = must(await p.mailbox.read({ account, device, job }));
+      const pushes = [...many.map((id) => p.send(id, list)), p.send(job, list)];
+      await sleep(100);
+      await p.mailbox.submit(row, { action: "deny" }, 100);
+      const written: string[][] = [];
+      p.written.mockImplementationOnce(() => {
+        written.push([...p.order]);
+        return Promise.resolve({ result: "behind", head: 2 });
+      });
+      await p.sw.resume(account, job);
+      await Promise.all(pushes);
+      expect(written).toEqual([[many[0]]]);
+    });
+  });
+
+  test("a later push for a request that the user opened does not wait in a lane", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1000);
+      p.run.mockImplementationOnce(({ job_id: id }) => {
+        p.order.push(id);
+        return Promise.reject(new ApiFailure("rate_limited", 429));
+      });
+      await p.sw.resume(account, job);
+      await Promise.all([...many.map((id) => p.send(id, list)), p.send(job, list)]);
+      expect(p.order.slice(0, 3)).toEqual([job, many[0], job]);
+    });
+  });
+
+  test("the second run of a request waits in its lane and is still cut 12 s after the push", async () => {
+    await onFakeClock(async () => {
+      const p = await line(0);
+      const start = performance.now();
+      let runs = 0;
+      let cutAt = 0;
+      p.run.mockImplementation(async ({ job_id: id }) => {
+        if (id !== job) await sleep(1500);
+        else if ((runs += 1) > 1) {
+          must(p.signals.at(-1)).addEventListener("abort", () => {
+            cutAt = performance.now() - start;
+          });
+          await new Promise(() => {});
+        }
+        return id === job ? { kind: "released", overtaken: true } : { kind: "released" };
+      });
+      await Promise.all([p.send(job, note), ...many.map((id) => p.send(id, list))]);
+      expect(runs).toBe(2);
+      expect(cutAt).toBeGreaterThan(11_900);
+      expect(cutAt).toBeLessThan(12_200);
     });
   });
 });

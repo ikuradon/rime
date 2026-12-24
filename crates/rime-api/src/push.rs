@@ -127,6 +127,17 @@ pub enum PushMessage {
     account_id: Hex32,
     /// After this, do not bother claiming.
     deadline: u64,
+    /// Requests with the same value wait in one line, and the lines take
+    /// turns: the app's key, or zeros for every app that is not connected.
+    /// It only orders the work and proves nothing. Always sent, so that the
+    /// length of a push says nothing about the app; a device works on a
+    /// request without it, too.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::encoding::no_null"
+    )]
+    lane: Option<Hex32>,
   },
   /// Something changed in an enrollment this device takes part in (the new
   /// device's bundle is ready, or the enrollment was cancelled).

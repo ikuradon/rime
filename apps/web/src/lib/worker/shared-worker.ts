@@ -44,6 +44,7 @@ import {
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
 import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
+import { Turns } from "./turns.ts";
 import { either } from "./transport.ts";
 import type { DiagnosticFields, LocalEvent, WorkerEvent } from "./diagnostics.ts";
 
@@ -64,8 +65,6 @@ const COMMON_ATTEMPTS = 3;
 /** Reading the mark, the display and writing the mark. The push shows its neutral notice after that. */
 const NEW_VERSION_MS = 2 * NOTIFICATION_STORAGE_MS + COMMON_ATTEMPT_MS;
 const commonDisplaySuperseded = new Error("common_display_superseded");
-/** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
-const TURN_MS = 5_000;
 /** The work of one push on a request is cut off after this. */
 const WORK_MS = 12_000;
 /** After a run that used up its claims because of newer records of the log, one more follows after 1 to 1.5 s. */
@@ -119,6 +118,8 @@ function pause(ms: number): Promise<void> {
 
 interface Delivery {
   instance: string;
+  /** Whose turn the request waits for (`Turns`). It says nothing about the app itself. */
+  lane: string;
   deadline: number;
   start: number;
   /** The same moment in elapsed time (`performance.now()`), for the work: the phone may correct its clock meanwhile. */
@@ -252,6 +253,9 @@ export class SharedWorker {
   private readonly notifications: NotificationMailbox;
   private readonly notificationFailures = new Set<string>();
   private readonly presentations = new Map<string, Promise<void>>();
+  private readonly turns = new Map<string, Turns>();
+  /** Requests that the user opened or answered on this device: a later push for one of them does not wait in a lane. */
+  private readonly started = new Set<string>();
   private readonly ticks = new Map<string, Promise<void>>();
   private readonly held = new Map<string, number>();
   /**
@@ -268,7 +272,7 @@ export class SharedWorker {
   }
 
   async push(
-    { account_id: account, job_id: job, deadline }: JobPush,
+    { account_id: account, job_id: job, deadline, lane = "" }: JobPush,
     keepAlive?: (cleanup: Promise<void>) => void,
     instance: string = crypto.randomUUID(),
   ): Promise<void> {
@@ -276,6 +280,7 @@ export class SharedWorker {
     const start = Date.now();
     const delivery: Delivery = {
       instance,
+      lane,
       deadline,
       start,
       arrived: performance.now(),
@@ -808,20 +813,10 @@ export class SharedWorker {
       });
   }
 
-  /**
-   * Requests of one account take turns, so that they do not spoil each other's place in the permission log. This only
-   * saves retries: the log and the server refuse a stale one, whoever wrote in between. So a slow request passes the
-   * turn on after `TURN_MS`, and another SW global or device needs no lock.
-   */
-  private inTurn(account: string, work: (pass: () => void) => Promise<void>): Promise<void> {
-    return this.present(`log:${account}`, async (pass) => {
-      const timer = setTimeout(pass, TURN_MS);
-      try {
-        await work(pass);
-      } finally {
-        clearTimeout(timer);
-      }
-    });
+  private turnsOf(account: string): Turns {
+    const turns = this.turns.get(account) ?? new Turns();
+    this.turns.set(account, turns);
+    return turns;
   }
 
   private async currentNotice(
@@ -916,6 +911,9 @@ export class SharedWorker {
    */
   async resume(account: string, job: string): Promise<void> {
     this.options.diagnostic?.("resume", job);
+    this.started.add(jobTag(account, job));
+    // A push may hold the request's lock while it waits in a lane. Then that push carries out what the user pressed.
+    this.turnsOf(account).hurry(job);
     await this.options.syncClock();
     await this.job(account, job, undefined, true);
   }
@@ -1052,10 +1050,11 @@ export class SharedWorker {
     start: Start,
   ): Promise<boolean> {
     const tag = jobTag(account, job);
+    const lane = this.started.has(tag) ? undefined : delivery?.lane;
     try {
       return await this.withJob(account, job, (writer) =>
         this.holding(tag, delivery, (watched) =>
-          this.inTurn(account, async (pass) => {
+          this.turnsOf(account).run(job, lane, async (pass) => {
             const left = this.workLeft(delivery);
             if (left < RUN_ROOM_MS) return;
             await this.bounded(

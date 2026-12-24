@@ -54,7 +54,8 @@ export interface PushProbeStatus {
 /** Web Push payload. Wakes the device; carries no secrets. */
 export type PushMessage =
   | { type: "notification_probe"; variant: PushProbeVariant; reservation_id: string }
-  | { type: "job"; job_id: Hex32; account_id: Hex32; deadline: number }
+  /** `lane`: requests with the same value wait in one line. Only for the order; proves nothing about the app. */
+  | { type: "job"; job_id: Hex32; account_id: Hex32; deadline: number; lane?: Hex32 }
   | { type: "enrollment"; enrollment_id: Hex32 }
   /** Every active device fetches `GET /v1/devices` again. */
   | { type: "devices_changed"; account_id: Hex32; repair_target_count?: number }

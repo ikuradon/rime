@@ -93,6 +93,7 @@ async fn push_job(f: &Fixture, id: Id) {
     job_id: Hex32::from_bytes(&id),
     account_id: Hex32::from_bytes(&f.account),
     deadline: NOW + 120,
+    lane: None,
   };
   assert_eq!(
     sender.send(target, message).await.unwrap(),
