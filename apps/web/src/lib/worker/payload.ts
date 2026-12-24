@@ -30,6 +30,8 @@ export function parsePushMessage(data: unknown): OperationalPush | null {
             job_id: data["job_id"],
             account_id: data["account_id"],
             deadline: data["deadline"],
+            // 順番を決めるだけの値。無くても、読めなくても、要求は処理する。
+            ...(hex(data["lane"]) && { lane: data["lane"] }),
           }
         : null;
     case "enrollment":

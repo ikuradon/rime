@@ -20,6 +20,13 @@ import { unions } from "./unions.ts";
 
 /** Further positive forms of a type, as `<Type>.<case>.json`. */
 export const extra = {
+  /** From a server that does not name a lane yet. */
+  "PushMessage.job_without_lane": {
+    type: "job",
+    job_id: id,
+    account_id: id,
+    deadline: 1_790_000_120,
+  } satisfies api.PushMessage,
   "PushMessage.repair_start": {
     type: "devices_changed",
     account_id: id,

@@ -307,6 +307,7 @@ async fn intake_deduplicates_filters_nip04_and_block_and_persists_push_cooldown(
           account_id: Hex32::from_bytes(&ACCOUNT),
           job_id: Hex32::from_bytes(&crate::store::hash(&job_key)),
           deadline: NOW + 120,
+          lane: Some(Hex32::from_bytes(&[0; 32])),
         }
       );
     }

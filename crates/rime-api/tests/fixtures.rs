@@ -293,6 +293,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("LogRepairReply", tags, tag_of);
   c.parse::<PushMessage>("PushMessage.repair_start.json");
+  c.parse::<PushMessage>("PushMessage.job_without_lane.json");
   let (tags, tag_of) = variants!(PushMessage {
     NotificationProbe => "notification_probe",
     Job => "job",

@@ -203,6 +203,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "c7fdcaa35e8d596e80af1e1b059f359799e4e43e6952ba48ea1995d627da357b",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "t570: push の PushMessage::Job に、省略できる項目 lane（32 バイト）を一つ足した。端末が、つながっているアプリ同士で要求を順番に処理するために使う（つながっているアプリの公開鍵。つながっていない送り手はすべて同じ 0 の並び）。変えたのは crates/rime-api/src/push.rs と packages/api-types/src/push.ts のこの型だけで、どちらも同期の記録を検証しない。lane の無い push も、読めない lane の push も、今までどおり処理する。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired、記録と checkpoint の形式・境目の型・core・WASM は変えない。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

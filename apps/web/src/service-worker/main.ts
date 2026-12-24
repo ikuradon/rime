@@ -106,8 +106,7 @@ export function start(): void {
       : undefined,
     jobProtocol === 2
       ? async (tag) => {
-          const [, account, job] = tag.split(":");
-          if (account !== undefined && job !== undefined) await shared?.resume(account, job);
+          await shared?.noticeClosed(tag);
         }
       : undefined,
     (attempt, instance, tag, notice) => {
