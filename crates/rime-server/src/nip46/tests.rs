@@ -656,6 +656,9 @@ async fn production_router_delivers_built_in_requests_and_publishes_to_subscribe
   let c = Keys::generate();
   files.account(ACCOUNT, b);
   files.subscribe([4; 32]);
+  files.client_session(b, c.public_key(), "known");
+  drop(store);
+  let store = files.store();
   let sender = Arc::new(Push::default());
   let (router, _relays, runtime) = start(
     store,

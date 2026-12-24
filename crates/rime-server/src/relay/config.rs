@@ -39,6 +39,7 @@ pub struct RelayConfig {
   pub write_timeout_seconds: u32,
   pub signer_requests_per_second: u32,
   pub signer_requests_total_per_second: u32,
+  pub signer_requests_unconnected_at_once: u32,
   pub signer_request_clock_skew_seconds: u32,
   pub signer_request_future_skew_seconds: u32,
   pub signer_replay_capacity: usize,
@@ -65,6 +66,7 @@ impl Default for RelayConfig {
       write_timeout_seconds: 5,
       signer_requests_per_second: 4,
       signer_requests_total_per_second: 1_024,
+      signer_requests_unconnected_at_once: 4,
       signer_request_clock_skew_seconds: 600,
       signer_request_future_skew_seconds: 60,
       signer_replay_capacity: 1_048_576,
@@ -129,6 +131,10 @@ impl RelayConfig {
       "signer_requests_total_per_second must be positive"
     );
     ensure!(
+      self.signer_requests_unconnected_at_once > 0,
+      "signer_requests_unconnected_at_once must be positive"
+    );
+    ensure!(
       self.signer_request_clock_skew_seconds > 0,
       "signer_request_clock_skew_seconds must be positive"
     );
@@ -185,6 +191,7 @@ mod tests {
       "write_timeout_seconds",
       "signer_requests_per_second",
       "signer_requests_total_per_second",
+      "signer_requests_unconnected_at_once",
       "signer_request_clock_skew_seconds",
       "signer_replay_capacity",
       "signer_replay_capacity_per_source",
