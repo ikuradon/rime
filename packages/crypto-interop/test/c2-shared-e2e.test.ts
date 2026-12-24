@@ -3510,6 +3510,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         // oxlint-disable-next-line eslint/no-await-in-loop -- one request after the other
         waits.push(await asksFor(client));
       }
+      // The devices get their pushes only once the log says no to some of the requests.
+      route = () => false;
       const from = arrivals.length;
       const until = spendBudget();
       for (const { job } of waits) {
@@ -3533,6 +3535,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       }
       const shown = notices.length;
       route = (_device, push) => waits.some(({ job }) => job === push.job_id);
+      // On a slow machine the budget can be free by now, and the server sends each of these pushes only once.
+      const early = arrivals.slice(from).filter(({ device, push }) => route(device, push));
+      await Promise.all(early.map(({ device, push }) => handle(device, push)));
 
       expect(await required(plain).answer).toBe("answered without an error");
       expect(await required(both).answer).toBe("answered without an error");
