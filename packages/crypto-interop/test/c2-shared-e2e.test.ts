@@ -2483,10 +2483,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const key = clientKey();
       const client = await bunker(key);
       // The device records the finished connection after its answer. That append is not the one to disturb.
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(getPublicKey(key))?.connected).toBe(true);
       let restricted = 0;
       beforeAppend = async (device) => {
         if (device !== 1 || restricted > 0) return;
@@ -2843,10 +2841,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const box = nip44.encrypt("secret", nip44.utils.getConversationKey(sender, userKey));
       const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
       const client = await bunker(key, await page.createBunkerUri(scope));
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(getPublicKey(key))?.connected).toBe(true);
       const db = await secondStorage(d1.db);
       const second = makeWorker(3, { ...d1, db }, { id: accountId, userKey, signerKey });
       const judged = Promise.withResolvers<void>();
@@ -3019,10 +3015,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const peer = getPublicKey(generateSecretKey());
       const scope = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
       const client = await bunker(key, await page.createBunkerUri(scope));
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(getPublicKey(key))?.connected).toBe(true);
       try {
         const from = trail.length;
         await (effect === "ecdh_partial"
@@ -3102,10 +3096,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const scope = { signKinds: [1], crypto: [{ method: "nip44_decrypt" as const, peer }] };
       const client = await bunker(key, await page.createBunkerUri(scope));
       // The device records the finished connection after its answer. That append is not the one to overtake.
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(getPublicKey(key))?.connected).toBe(true);
       const seen = seenJobs();
       const arrival = arriveBefore(1, [name, nth], () => restrictApp(key, kind));
       try {
@@ -3281,10 +3273,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const key = clientKey();
       const client = getPublicKey(key);
       await (await bunker(key)).close();
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(client)?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(client)?.connected).toBe(true);
       const api = fixture.server.signed(other.key);
       const session = async () =>
         required(
@@ -3395,6 +3385,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     ["ecdh_partial", "read-back", 1],
     ["ecdh_partial", "authorize", 1],
     ["ecdh_partial", "read-back", 2],
+    // No step between the authorization and the history: only the append itself can stop this one.
+    ["get_public_key", "authorize", 1],
   ] as const)(
     "t555: with %s, a newer log saved on this device right after %s %i stops the job, although the server accepts the older one",
     async (effect, point, nth) => {
@@ -3402,19 +3394,18 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const peer = getPublicKey(generateSecretKey());
       const scope = { signKinds: [1], crypto: [{ method: "nip44_encrypt" as const, peer }] };
       const client = await bunker(key, await page.createBunkerUri(scope));
-      await expect
-        .poll(async () => (await current(d1.log)).clients.get(getPublicKey(key))?.connected)
-        .toBe(true);
       await rested();
+      expect((await current(d1.log)).clients.get(getPublicKey(key))?.connected).toBe(true);
       const seen = seenJobs();
       oneDelivery();
       const { saved, undo } = newerRow(d1, point, nth);
       try {
-        const answer = answerOf(
-          effect === "ecdh_partial"
-            ? client.nip44Encrypt(peer, "stopped once")
-            : client.signEvent(draft("stopped once")),
-        );
+        const send = {
+          sign_user_event: () => client.signEvent(draft("stopped once")),
+          ecdh_partial: () => client.nip44Encrypt(peer, "stopped once"),
+          get_public_key: () => client.sendRequest("get_public_key", []),
+        };
+        const answer = answerOf(send[effect]());
         const job = await nextJob(seen);
         const released = () => jobPosts(job, 1).some(({ action }) => action === "release");
         await expect.poll(released, { timeout: 8_000 }).toBe(true);
