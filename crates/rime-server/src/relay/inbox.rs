@@ -31,8 +31,8 @@ const NOT_CONNECTED: &str =
 /// connected app's request. A phone that takes two seconds for each still answers the app within 30
 /// seconds.
 const STRANGERS_REFILL: u32 = 20;
-/// One key of theirs cannot take every place: 3 at once for a connect that is tried three times, then
-/// one a minute.
+/// One key of theirs: three quarters of that at once, by default 3 for a connect that is tried three
+/// times, then one a minute. So from a setting of 4 on, one key cannot take every place.
 const STRANGER_REFILL: u32 = 60;
 
 /// A verified kind 24133 request addressed to a local signer.
@@ -1174,9 +1174,12 @@ mod tests {
     // Model the review's 8 and 64 rotating connections, and the source count
     // needed to exhaust the old shared bucket. Drive the real connection and
     // inbox state on paused time so this test does not depend on machine speed.
+    // By default the allowance for unknown clients holds them back long before that. With a high
+    // setting only the room that is kept for known clients protects them.
     for slots in [8_u16, 64, 128] {
       let config = RelayConfig {
         max_connections: 129,
+        signer_requests_unconnected_at_once: u32::MAX,
         ..RelayConfig::default()
       };
       let signer = Keys::generate().public_key();
@@ -1217,7 +1220,8 @@ mod tests {
                   assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
                   admitted += 1;
                 }
-                Err(NOT_CONNECTED) => unknown_limited = true,
+                Err(GLOBAL_RATE) => unknown_limited = true,
+                Err("rate-limited: too many signer requests from sender") => {}
                 Err(reason) => panic!("{reason}"),
               }
             }
@@ -1251,8 +1255,7 @@ mod tests {
         ticks_limited >= 9,
         "{slots} connections: {ticks_limited} saturated ticks"
       );
-      // Whatever the number of keys and addresses. The next place is free after 20 seconds.
-      assert_eq!(admitted, 4);
+      assert!(admitted > 512);
       assert_eq!(known_admitted, 20);
     }
   }
