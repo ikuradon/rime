@@ -18,6 +18,9 @@ use crate::store::secrets::JOB_NONCE_PREFIX;
 
 const ECDH_MAX_USES: u32 = 120;
 const ECDH_WINDOW: u64 = 60;
+/// The most that carrying out one request uses: the claim, and an encryption or
+/// decryption. The request is encrypted, so the server cannot tell which it is.
+const ECDH_REQUEST_USES: u32 = 2;
 
 /// A or B signature bound to a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -851,6 +854,19 @@ pub(super) fn check_ecdh_budget(db: &Connection, account: Id, now: u64) -> JobRe
     ));
   }
   Ok(())
+}
+
+/// When enough uses have left the window for one whole request.
+pub(super) fn ecdh_room_at(db: &Connection, account: Id, now: u64) -> JobResult<u64> {
+  let last: Option<u64> = db
+    .query_row(
+      "SELECT used_at FROM job_ecdh_uses WHERE account_id = ?1
+       ORDER BY used_at DESC LIMIT 1 OFFSET ?2",
+      params![account, ECDH_MAX_USES - ECDH_REQUEST_USES],
+      |row| row.get(0),
+    )
+    .optional()?;
+  Ok(last.map_or(now, |last| last.saturating_add(ECDH_WINDOW)))
 }
 
 fn check_ecdh_peer(job: &JobRow, purpose: SignPurpose, peer: Id) -> JobResult<Option<Id>> {

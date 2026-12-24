@@ -918,7 +918,7 @@ impl Database {
     // Claim and B's ECDH admission run on the same writer. Check the shared
     // window before replacing the lease or deleting the previous rounds.
     if request.is_some() {
-      signing::check_ecdh_budget(&self.main, account, now)?;
+      self.check_claim_budget(&job, device, now)?;
     }
     let tx = self.main.savepoint()?;
     if let Some(old) = job.lease {
@@ -948,6 +948,17 @@ impl Database {
       self.prune_job_nonces(old.id)?;
     }
     job.snapshot(lease)
+  }
+
+  /// Refuses the claim if the ECDH budget is spent. Nothing changes then, except
+  /// that a request which waits for approval is announced to this device again.
+  fn check_claim_budget(&self, job: &JobRow, device: Id, now: u64) -> JobResult<()> {
+    let refused = signing::check_ecdh_budget(&self.main, job.account, now);
+    if matches!(refused, Err(JobError::RateLimited(_))) && job.state == "awaiting_approval" {
+      let room_at = signing::ecdh_room_at(&self.main, job.account, now)?;
+      delivery::retry_refused_claim(&self.main, job.id, device, room_at, now)?;
+    }
+    refused
   }
 
   fn renew_job(&mut self, access: &JobAccess, seconds: u64, now: u64) -> JobResult<Lease> {

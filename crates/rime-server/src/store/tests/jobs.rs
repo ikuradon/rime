@@ -825,9 +825,8 @@ fn failed_claim_write_takes_no_lease_and_keeps_commits_durable() {
   assert_eq!(leased(&main), ("queued".into(), 1));
 }
 
-#[tokio::test]
-async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
-  let files = Files::new();
+/// A store with a request that waits for the user since `NOW`. `OTHER` asked, and both devices take pushes.
+async fn approval_store(files: &Files) -> Store {
   let store =
     Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
       .unwrap();
@@ -858,6 +857,13 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
     })
     .await
     .unwrap();
+  store
+}
+
+#[tokio::test]
+async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
+  let files = Files::new();
+  let store = approval_store(&files).await;
   let due = async |offset| {
     let pushes = store.due_approval_pushes(NOW + offset).await.unwrap();
     assert!(pushes.iter().all(|push| push.device == DEVICE));
@@ -926,6 +932,33 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
       .await
       .unwrap();
     assert_eq!(due(130).await.len(), expected);
+  }
+}
+
+#[tokio::test]
+async fn a_notice_queued_while_another_is_on_its_way_is_kept() {
+  let files = Files::new();
+  let store = approval_store(&files).await;
+  let queue_at = |at: u64| {
+    store.run(move |db| {
+      db.main.execute(
+        "INSERT OR REPLACE INTO job_approval_pushes VALUES (?1, ?2, 1, ?3)",
+        params![JOB, DEVICE, at],
+      )?;
+      Ok(())
+    })
+  };
+  let due = async |offset| store.due_approval_pushes(NOW + offset).await.unwrap();
+  for retry_at in [Some(NOW + 35), None] {
+    queue_at(NOW + 30).await.unwrap();
+    let sending = due(30).await.pop().unwrap();
+    queue_at(NOW + 45).await.unwrap();
+    store
+      .finish_approval_push(sending, retry_at, NOW + 30)
+      .await
+      .unwrap();
+    assert_eq!(due(44).await.len(), 0);
+    assert_eq!(due(45).await.len(), 1);
   }
 }
 
