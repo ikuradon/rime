@@ -94,6 +94,7 @@ async function rig() {
   let afterOpen: (() => Promise<void>) | undefined;
   let narrowing = 0;
   let now = 100;
+  const signals: AbortSignal[] = [];
   const run = vi.fn<SharedSession["run"]>(() => Promise.resolve({ kind: "ignored" }));
   const show = vi.fn<(spec: NoticeSpec, instance?: string) => Promise<void>>(noOp);
   const reserve = vi.fn<NotificationCleanup["reserve"]>(noOp);
@@ -149,7 +150,8 @@ async function rig() {
           beginJobDisplay: () => Promise.resolve(true),
           finishJobDisplay: noOp,
         } as unknown as NotificationCleanup),
-      open: async () => {
+      open: async (signal) => {
+        signals.push(signal);
         // Like the product session, capture the reference when the session's log is opened.
         const opened = await observeCurrentDevice(db, approvalFixtureOrigin, { key: device });
         await afterOpen?.();
@@ -172,6 +174,7 @@ async function rig() {
     pageDb: () => tab(factory),
     mailbox,
     locks,
+    signals,
     run,
     show,
     reserve,
@@ -3067,7 +3070,7 @@ async function phone(workMs: number, result: Partial<PushResult> = {}) {
 
 /** Run `work` on a fake clock, slowly enough for the real storage to keep up. */
 async function onFakeClock(work: () => Promise<void>): Promise<void> {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const state = { settled: false };
   const running = work().finally(() => {
     state.settled = true;
@@ -3161,6 +3164,55 @@ describe("t567: a run that lost its claims to the other device's records", () =>
       await p.send(job);
       expect(p.run).toHaveBeenCalledOnce();
       expect(p.texts()).toEqual([JOB_NOTICES.handled]);
+    });
+  });
+
+  /**
+   * The phone corrects its clock by `stepMs` at `stepAt`. The first run loses at `lostAt`, and another request then has
+   * the turn for `otherMs`. The second run stalls. Returned: how many runs the request got, and when the last was cut.
+   */
+  async function correctedClock(lostAt: number, otherMs: number, stepAt: number, stepMs: number) {
+    const p = await phone(0);
+    const start = performance.now();
+    const seen = { runs: 0, cutAt: 0 };
+    p.run.mockImplementation(async ({ job_id: id }) => {
+      if (id !== job) await sleep(otherMs);
+      else if ((seen.runs += 1) === 1) await sleep(lostAt);
+      else {
+        must(p.signals.at(-1)).addEventListener("abort", () => {
+          seen.cutAt = performance.now() - start;
+        });
+        await new Promise(() => {});
+      }
+      return id === job ? lost : { kind: "released" };
+    });
+    setTimeout(() => {
+      vi.setSystemTime(Date.now() + stepMs);
+    }, stepAt);
+    await Promise.all([p.send(job), ...(otherMs > 0 ? [p.send(hex(11))] : [])]);
+    return seen;
+  }
+
+  test.each([
+    ["before the wait", 6500, 0, 6400],
+    ["while the turn is waited for", 3500, 4500, 6000],
+  ])("a clock set back %s adds no time: no second run", async (_name, lostAt, otherMs, stepAt) => {
+    await onFakeClock(async () => {
+      const seen = await correctedClock(lostAt, otherMs, stepAt, -4000);
+      expect(seen.runs).toBe(1);
+    });
+  });
+
+  test.each([
+    ["back before the wait", 1000, 0, 900, -4000],
+    ["back while the turn is waited for", 1000, 3000, 3500, -4000],
+    ["forward", 1000, 0, 900, 60_000],
+  ])("a clock set %s: the second run is cut 12 s after the push", async (_name, ...course) => {
+    await onFakeClock(async () => {
+      const seen = await correctedClock(...course);
+      expect(seen.runs).toBe(2);
+      expect(seen.cutAt).toBeGreaterThan(11_900);
+      expect(seen.cutAt).toBeLessThan(12_200);
     });
   });
 });

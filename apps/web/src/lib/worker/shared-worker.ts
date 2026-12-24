@@ -68,7 +68,7 @@ const commonDisplaySuperseded = new Error("common_display_superseded");
 const TURN_MS = 5_000;
 /** The work of one push on a request is cut off after this. */
 const WORK_MS = 12_000;
-/** After a run that lost all its claims to another device's records, one more follows after 1 to 1.5 s. */
+/** After a run that used up its claims because of newer records of the log, one more follows after 1 to 1.5 s. */
 const AGAIN_MS = 1_000;
 const AGAIN_SPREAD_MS = 500;
 /** It only starts with this much of the push's time left. A push on a phone needs 2.2 to 4.4 s. */
@@ -119,6 +119,8 @@ interface Delivery {
   instance: string;
   deadline: number;
   start: number;
+  /** The same moment in elapsed time (`performance.now()`), for the work: the phone may correct its clock meanwhile. */
+  arrived: number;
   keepAlive?: (cleanup: Promise<void>) => void;
   confirming: Promise<boolean>;
   until: number;
@@ -136,7 +138,7 @@ interface Delivery {
   working?: boolean;
   /** Another device still had the request when this push stopped looking. */
   elsewhere?: boolean;
-  /** The run of this push lost all its claims to newer records of the log. */
+  /** The run of this push used up its claims because of newer records of the log. */
   overtaken?: boolean;
   /** The earlier push of the same request that still has it in hand. What it learns holds for this push too. */
   front?: Delivery;
@@ -258,6 +260,7 @@ export class SharedWorker {
       instance,
       deadline,
       start,
+      arrived: performance.now(),
       confirming: this.confirming(account, job),
       until: start + PUSH_NOTICE_DEADLINE_MS,
       ...(keepAlive !== undefined && { keepAlive }),
@@ -995,7 +998,7 @@ export class SharedWorker {
 
   /** A push has 12 s for its work. The second run gets what the first one and the wait have left. */
   private workLeft(delivery: Delivery | undefined): number {
-    return delivery?.overtaken === true ? delivery.start + WORK_MS - Date.now() : WORK_MS;
+    return delivery?.overtaken === true ? delivery.arrived + WORK_MS - performance.now() : WORK_MS;
   }
 
   /** `false` if another holder has the job's lock. */
