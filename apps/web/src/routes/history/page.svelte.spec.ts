@@ -205,6 +205,17 @@ test("a device that has not registered gets the usual notice", () => {
   expect(screen.queryByRole("tab")).toBeNull();
 });
 
+test("t568: a start without the server says so, and not that the device is not registered", () => {
+  Object.assign(fixtures.app, {
+    phase: "failed",
+    failure: "サーバーに接続できません。",
+    server: { trouble: undefined },
+  });
+  render(History);
+  expect(screen.getByRole("alert").textContent).toBe("サーバーに接続できません。");
+  expect(screen.queryByText("登録済みの端末でだけ使えます。")).toBeNull();
+});
+
 test("every claimed name and device name is drawn as text, never as markup", async () => {
   fixtures.shared = shared([job(1, "automatic", "ok", NOW - 5, "<img src=x onerror=alert(1)>")]);
   render(History);

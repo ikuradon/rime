@@ -16,6 +16,7 @@
   import QrScanner from "./QrScanner.svelte";
   import Sheet from "./Sheet.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
+  import NotReady from "./NotReady.svelte";
 
   let {
     flow,
@@ -56,7 +57,7 @@
 
 {#snippet body()}
   {#if !ready}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
   {:else}
     {#if flow.error}<p class="error" role="alert">{flow.error}</p>{/if}
     {#if flow.outcome !== undefined}
