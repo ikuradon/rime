@@ -486,7 +486,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           log,
           current: ref,
           ...(writer === undefined ? {} : { writer }),
-          run: (outcome) => signer.handleShared(outcome),
+          run: (outcome, asking) => signer.handleShared(outcome, asking),
           close() {},
         };
       },
@@ -550,9 +550,10 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const start = Date.now();
       await worker.push(push);
       // The service worker ticks once after each push. That matters if the push was cut off after the server had recorded
-      // that the request waits for the user: the tick then finds the wait in the log. If the tick is cut off too, or
-      // joins an older one that is, nothing shows the approval until the user opens Rime or comes back to it. A case
-      // that fails for that shows a limit of the product (docs/architecture.md 4.4.4), not of this harness.
+      // that the request waits for the user: the tick then finds the wait in the log and stores it. If the tick is cut
+      // off too, or joins an older one, nothing is stored until a notice is tapped, Rime is opened or comes back, or a
+      // later push ticks. The push has shown the approval notice all the same. This harness does not tap notices, so a
+      // case can fail there although a device that shows notices would go on.
       if (Date.now() - start >= CUT_OFF_MS) await worker.tick(push.account_id);
       await settle(index, push.job_id);
     } finally {
