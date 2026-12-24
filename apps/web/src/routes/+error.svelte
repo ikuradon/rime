@@ -29,7 +29,7 @@
     if (reloadsUsedUp())
       return {
         title: "この画面を読み込めません",
-        body: "画面のファイルが届きませんでした。自動の読み込み直しは、しばらく止めています。時間をおいて、もう一度読み込んでください。",
+        body: "画面のファイルが届きませんでした。Rime につながったら、「もう一度読み込む」を押してください。",
       };
     return {
       title: "Rime につながりません",
@@ -51,6 +51,9 @@
     return reopenWhenBack(
       () => landingInProgress() || workOnPage() || app.kitWait !== undefined,
       reload,
+      (answers) => {
+        if (!checking) status = answers ? "Rime につながりました。" : "Rime につながりません。";
+      },
     );
   });
 

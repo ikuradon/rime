@@ -15,6 +15,7 @@ const HTML = '<script>import("/_app/immutable/entry/start.js")</script>';
 let answer: (() => Response) | undefined;
 const asked = vi.fn<() => void>();
 const reload = vi.fn<() => void>();
+const told = vi.fn<(answers: boolean) => void>();
 let kept = false;
 let stop: (() => void) | undefined;
 
@@ -26,7 +27,7 @@ function show(state: "visible" | "hidden"): void {
 /** The error page of a document. A load ends it, and the next document shows it again. */
 function open(): void {
   stop?.();
-  stop = reopenWhenBack(() => kept, reload);
+  stop = reopenWhenBack(() => kept, reload, told);
 }
 
 beforeEach(() => {
@@ -93,6 +94,18 @@ test("a page that still fails after each load: three loads in an hour, a minute 
   expect(times).toHaveLength(RELOADS);
   const gaps = times.slice(1).map((at, index) => at - Number(times[index]));
   expect(Math.min(...gaps)).toBeGreaterThanOrEqual(RELOAD_GAP_MS);
+});
+
+test("after the last load by itself it only tells whether the server answers", async () => {
+  answer = () => new Response(HTML);
+  open();
+  await vi.advanceTimersByTimeAsync(3 * RELOAD_GAP_MS);
+  expect(reload).toHaveBeenCalledTimes(RELOADS);
+  expect(told).toHaveBeenLastCalledWith(true);
+  answer = undefined;
+  await vi.advanceTimersByTimeAsync(SLOW_CHECK_MS);
+  expect(told).toHaveBeenLastCalledWith(false);
+  expect(reload).toHaveBeenCalledTimes(RELOADS);
 });
 
 test("it never loads anew while something would be lost, and without a place for the mark", async () => {

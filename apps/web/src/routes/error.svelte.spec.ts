@@ -19,6 +19,7 @@ const asked = vi.fn<() => Promise<Response>>(() => Promise.reject(new TypeError(
 
 beforeEach(() => {
   vi.stubGlobal("fetch", asked);
+  localStorage.clear();
   fixtures.app.kitWait = undefined;
   fixtures.page.status = 500;
   fixtures.page.error = { unloaded: true };
@@ -38,6 +39,18 @@ test("while a kit is being made, nothing loads Rime anew: the page leads back to
   expect(screen.getByRole("link", { name: "「端末」を開く" }).getAttribute("href")).toBe(
     "/devices",
   );
+});
+
+test("after the last load by itself: the button helps at once, and the page says whether Rime can be reached", async () => {
+  localStorage.setItem("rime.reopened-at", [3, 2, 1].map((n) => Date.now() - n * 90_000).join(" "));
+  render(ErrorPage);
+  expect(screen.getByRole("alert").textContent).toContain(
+    "Rime につながったら、「もう一度読み込む」を押してください。",
+  );
+  expect(await screen.findByText("Rime につながりません。")).toBeTruthy();
+  asked.mockResolvedValueOnce(new Response("/_app/immutable/"));
+  globalThis.dispatchEvent(new Event("online"));
+  expect(await screen.findByText("Rime につながりました。")).toBeTruthy();
 });
 
 test("an unknown address is neither a lost connection nor an error in Rime", () => {

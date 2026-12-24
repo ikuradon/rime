@@ -9,7 +9,8 @@
  *    number holds for every start of the page, by iOS too. Without the mark there is no automatic load.
  *
  * It asks only while Rime is in front: at once, after a return and at `online`, then every `CHECK_MS`, and after
- * `QUICK_CHECKS` answers every `SLOW_CHECK_MS`. An error of the server is not Rime's HTML, so it loads nothing.
+ * `QUICK_CHECKS` answers every `SLOW_CHECK_MS`. An error of the server is not Rime's HTML, so it loads nothing. Once the
+ * automatic loads are used up it goes on asking, so that the page can say whether the button helps now.
  */
 export const RELOADS = 3;
 export const RELOAD_GAP_MS = 60_000;
@@ -82,8 +83,15 @@ function markReload(): boolean {
   }
 }
 
-/** Loads the document anew when the server answers. `kept`: the user would lose something with it. */
-export function reopenWhenBack(kept: () => boolean, reload: () => void) {
+/**
+ * Loads the document anew when the server answers. `kept`: the user would lose something with it. `tell`: whether the
+ * server answers, while only the button loads anew.
+ */
+export function reopenWhenBack(
+  kept: () => boolean,
+  reload: () => void,
+  tell: (answers: boolean) => void,
+) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let checks = 0;
   let asking = false;
@@ -93,17 +101,18 @@ export function reopenWhenBack(kept: () => boolean, reload: () => void) {
   async function check(): Promise<void> {
     if (ended || asking) return;
     clearTimeout(timer);
-    if (free() && mayReload()) {
+    if (free() && (mayReload() || reloadsUsedUp())) {
       asking = true;
       checks += 1;
       const answers = await rimeAnswers();
       asking = false;
       if (ended) return;
       // The user may have left meanwhile.
-      if (answers && free() && markReload()) {
+      if (answers && free() && mayReload() && markReload()) {
         reload();
         return;
       }
+      if (reloadsUsedUp()) tell(answers);
     }
     timer = setTimeout(() => void check(), checks < QUICK_CHECKS ? CHECK_MS : SLOW_CHECK_MS);
   }
