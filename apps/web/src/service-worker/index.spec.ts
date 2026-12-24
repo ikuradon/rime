@@ -224,6 +224,7 @@ describe("service worker wiring", () => {
   it("registers the lifecycle, push, cleanup message and notificationclick handlers", () => {
     expect([...listeners.keys()].toSorted()).toEqual([
       "activate",
+      "fetch",
       "install",
       "message",
       "notificationclick",
@@ -424,14 +425,18 @@ describe("service worker wiring", () => {
     await import("./index.ts");
     expect(dispatch("message", { isTrusted: false, data: CLEANUP_NOTIFICATIONS })).toEqual([]);
     expect(dispatch("message", { isTrusted: true, data: "other" })).toEqual([]);
-    const pending = dispatch("message", { isTrusted: true, data: CLEANUP_NOTIFICATIONS });
+    const pending = dispatch("message", {
+      isTrusted: true,
+      source: null,
+      data: CLEANUP_NOTIFICATIONS,
+    });
     // The cleanup, and the end of the event's scope (B1).
     expect(pending).toHaveLength(2);
     await Promise.all(pending);
     expect(hasCache).toHaveBeenCalledOnce();
   });
 
-  it("replays a recorded cleanup on activation without opening a job session", async () => {
+  it("replays a recorded cleanup when a page asks, not on activation, without opening a job session", async () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const db = new Connection();
@@ -445,12 +450,29 @@ describe("service worker wiring", () => {
     ]);
     vi.resetModules();
     await import("./index.ts");
+    // The page that the new worker has just taken over (`controllerchange`).
+    const ask = () =>
+      dispatch("message", { isTrusted: true, source: null, data: CLEANUP_NOTIFICATIONS });
     await Promise.all(dispatch("activate", {}));
+    expect(getNotifications).not.toHaveBeenCalled();
+    await Promise.all(ask());
     expect(close).toHaveBeenCalledOnce();
     expect(openShared).not.toHaveBeenCalled();
     expect(shown).toEqual([]);
-    await Promise.all(dispatch("activate", {}));
+    await Promise.all(ask());
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("takes over without waiting for storage that never answers", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const open = vi.spyOn(indexedDB, "open").mockImplementation(() => {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a request without any event
+      return new EventTarget() as IDBOpenDBRequest;
+    });
+    await Promise.all(dispatch("activate", {}));
+    expect(open).not.toHaveBeenCalled();
   });
 
   it("collects the late replacement reserved by the push's shared cleanup", async () => {
@@ -997,6 +1019,7 @@ describe("service worker without a required feature", () => {
     await import("./index.ts");
     expect([...listeners.keys()].toSorted()).toEqual([
       "activate",
+      "fetch",
       "install",
       "notificationclick",
       "push",
