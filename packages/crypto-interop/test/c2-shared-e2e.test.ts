@@ -209,10 +209,16 @@ interface WireReply {
   error?: unknown;
 }
 
-function notifier(origin: string) {
+function notifier(origin: string, shown: (options: NotificationOptions) => void) {
   const journal = new Map<string, Response>();
   return new NotificationCleanup(
-    { getNotifications: () => Promise.resolve([]), showNotification: () => Promise.resolve() },
+    {
+      getNotifications: () => Promise.resolve([]),
+      showNotification: (_title, options = {}) => {
+        shown(options);
+        return Promise.resolve();
+      },
+    },
     {
       has: () => Promise.resolve(journal.size > 0),
       open: () =>
@@ -328,6 +334,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   const trail: { device: number; at: string; refused?: boolean }[] = [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
+  const notices: { device: number; tag: string; body: string }[] = [];
   const decided = new Set<string>();
   const clientKeys = new Map<string, Uint8Array>();
   const wire: WireReply[] = [];
@@ -434,7 +441,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       db: device.db,
       origin: fixture.server.publicOrigin,
       locks: new SharedLocks(),
-      notifier: notifier(fixture.server.publicOrigin),
+      notifier: notifier(fixture.server.publicOrigin, ({ tag = "", body = "" }) => {
+        notices.push({ device: index, tag, body });
+      }),
       syncClock: () => Promise.resolve(true),
       changed: () => Promise.resolve(),
       report: (where, error) => {
@@ -3424,6 +3433,187 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       route = primaryOnly;
       await client.close();
       await revoke();
+      await leave();
+    }
+  }, 60_000);
+
+  // ───── a press whose claim finds the key budget spent (t559) ─────
+
+  /** The app asks for a signature, and `device` shows the approval. */
+  async function asksFor(client: BunkerSigner, device = 1) {
+    const seen = seenJobs();
+    route = (index, push) => index === device && !seen.has(push.job_id);
+    const answer = answerOf(client.signEvent(draft("allowed while the budget is spent")));
+    const job = await nextJob(seen);
+    // The first notice goes to the other devices.
+    const others = [...units.keys()].filter((index) => index !== device);
+    await expect
+      .poll(
+        () => others.every((index) => pushesOf(job, 0).filter((at) => at === index).length > 1),
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    await expect
+      .poll(async () => (await jobOutcome(job)).state, { timeout: 15_000 })
+      .toBe("awaiting_approval");
+    await rested();
+    return { job, answer };
+  }
+
+  async function press(job: string, choice: SharedSelection, device = 1): Promise<void> {
+    const { mailbox, worker, device: own } = deviceUnit(device);
+    const row = required(
+      await mailbox.read({ account: accountId, device: own.key.publicKey, job }),
+      "approval",
+    );
+    const now = fixture.server.signed().now();
+    expect(await mailbox.submit(row, choice, now)).toBe(true);
+    await worker.resume(accountId, job);
+  }
+
+  /** The user allows the request, the claim is refused, and Rime is closed: from here on only a push wakes `device`. */
+  async function pressedInVain(job: string, device = 1): Promise<void> {
+    await press(job, { action: "once" }, device);
+    expect(claims(job, device).at(-1)).toBe(429);
+  }
+
+  const claims = (job: string, device: number) =>
+    jobPosts(job, device)
+      .filter(({ action }) => action === "claim")
+      .map(({ status }) => status);
+
+  /** Spends the budget for a little longer than the 15 seconds that lie between two notices. */
+  function spendBudget(): number {
+    const until = Math.floor(Date.now() / 1000) + 16;
+    fixture.server.spendEcdhBudget(d1.key.publicKey, until);
+    return until;
+  }
+
+  const pushesOf = (job: string, from: number) =>
+    arrivals
+      .slice(from)
+      .filter(({ push }) => push.job_id === job)
+      .map(({ device }) => device)
+      .toSorted((a, b) => a - b);
+
+  test("t559: a press that found no budget is carried out later with Rime closed, unless the log then says no", async () => {
+    const backup = await ensureBackup();
+    approver = holdRequests;
+    const keys = Array.from({ length: 5 }, () => clientKey());
+    const clients: BunkerSigner[] = [];
+    const waits: Awaited<ReturnType<typeof asksFor>>[] = [];
+    try {
+      for (const key of keys) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- each URI ends the one before it
+        const client = await bunker(key);
+        clients.push(client);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one request after the other
+        waits.push(await asksFor(client));
+      }
+      const from = arrivals.length;
+      const until = spendBudget();
+      for (const { job } of waits) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the user presses one after the other
+        await pressedInVain(job);
+      }
+      const [plain, both, ...denied] = waits;
+      const narrowed = required(waits[4]).job;
+      // The other device finds this press in the log, and is refused as well.
+      const shared = required(both).job;
+      await deviceUnit(2).worker.resume(accountId, shared);
+      expect(claims(shared, 2)).toEqual([429]);
+      for (const [index, kind] of (["block", "logout", "revoke"] as const).entries()) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one record after the other
+        await append(backup.log, {
+          kind: "restrict",
+          client: getPublicKey(required(keys[index + 2])),
+          effect: { kind },
+          operationId: opId(),
+        });
+      }
+      const shown = notices.length;
+      route = (_device, push) => waits.some(({ job }) => job === push.job_id);
+
+      expect(await required(plain).answer).toBe("answered without an error");
+      expect(await required(both).answer).toBe("answered without an error");
+      expect(await required(denied[0]).answer).toBe("blocked");
+      expect(await required(denied[1]).answer).toBe("not_connected");
+      expect(Math.floor(Date.now() / 1000)).toBeGreaterThanOrEqual(until);
+      // The app lost rights after the user was asked. So the press counts no more, and the user is asked again.
+      const wait = () => jobOutcome(narrowed);
+      await expect
+        .poll(async () => (await wait()).approval?.fence, { timeout: 15_000 })
+        .toBeGreaterThan(1);
+      await rested();
+      await press(narrowed, { action: "deny" });
+      expect(await required(denied[2]).answer).toBe("approval_denied");
+
+      await delay(2000);
+      const signed = waits.map(({ job }) => signSteps(job));
+      expect(signed.slice(2)).toEqual([0, 0, 0]);
+      expect(Math.max(...signed)).toBe(1);
+      // One push for the one claim. Only a disk so slow that the lease of that claim runs out brings another of both.
+      const [, refusedAt, ...retries] = claims(required(plain).job, 1);
+      expect(refusedAt).toBe(429);
+      expect(pushesOf(required(plain).job, from).length).toBeLessThanOrEqual(retries.length);
+      // One more notice for the press, and it asks for nothing.
+      const said = notices.slice(shown);
+      expect(said.filter(({ tag }) => tag.includes(required(plain).job))).toEqual([]);
+      expect(said.map(({ body }) => body)).toContain("判断を反映しました");
+    } finally {
+      approver = approveOnce;
+      route = primaryOnly;
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  }, 90_000);
+
+  test("t559: with Rime open meanwhile the press is carried out once, and asking again and again brings no more pushes", async () => {
+    approver = holdRequests;
+    const client = await bunker();
+    let open: ReturnType<typeof setInterval> | undefined;
+    try {
+      const { job, answer } = await asksFor(client);
+      const from = arrivals.length;
+      spendBudget();
+      await pressedInVain(job);
+      open = setInterval(() => void deviceUnit(1).worker.tick(accountId), 1000);
+      expect(await answer).toBe("answered without an error");
+      await rested();
+      await delay(2000);
+      expect(claims(job, 1).filter((status) => status === 429).length).toBeGreaterThan(5);
+      expect(signSteps(job)).toBe(1);
+      expect(pushesOf(job, from).length).toBeLessThanOrEqual(1);
+    } finally {
+      clearInterval(open);
+      approver = approveOnce;
+      route = primaryOnly;
+      await client.close();
+    }
+  }, 60_000);
+
+  test("t559: a device removed after such a press is not woken, and another device asks the user again", async () => {
+    approver = holdRequests;
+    const client = await bunker();
+    const { revoke, leave } = await guest();
+    try {
+      const { job, answer } = await asksFor(client, GUEST);
+      const from = arrivals.length;
+      const until = spendBudget();
+      await pressedInVain(job, GUEST);
+      route = () => false;
+      await revoke();
+      await delay((until + 3) * 1000 - Date.now());
+      expect(pushesOf(job, from)).toEqual([]);
+      expect((await jobOutcome(job)).state).toBe("awaiting_approval");
+      // The new epoch of the log wakes the remaining device.
+      await deviceUnit(1).worker.tick(accountId);
+      await press(job, { action: "deny" });
+      expect(await answer).toBe("approval_denied");
+      expect(signSteps(job)).toBe(0);
+    } finally {
+      approver = approveOnce;
+      route = primaryOnly;
+      await client.close();
       await leave();
     }
   }, 60_000);

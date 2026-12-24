@@ -116,6 +116,19 @@ function seedBrowsers(directory: string, account: string, keys: string[]): void 
   db.exec("COMMIT");
 }
 
+/** Spends what the device's account may use of its keys in a minute. All of it is free again at `until`. */
+function spendEcdhBudget(directory: string, device: string, until: number): void {
+  using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+  const result = db
+    .prepare(
+      `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+       INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
+       SELECT account_id, device_key, X'', X'', 0, X'', ?1 FROM devices, n WHERE device_key = ?2`,
+    )
+    .run(until - 60, Buffer.from(device, "hex"));
+  if (result.changes !== 120) throw new Error("No device for fixture");
+}
+
 /** Counts the intents in `local.db` whose write to `main.db` never completed. */
 function unfinishedWrites(directory: string) {
   using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
@@ -284,6 +297,9 @@ function fixture(
     },
     ...outboundDatabase(directory),
     unfinishedWrites: () => unfinishedWrites(directory),
+    spendEcdhBudget(device: string, until: number): void {
+      spendEcdhBudget(directory, device, until);
+    },
     unconfirmed: () => unconfirmed(directory),
     /** Moves the deadline and the lease of a job into the past. */
     expireJob(job: string): void {
