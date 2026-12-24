@@ -1042,6 +1042,14 @@ export class SharedWorker {
     return delivery?.overtaken === true ? delivery.arrived + WORK_MS - performance.now() : WORK_MS;
   }
 
+  /**
+   * Call this only where the request takes its place, without an await between: the user may press while the push asks
+   * for the lock. A press after that finds the request in its lane (`hurry`).
+   */
+  private laneOf(tag: string, delivery: Delivery | undefined): string | undefined {
+    return this.started.has(tag) ? undefined : delivery?.lane;
+  }
+
   /** `false` if another holder has the job's lock. */
   private async tryJob(
     account: string,
@@ -1050,11 +1058,10 @@ export class SharedWorker {
     start: Start,
   ): Promise<boolean> {
     const tag = jobTag(account, job);
-    const lane = this.started.has(tag) ? undefined : delivery?.lane;
     try {
       return await this.withJob(account, job, (writer) =>
         this.holding(tag, delivery, (watched) =>
-          this.turnsOf(account).run(job, lane, async (pass) => {
+          this.turnsOf(account).run(job, this.laneOf(tag, delivery), async (pass) => {
             const left = this.workLeft(delivery);
             if (left < RUN_ROOM_MS) return;
             await this.bounded(

@@ -3294,6 +3294,29 @@ describe("t570: connected apps take turns", () => {
     });
   });
 
+  test("a press that comes while a push still asks for the lock of its request goes before the lanes, too", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1000);
+      const pushes = many.map((id) => p.send(id, list));
+      await sleep(50);
+      const granted = Promise.withResolvers<void>();
+      const request = p.locks.request.bind(p.locks);
+      vi.spyOn(p.locks, "request").mockImplementationOnce((name, options, use) =>
+        request(name, options, async (lock) => {
+          await granted.promise;
+          return use(lock);
+        }),
+      );
+      pushes.push(p.send(job, list));
+      await sleep(50);
+      await p.sw.resume(account, job);
+      granted.resolve();
+      await Promise.all(pushes);
+      expect(p.order.slice(0, 2)).toEqual([many[0], job]);
+      expect(p.order).toHaveLength(11);
+    });
+  });
+
   test("a later push for a request that the user opened does not wait in a lane", async () => {
     await onFakeClock(async () => {
       const p = await line(1000);
