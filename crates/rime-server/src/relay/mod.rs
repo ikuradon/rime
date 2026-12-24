@@ -10,6 +10,7 @@ mod protocol;
 mod rate;
 mod socket;
 pub(crate) mod source;
+pub(crate) mod ticket;
 
 use std::{
   collections::BTreeSet,

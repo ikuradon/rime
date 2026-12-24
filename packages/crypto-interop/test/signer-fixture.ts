@@ -325,7 +325,10 @@ export async function launchSignerFixture(
   loopbackRelayCa: boolean,
   protocol?: "legacy" | "shared",
   faulty = false,
-  { manyApps = false, ...environment }: { RIME_JSON_LOGS?: "1"; manyApps?: boolean } = {},
+  {
+    manyApps = false,
+    ...environment
+  }: { RIME_JSON_LOGS?: "1"; RUST_LOG?: "debug"; manyApps?: boolean } = {},
 ) {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
