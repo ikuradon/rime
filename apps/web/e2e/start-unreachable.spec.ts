@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- どの試験も、接続を切れる自分のサーバーと、入れ終えた SW を同じ仕掛けで持つ
 // t569（docs/architecture.md 5.2 の「つながらないままの起動」）: ビルドした SW そのものが、つながらない起動にどう応えるか。
 // 接続を本当に切るので、サーバーは試験ごとに持つ。CI は Chromium だけ。ほかのブラウザでも同じ試験を手元で動かせるように、
 // CDP は使わない。`RIME_OFFLINE_BUILD` で、別のビルドを試せる。
@@ -19,6 +20,8 @@ const VERSION = "/_app/version.json";
 type Answer = (request: IncomingMessage, response: ServerResponse) => void;
 interface Site {
   origin: string;
+  /** 配る SW。書き換えると、ブラウザは新しい版として入れる。 */
+  worker: string;
   /** 届いた要求。`document` は文書の読み込み。 */
   asked: { path: string | undefined; document: boolean; headers: IncomingHttpHeaders }[];
   /** 文書の読み込みへの応答。無ければ製品のファイル。 */
@@ -49,6 +52,7 @@ const test = base.extend<{ before: string; site: Site }>({
     await once(server, "listening");
     const site: Site = {
       origin: `http://localhost:${port}`,
+      worker: before + worker,
       asked: [],
       documents: undefined,
       async cut() {
@@ -69,7 +73,7 @@ const test = base.extend<{ before: string; site: Site }>({
       else if (request.url === "/service-worker.js")
         response
           .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-cache" })
-          .end(before + worker);
+          .end(site.worker);
       else files?.call(server, request, response);
     });
     const page = await context.newPage();
@@ -201,6 +205,58 @@ test("HTML だけが届かない間は、一度開き直したら繰り返さな
   site.documents = undefined;
   await again(page).click();
   await expect(rime(page)).toBeAttached();
+});
+
+test("保存が応答しないまま SW が新しくなっても、Rime も内蔵の画面も開く", async ({
+  context,
+  page,
+  site,
+}) => {
+  await page.goto(site.origin);
+  await expect(rime(page)).toBeAttached();
+  // 新しい SW では、保存を開く要求がいつまでも終わらない（#231）。
+  site.worker = `IDBFactory.prototype.open = () => new EventTarget();\n${site.worker}`;
+  await page.evaluate(async () => {
+    const { serviceWorker } = navigator;
+    const taken = new Promise((done) => {
+      serviceWorker.addEventListener("controllerchange", done, { once: true });
+    });
+    await (await serviceWorker.getRegistration())?.update();
+    await taken;
+  });
+  const start = await context.newPage();
+  await start.goto(site.origin + ADDRESS, { timeout: 10_000 });
+  await expect(rime(start)).toBeAttached();
+  await site.cut();
+  await start.goto(site.origin + OTHER, { timeout: 10_000 });
+  await expect(builtIn(start)).toBeVisible();
+});
+
+test("HTML だけが届かない間、時間による読み込み直しは、およそ 5 分ごとに続く", async ({
+  page,
+  site,
+}) => {
+  site.documents = (request) => {
+    request.socket.destroy();
+  };
+  const loads: number[] = [];
+  let seconds = 0;
+  page.on("load", () => loads.push(seconds));
+  await page.clock.install();
+  await page.goto(site.origin + ADDRESS);
+  // 問い合わせの 10 秒の期限も、この時計で進む。答えが届く前に越えないように、少しずつ進める。
+  for (; loads.length < 4 && seconds < 900; seconds += 5) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- 順に進める
+    await page.clock.runFor(5000);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- 答えが届く間
+    await page.waitForTimeout(50);
+  }
+  const [, first = 0, second = 0, third = 0] = loads;
+  expect(first).toBeLessThan(10);
+  for (const rest of [second - first, third - second]) {
+    expect(rest).toBeGreaterThanOrEqual(295);
+    expect(rest).toBeLessThanOrEqual(375);
+  }
 });
 
 for (const [name, before] of [

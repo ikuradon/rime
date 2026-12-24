@@ -22,7 +22,8 @@ const LIMIT_MS = 20_000;
 /**
  * The words are those of the error page inside the app (`routes/+error.svelte`). A constant but for the nonce. It asks
  * for `version.json` first, so that a server that answers errors causes no load. When HTML fails although that file
- * arrives, the timers load anew only once in five minutes; that time is the one value the page stores.
+ * arrives, the timers load anew only once in five minutes, and meanwhile their steps stay at 60 s at most, so that the next load
+ * is not late. The time of the last one is the one value the page stores.
  */
 const page = (nonce: string): string => `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>Rime につながりません | Rime</title>
@@ -57,7 +58,8 @@ const attempt = async (timed) => {
 };
 const wait = () => {
   clearTimeout(timer);
-  timer = setTimeout(() => void attempt(true).then(wait), WAITS[Math.min(step++, WAITS.length - 1)] * 1000);
+  step = Math.min(step, rested() ? WAITS.length - 1 : 3);
+  timer = setTimeout(() => void attempt(true).then(wait), WAITS[step++] * 1000);
 };
 const again = () => {
   if (document.hidden) return;

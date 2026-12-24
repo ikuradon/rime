@@ -259,14 +259,11 @@ export function start(): void {
     event.waitUntil(self.skipWaiting());
   });
 
+  // t569: until this event has ended, the browser may hold back every load of a document, and the built-in page with it.
+  // So it waits for no storage, which may never answer (B1). The clean-up runs with the next push, and pages ask for it:
+  // at their start, on `controllerchange`, back in front and every 30 s (routes/+layout.svelte).
   self.addEventListener("activate", (event) => {
-    const scope = scopes.open(event, "activate");
-    try {
-      scope.waitUntil(self.clients.claim());
-      if (shared !== undefined) scope.waitUntil(collectShared());
-    } finally {
-      scope.close();
-    }
+    event.waitUntil(self.clients.claim());
   });
 
   function payload(event: PushEvent): unknown {
