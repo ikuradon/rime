@@ -3088,6 +3088,71 @@ async function onFakeClock(work: () => Promise<void>): Promise<void> {
   }
 }
 
+describe("t567: a run that lost its claims to the other device's records", () => {
+  const lost = { kind: "released", overtaken: true } as const;
+
+  test("one more run follows after 1 to 1.5 s, and a second loss is the last one", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const starts: number[] = [];
+      p.run.mockImplementation(() => {
+        starts.push(Date.now());
+        return Promise.resolve(lost);
+      });
+      await p.send(job);
+      expect(starts).toHaveLength(2);
+      const waited = must(starts[1]) - must(starts[0]);
+      expect(waited).toBeGreaterThanOrEqual(1000);
+      expect(waited).toBeLessThan(1700);
+    });
+  });
+
+  test("the next request of the device does not wait for it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const order: string[] = [];
+      p.run.mockImplementation(({ job_id: id }) => {
+        order.push(id);
+        return Promise.resolve(order.length === 1 ? lost : { kind: "released" });
+      });
+      await Promise.all([p.send(job), p.send(hex(11))]);
+      expect(order).toEqual([job, hex(11), job]);
+    });
+  });
+
+  test.each([
+    ["another end", () => Promise.resolve({ kind: "released" } as const)],
+    ["a limit", () => Promise.reject(new ApiFailure("rate_limited", 429))],
+    ["a lost network", () => Promise.reject(new ApiFailure("unavailable"))],
+    ["another device's lease", () => Promise.reject(new ApiFailure("conflict", 409, 8000))],
+  ])("no second run after %s", async (_name, ending) => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(ending);
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test.each([
+    ["the other device has the request", 0, takenJob],
+    ["the request has ended", 0, finishedJob],
+    ["the user is being asked", 0, () => wait],
+    ["the time left does not suffice", 6500, openJob],
+  ])("no second run if %s", async (_name, workMs, later) => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(workMs);
+        p.outcomes.set(job, later(job));
+        return lost;
+      });
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+});
+
 describe("t552: a notice that is no longer true", () => {
   test("two requests with three pushes each, all at once: no notice asks to look at a finished request", async () => {
     await onFakeClock(async () => {
