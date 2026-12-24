@@ -326,6 +326,16 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     [];
   /** What each device asked of the log and of its jobs, in order. `refused`: another record or head was first. */
   const trail: { device: number; at: string; refused?: boolean }[] = [];
+  let caseStart = 0;
+  /** The calls of the devices in this case that the server refused, or did not answer (0). A failed case prints them. */
+  const refusals: {
+    device: number;
+    path: string;
+    status: number;
+    body: unknown;
+    ms: number;
+    took: number;
+  }[] = [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
   const decided = new Set<string>();
@@ -429,6 +439,33 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     };
   }
 
+  function keepRefusals(device: number, transport: typeof fetch): typeof fetch {
+    return async (input, init) => {
+      const { pathname: path } = new URL(requestUrl(input));
+      const began = performance.now();
+      const keep = (status: number, body: unknown) => {
+        const ms = Math.round(began - caseStart);
+        const took = Math.round(performance.now() - began);
+        refusals.push({ device, path, status, body, ms, took });
+      };
+      try {
+        const reply = await transport(input, init);
+        if (!reply.ok)
+          keep(
+            reply.status,
+            await reply
+              .clone()
+              .json()
+              .catch(() => null),
+          );
+        return reply;
+      } catch (error) {
+        keep(0, String(error));
+        throw error;
+      }
+    };
+  }
+
   function makeWorker(index: number, device: Device, account: Account): SharedWorker {
     return new SharedWorker({
       db: device.db,
@@ -454,7 +491,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           return null;
         const api = fixture.server.signed(
           device.key,
-          gatedFetch(signal, releaseSignal, transportFor(index), release),
+          gatedFetch(signal, releaseSignal, keepRefusals(index, transportFor(index)), release),
         );
         const log = openPermissionLog({
           wasm: await wasmForSync(),
@@ -715,6 +752,14 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     // The real server refreshes its local signer watch on its one-second tick.
     await delay(1100);
   }
+
+  beforeEach(({ onTestFailed }) => {
+    refusals.length = 0;
+    caseStart = performance.now();
+    onTestFailed(() => {
+      console.error("refused or not answered by the server:", JSON.stringify(refusals, null, 1));
+    });
+  });
 
   afterAll(async () => {
     const directory = process.env["RIME_C2_LOG_DIR"];
