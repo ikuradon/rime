@@ -3493,6 +3493,19 @@ describe("t557: a finished request is not asked for again", () => {
       },
     ],
     [
+      "the server has not ended it, although the time to answer is over",
+      (r) => {
+        r.outcome(wait);
+        r.time(deadline);
+      },
+    ],
+    [
+      "the server names a state that this version does not know",
+      (r) => {
+        r.outcome({ ...finishedJob(job), state: "paused" } as unknown as JobOutcome);
+      },
+    ],
+    [
       "the server does not know it",
       (r) => r.inspect.mockRejectedValue(new ApiFailure("not_found", 404)),
     ],

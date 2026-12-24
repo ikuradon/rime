@@ -220,7 +220,8 @@ export class SharedMailbox {
       return false;
     let concurrentlyChanged = false;
     const wait = outcome.approval;
-    const ended = outcome.state !== "open" && outcome.state !== "awaiting_approval";
+    // Only the ends that the server names: a state that this version does not know can still change.
+    const ended = ["completed", "closed", "expired_with_response"].includes(outcome.state);
     // oxlint-disable-next-line eslint/max-lines-per-function -- Compare and construct the projected form in one transaction.
     const apply = (expected: SharedApprovalRow | undefined) =>
       this.update(
