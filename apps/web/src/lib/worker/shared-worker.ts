@@ -30,6 +30,7 @@ import {
   NEW_VERSION_TAG,
   newVersionNotice,
   NOTICE_SHARED_JOB,
+  NOTICE_WORKING,
   type NoticeSpec,
   UPDATE_TAG,
   updateNotice,
@@ -67,6 +68,8 @@ const commonDisplaySuperseded = new Error("common_display_superseded");
 const TURN_MS = 5_000;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
+/** How often a push reads whether the device that holds the request has finished it. */
+const ELSEWHERE_MS = 1_000;
 /**
  * B1: how long a job waits for its fence release (a readwrite of the main database, `job-writer.ts`) after its work
  * is done. The release has its own 2 s signal, but a release that is committing already does not end by it.
@@ -98,9 +101,17 @@ function endedAs({ state }: JobOutcome): KnownJob {
   return state === "expired_with_response" ? "expired" : "ended";
 }
 
+/** A plain wait, for `ms` milliseconds. */
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 interface Delivery {
   instance: string;
   deadline: number;
+  start: number;
   keepAlive?: (cleanup: Promise<void>) => void;
   confirming: Promise<boolean>;
   until: number;
@@ -112,6 +123,18 @@ interface Delivery {
   shown?: "general" | "quiet" | "final";
   /** The notice of this push was chosen before anything was known, so it does not say that the user is asked. */
   neutral?: boolean;
+  /** The request waits for the user, but there was no room for its own notice, or the list could not be read. */
+  withheld?: boolean;
+  /** This push has the request in hand, or has read that another device has it. */
+  working?: boolean;
+  /** Another device still had the request when this push stopped looking. */
+  elsewhere?: boolean;
+  /** The earlier push of the same request that still has it in hand. What it learns holds for this push too. */
+  front?: Delivery;
+}
+
+function neutralText(working: boolean): string {
+  return working ? NOTICE_WORKING : NOTICE_SHARED_JOB;
 }
 
 /** The notice of a push that shows none of the job's own. It says what this push has verified, and nothing more. */
@@ -120,11 +143,12 @@ function commonNotice(
   job: string,
   delivery: Delivery,
   silent: boolean,
+  working: boolean,
 ): NoticeSpec {
   const { asked, deadline } = delivery;
   const known = delivery.known ?? (asked === undefined ? undefined : "approval");
   const spec = updateNotice();
-  spec.options.body = known === undefined ? NOTICE_SHARED_JOB : JOB_NOTICES[known];
+  spec.options.body = known === undefined ? neutralText(working) : JOB_NOTICES[known];
   spec.options.renotify = false;
   if (known !== undefined && settled.has(known)) {
     delete spec.options.data;
@@ -201,6 +225,13 @@ export class SharedWorker {
   private readonly presentations = new Map<string, Promise<void>>();
   private readonly ticks = new Map<string, Promise<void>>();
   private readonly held = new Map<string, number>();
+  /**
+   * The push that has a request in hand, by the request's tag, until it has given the job's lock back. `done` settles
+   * earlier: when it has learned what it can.
+   */
+  private readonly inHand = new Map<string, { delivery: Delivery; done: Promise<void> }>();
+  /** When the storage and the server last answered for a request of this account. */
+  private readonly answered = new Map<string, number>();
 
   constructor(private readonly options: SharedWorkerOptions) {
     this.mailbox = new SharedMailbox(options.db);
@@ -213,11 +244,13 @@ export class SharedWorker {
     instance: string = crypto.randomUUID(),
   ): Promise<void> {
     const tag = jobTag(account, job);
+    const start = Date.now();
     const delivery: Delivery = {
       instance,
       deadline,
+      start,
       confirming: this.confirming(account, job),
-      until: Date.now() + PUSH_NOTICE_DEADLINE_MS,
+      until: start + PUSH_NOTICE_DEADLINE_MS,
       ...(keepAlive !== undefined && { keepAlive }),
     };
     this.options.diagnostic?.("push-received", job, { attempt: instance });
@@ -237,6 +270,8 @@ export class SharedWorker {
       // The neutral notice came first, and the server's reply that shows the approval never arrived.
       if (delivery.neutral === true && delivery.asked !== undefined && delivery.known === undefined)
         await this.showLate(tag, account, job, delivery.asked, delivery);
+      if (delivery.neutral === true && delivery.withheld === true)
+        await this.showWithheld(account, job, delivery);
       if (delivery.shown === undefined)
         this.options.diagnostic?.("notice-push-unshown", job, { attempt: delivery.instance });
     }
@@ -249,6 +284,7 @@ export class SharedWorker {
     delivery: Delivery,
   ): Promise<void> {
     if (delivery.shown !== undefined) return;
+    if (this.learnFromFront(delivery)) return this.showCommon(account, job, delivery);
     // The approval's own notice may be on its way in this queue. Anything else that is known needs no job notice.
     if (delivery.known !== undefined && delivery.known !== "approval")
       return this.showCommon(account, job, delivery);
@@ -273,6 +309,19 @@ export class SharedWorker {
     await this.present(tag, (release) =>
       this.showAsked(account, job, asked, delivery, release, true),
     ).catch(() => {});
+  }
+
+  /** The neutral notice of this push asks for nothing, so the common one follows it and says that the user is needed. */
+  private async showWithheld(account: string, job: string, delivery: Delivery): Promise<void> {
+    const { shown } = delivery;
+    delivery.known ??= "approval";
+    if (delivery.known !== "approval") return;
+    delete delivery.common;
+    delete delivery.shown;
+    delivery.until = Date.now() + COMMON_ATTEMPTS * COMMON_ATTEMPT_MS;
+    await this.showCommon(account, job, delivery);
+    // The push has had its notice, whatever became of this one.
+    if (shown !== undefined) delivery.shown ??= shown;
   }
 
   /** The approval notice from memory, while the server's reply or the stored form is still missing. */
@@ -307,6 +356,7 @@ export class SharedWorker {
         )) !== undefined
       )
         return;
+      delivery.withheld = true;
     }
     await this.showCommon(account, job, delivery);
   }
@@ -323,7 +373,7 @@ export class SharedWorker {
     const { deadline, keepAlive } = delivery;
     const tag = jobTag(account, job);
     const spec = jobNotice(account, job, deadline, false);
-    spec.options.body = NOTICE_SHARED_JOB;
+    spec.options.body = neutralText(this.isWorking(account, delivery));
     spec.options.renotify = false;
     spec.link = true;
     const attempt = { attempt: delivery.instance };
@@ -444,8 +494,16 @@ export class SharedWorker {
     silent: boolean,
     reason: NoticeReason,
   ): Promise<void> {
-    const spec = commonNotice(account, job, delivery, silent);
-    delivery.neutral = delivery.asked === undefined && delivery.known === undefined;
+    const spec = commonNotice(
+      account,
+      job,
+      delivery,
+      // The push that has the request in hand has shown the approval itself.
+      silent || (delivery.known === "approval" && delivery.front?.shown === "final"),
+      this.isWorking(account, delivery),
+    );
+    const neutral = delivery.asked === undefined && delivery.known === undefined;
+    if (neutral) delivery.neutral = true;
     // oxlint-disable-next-line eslint/no-await-in-loop -- each retry gets its own bounded OS attempt
     for (let i = 0; i < COMMON_ATTEMPTS && delivery.shown === undefined; i++) {
       // iOS may stop the worker past the deadline. A push without any notice counts against the subscription, so the
@@ -460,24 +518,30 @@ export class SharedWorker {
         beforeIssue: () => {
           if (delivery.shown !== undefined || (i > 0 && Date.now() >= delivery.until))
             throw commonDisplaySuperseded;
+          // Only now: if the push has its notice already, this one is not shown and that one stays the last word.
+          delivery.neutral = neutral;
         },
       }).then((shown) => {
         if (shown) {
           delivery.shown ??= "quiet";
-          const cleanup = (async () => {
-            await this.within(this.reserveCommon(instance), FALLBACK_QUEUE_MS);
-          })();
-          try {
-            delivery.keepAlive?.(cleanup);
-          } catch {
-            // An OS result can arrive after the push event has ended.
-          }
+          this.cleanupCommon(instance, delivery);
         }
         return shown;
       });
       // oxlint-disable-next-line eslint/no-await-in-loop -- wait for success or this attempt's deadline
       if ((await this.within(display, Math.min(COMMON_ATTEMPT_MS, remaining))) === null)
         this.options.diagnostic?.("notice-display-timeout", job, { attempt: instance });
+    }
+  }
+
+  private cleanupCommon(instance: string, { keepAlive }: Delivery): void {
+    const cleanup = (async () => {
+      await this.within(this.reserveCommon(instance), FALLBACK_QUEUE_MS);
+    })();
+    try {
+      keepAlive?.(cleanup);
+    } catch {
+      // An OS result can arrive after the push event has ended.
     }
   }
 
@@ -853,7 +917,6 @@ export class SharedWorker {
     /* oxlint-enable eslint/no-await-in-loop */
   }
 
-  // oxlint-disable-next-line eslint/max-lines-per-function -- the retries, the fence and the outcome share one job lock
   private async job(
     account: string,
     job: string,
@@ -861,15 +924,61 @@ export class SharedWorker {
     start = delivery !== undefined,
   ): Promise<void> {
     try {
-      const attempts = delivery === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
-      // oxlint-disable eslint/no-await-in-loop -- give a colliding push a short, bounded wait
-      for (let attempt = 0; attempt < attempts; attempt++) {
-        if (attempt !== 0)
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, PUSH_LOCK_DELAY_MS);
-          });
-        const acquired = await this.withJob(account, job, async (writer) => {
-          await this.inTurn(account, (pass) =>
+      if (await this.tryLock(account, job, delivery, start)) return;
+      // B1 (t442 option 6): another SW global holds this job's lock (it may be frozen inside the job).
+      this.options.diagnostic?.(
+        "job-lock-busy",
+        job,
+        delivery === undefined ? {} : { attempt: delivery.instance },
+      );
+      if (delivery === undefined) return;
+      // The earlier push claimed the request, so this one only reads. A third push may be faster: then wait for that.
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one earlier push after the other, inside this push's 5 s
+      while (await this.waitForFront(account, job, delivery))
+        // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+        if (await this.tryLock(account, job, delivery, false)) return;
+    } catch (error) {
+      // Another device has the request (`conflict`): the storage and the server did answer.
+      if (!isApiError(error, "conflict")) this.answered.delete(account);
+      if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
+      else {
+        const mismatch = error instanceof SyncRulesMismatch;
+        this.options.diagnostic?.(mismatch ? "rules-mismatch" : "job-failed", job);
+        this.options.report?.("approval.job", error);
+        if (mismatch) await this.showNewVersion(account, job, delivery);
+      }
+    }
+  }
+
+  /** `tryJob`, with a short, bounded wait for a colliding push. */
+  private async tryLock(
+    account: string,
+    job: string,
+    delivery: Delivery | undefined,
+    start: boolean,
+  ): Promise<boolean> {
+    const attempts = delivery === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
+    /* oxlint-disable eslint/no-await-in-loop -- one attempt after the other */
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt !== 0) await pause(PUSH_LOCK_DELAY_MS);
+      if (await this.tryJob(account, job, delivery, start)) return true;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    return false;
+  }
+
+  /** `false` if another holder has the job's lock. */
+  private async tryJob(
+    account: string,
+    job: string,
+    delivery: Delivery | undefined,
+    start: boolean,
+  ): Promise<boolean> {
+    const tag = jobTag(account, job);
+    try {
+      return await this.withJob(account, job, (writer) =>
+        this.holding(tag, delivery, (watched) =>
+          this.inTurn(account, (pass) =>
             this.bounded(async (session, signal) => {
               if (session.account !== account) return;
               if (session.writer === undefined) {
@@ -880,6 +989,7 @@ export class SharedWorker {
               }
               const outcome = await session.jobs.outcome(job);
               signal.throwIfAborted();
+              this.answered.set(account, Date.now());
               // Test builds only: the condition folds to false in every other build, which drops the hook's call.
               const scoped =
                 // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
@@ -889,27 +999,129 @@ export class SharedWorker {
                   ? (this.options.pushSignal?.(signal) ?? signal)
                   : signal;
               await this.process(session, outcome, scoped, delivery, start, pass);
+              if (watched && delivery !== undefined)
+                await this.watchOn(session, outcome, delivery, pass);
             }, writer),
-          );
-        });
-        if (acquired) return;
-      }
-      // oxlint-enable eslint/no-await-in-loop
-      // B1 (t442 option 6): another SW global holds this job's lock (it may be frozen inside the job).
-      this.options.diagnostic?.(
-        "job-lock-busy",
-        job,
-        delivery === undefined ? {} : { attempt: delivery.instance },
+          ),
+        ),
       );
-    } catch (error) {
-      if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
-      else {
-        const mismatch = error instanceof SyncRulesMismatch;
-        this.options.diagnostic?.(mismatch ? "rules-mismatch" : "job-failed", job);
-        this.options.report?.("approval.job", error);
-        if (mismatch) await this.showNewVersion(account, job, delivery);
-      }
+    } finally {
+      // Not before the lock is free: until then, a later push that finds it busy knows whom to wait for.
+      if (delivery !== undefined && this.inHand.get(tag)?.delivery === delivery)
+        this.inHand.delete(tag);
     }
+  }
+
+  /**
+   * While `work` runs, later pushes of the same request find this one and wait for what it learns. `watched`: this
+   * push takes over from one that was looking for the end of another device's work.
+   */
+  private async holding<T>(
+    tag: string,
+    delivery: Delivery | undefined,
+    work: (watched: boolean) => Promise<T>,
+  ): Promise<T> {
+    if (delivery === undefined) return work(false);
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    this.inHand.set(tag, { delivery, done });
+    const watched = delivery.front?.elsewhere === true;
+    delete delivery.front;
+    delivery.working = true;
+    try {
+      return await work(watched);
+    } finally {
+      delivery.working = delivery.elsewhere === true;
+      resolve();
+    }
+  }
+
+  /**
+   * An earlier push has this request in hand: wait for its result while this push may still wait with its notice.
+   * `true`: it let go, and this push has to read the request itself. Either the earlier one learned nothing (the
+   * request can have moved on since its last read, and the server may have sent this push to say so), or the request
+   * waits for the user and the earlier push has not shown its approval notice.
+   */
+  private async waitForFront(account: string, job: string, delivery: Delivery): Promise<boolean> {
+    const entry = this.inHand.get(jobTag(account, job));
+    if (entry === undefined) return false;
+    const front = entry.delivery;
+    delivery.front = front;
+    await Promise.race([entry.done, pause(this.budgetLeft(delivery))]);
+    if (delivery.shown !== undefined || this.budgetLeft(delivery) === 0) return false;
+    if (front.known === "approval" && front.shown !== "final") {
+      delivery.known = "approval";
+      return true;
+    }
+    if (!this.learnFromFront(delivery)) return true;
+    await this.showCommon(account, job, delivery);
+    return false;
+  }
+
+  /** `true`: the push that has the request in hand knows what this one can say. */
+  private learnFromFront(delivery: Delivery): boolean {
+    const { front } = delivery;
+    const known = front?.known ?? (front?.asked === undefined ? undefined : "approval");
+    if (known === undefined) return false;
+    delivery.known = known;
+    return true;
+  }
+
+  private budgetLeft({ start }: Delivery): number {
+    return Math.max(0, start + PUSH_NOTICE_BUDGET_MS - Date.now());
+  }
+
+  /** Whether the request is in work, or in line behind one that is: storage and server have answered meanwhile. */
+  private isWorking(account: string, delivery: Delivery): boolean {
+    const { working, start } = delivery.front ?? delivery;
+    return working === true && (this.answered.get(account) ?? -1) >= start;
+  }
+
+  /** The earlier push stopped looking because its own time was over: go on, if the other device still has the request. */
+  private async watchOn(
+    session: SharedSession,
+    { job_id: job, state, approval, lease_expires_at: lease }: JobOutcome,
+    delivery: Delivery,
+    pass: () => void,
+  ): Promise<void> {
+    if (state !== "open" || approval !== undefined || lease === undefined) return;
+    pass();
+    await this.watchElsewhere(session, job, delivery);
+  }
+
+  /**
+   * Another device has this request, and the server sends no push when that one finishes it. So this push looks for the
+   * end while it may still wait with its notice. It only reads.
+   */
+  private async watchElsewhere(
+    { jobs }: SharedSession,
+    job: string,
+    delivery: Delivery,
+  ): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop -- one read at a time, until the notice is due */
+    for (;;) {
+      await pause(Math.min(ELSEWHERE_MS, this.budgetLeft(delivery)));
+      if (delivery.shown !== undefined || this.budgetLeft(delivery) === 0) break;
+      const outcome = await Promise.race([
+        jobs.outcome(job).catch(() => null),
+        pause(this.budgetLeft(delivery)).then(() => null),
+      ]);
+      if (outcome === null) {
+        // Too late, or unknown: then the notice says nothing about the request.
+        if (this.budgetLeft(delivery) === 0) break;
+        return;
+      }
+      if (outcome.state === "awaiting_approval") {
+        delivery.known = "approval";
+        return;
+      }
+      if (outcome.state !== "open") {
+        delivery.known = endedAs(outcome);
+        return;
+      }
+      if (outcome.lease_expires_at === undefined) return;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    delivery.elsewhere = true;
   }
 
   /**
@@ -993,11 +1205,19 @@ export class SharedWorker {
     const wait = outcome.approval;
     if (wait === undefined || !openOutcome(outcome)) {
       if (outcome.state === "open" && start) {
-        const result = await session.run(outcome, (asked) => {
-          if (delivery === undefined) return;
-          if (asked === undefined) delete delivery.asked;
-          else delivery.asked = asked;
-        });
+        const result = await session
+          .run(outcome, (asked) => {
+            if (delivery === undefined) return;
+            if (asked === undefined) delete delivery.asked;
+            else delivery.asked = asked;
+          })
+          .catch(async (error: unknown) => {
+            if (delivery !== undefined && isApiError(error, "conflict")) {
+              pass();
+              await this.watchElsewhere(session, job, delivery);
+            }
+            throw error;
+          });
         pass();
         await this.after(session, outcome, result, signal, delivery);
       } else if (outcome.state !== "open") {
@@ -1356,7 +1576,8 @@ export class SharedWorker {
       signal.throwIfAborted();
       if (deadline <= jobs.api.now()) return expire();
       if ("reason" in lookup || replaced === null) {
-        if (delivery !== undefined)
+        if (delivery !== undefined) {
+          delivery.withheld = true;
           await this.showCommon(
             account,
             job,
@@ -1364,6 +1585,7 @@ export class SharedWorker {
             false,
             "reason" in lookup ? lookup.reason : "storage-unavailable",
           );
+        }
         return;
       }
       const shown = lookup.notices;
@@ -1391,6 +1613,8 @@ export class SharedWorker {
             );
           }))
       ) {
+        // Until the approval's own notice is on the screen, the end of the push has to announce it.
+        if (delivery !== undefined) delivery.withheld = true;
         if (
           (await this.clearForDisplay(shown, tag, job, {
             instance: delivery?.instance,
@@ -1408,6 +1632,7 @@ export class SharedWorker {
           delivery,
         );
         if (shownInstance === undefined) return;
+        if (delivery !== undefined) delivery.withheld = false;
       }
       signal.throwIfAborted();
       if (replaced?.instance !== undefined)
