@@ -142,13 +142,12 @@ async fn stored_pushes_and_answers_leave_without_waiting_for_the_timer() {
 
   // A request that arrives while a batch is out waits for that batch, and for nothing else.
   client.request("second").await;
-  while f
-    .store
-    .due_jobs(1, f.files.clock.clone())
-    .await
-    .unwrap()
-    .is_empty()
-  {}
+  let due = || f.store.due_jobs(1, f.files.clock.clone());
+  while due().await.unwrap().is_empty() {}
+  // Taking and sending a push needs only a few turns of the store's one writer. A second batch gets enough of them here.
+  for _ in 0..10 {
+    assert_eq!(due().await.unwrap().len(), 1);
+  }
   assert!(pushes.try_recv().is_err(), "two batches at once");
   answer_first.send(PushOutcome::Accepted).unwrap();
   let (second, answer_second) = at_once("push stored during a batch", pushes.recv())
