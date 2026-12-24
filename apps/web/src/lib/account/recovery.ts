@@ -27,6 +27,7 @@ import {
   completeRegistrationCancellation,
   inspectRegistrationCancellation,
 } from "../storage/index.ts";
+import { revokedAfterRefusal } from "./own-revocation.ts";
 import { RECOVERY_KIT_NAME } from "./recovery-names.ts";
 import { openPermissionLog, type PermissionLogOptions } from "../sync/log.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
@@ -93,6 +94,10 @@ export class RecoveryBrowser {
     private attempt?: RecipientEnrollment,
   ) {}
 
+  /**
+   * Resumes this browser's recovery, or starts one in a browser without a device (`canStart`). A device that was revoked
+   * counts as none: a browser that does not know of it yet learns it here, from the server's proof only (t549).
+   */
   static async open(
     wasm: KitWasm,
     db: DbSource,
@@ -101,6 +106,31 @@ export class RecoveryBrowser {
     fetcher?: typeof fetch,
     signal?: AbortSignal,
     protocol: 1 | 2 = jobProtocol,
+  ): Promise<RecoveryBrowser> {
+    const opening = () =>
+      RecoveryBrowser.openSaved(wasm, db, origin, canStart, fetcher, signal, protocol);
+    try {
+      return await opening();
+    } catch (error) {
+      const server = {
+        origin,
+        protocol,
+        ...(fetcher === undefined ? {} : { fetcher }),
+        ...(signal === undefined ? {} : { signal }),
+      };
+      if (!canStart || !(await revokedAfterRefusal(error, wasm, db, server))) throw error;
+    }
+    return opening();
+  }
+
+  private static async openSaved(
+    wasm: KitWasm,
+    db: DbSource,
+    origin: string,
+    canStart: boolean,
+    fetcher: typeof fetch | undefined,
+    signal: AbortSignal | undefined,
+    protocol: 1 | 2,
   ): Promise<RecoveryBrowser> {
     const lease = await acquireRegistration(db, {
       kind: "recover",

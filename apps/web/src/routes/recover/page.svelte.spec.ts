@@ -12,6 +12,9 @@ const resume = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 const opening = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
 const platform = vi.hoisted(() => ({ reason: null as "install" | "version" | null }));
 
+const revoked = vi.hoisted(() => vi.fn<() => Promise<boolean>>(() => Promise.resolve(false)));
+
+vi.mock("../../lib/account/own-revocation.ts", () => ({ revokedAfterRefusal: revoked }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("$app/navigation", () => ({ beforeNavigate: () => {}, replaceState: () => {} }));
 vi.mock("../../lib/account/recovery-runtime.ts", async (original) => ({
@@ -63,6 +66,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   resume.mockReset();
   opening.mockReset().mockResolvedValue();
+  revoked.mockReset().mockResolvedValue(false);
   platform.reason = null;
   location.hash = "";
   window.opener = null;
@@ -205,10 +209,38 @@ test("a failure with a device key in the storage keeps the way to resume", async
   expect(screen.queryByText(START_AGAIN)).toBeNull();
 });
 
-test("while the kit page waits for the saved file, the tab in front names that page and its button", async () => {
+const KIT_REVOKED = /キットが失効しています/u;
+
+async function refusedResume(): Promise<void> {
+  await begun();
+  opening.mockRejectedValue(new ApiFailure("forbidden", 403));
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を再開" }));
+}
+
+test("a browser whose device was revoked says that, not that the kit may be revoked", async () => {
+  revoked.mockResolvedValue(true);
+  await refusedResume();
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "このブラウザの端末は失効しているため、続きから再開できません。",
+  );
+  expect(screen.queryByText(KIT_REVOKED)).toBeNull();
+  expect(screen.queryByRole("button", { name: "復旧を再開" })).toBeNull();
+  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
+});
+
+test("a refusal that could not be checked blames the connection, not the kit", async () => {
+  revoked.mockRejectedValue(new ApiFailure("network"));
+  await refusedResume();
+  expect((await screen.findByRole("alert")).textContent).toContain("サーバーに接続できません。");
+  expect(screen.queryByText(KIT_REVOKED)).toBeNull();
+  expect(screen.getByRole("button", { name: "復旧を再開" })).toBeTruthy();
+});
+
+test("while the kit page waits for the saved file, the tab in front names that page", async () => {
   resume.mockResolvedValue(true);
   fromKitPage("replace-");
   expect(
-    await screen.findByText(/キットのページのタブに戻ってください。.*「新しいキットを保存」/u),
+    await screen.findByText(/^キットのページのタブに戻り、そこに出る案内のとおりに/u),
   ).toBeTruthy();
 });
