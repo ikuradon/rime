@@ -158,7 +158,11 @@ function notificationEvents(cdp) {
       if (eventName !== "Notification displayed") return [];
       const general = eventMetadata.some(
         ({ key, value }) =>
-          key === "Body" && value === "要求を受け取りました。開くと状況を確認できます",
+          key === "Body" &&
+          [
+            "要求を受け取りました。開くと状況を確認できます",
+            "要求を処理しています。開くと状況を確認できます",
+          ].includes(value),
       );
       return [{ ...identity, kind: general === true ? "general" : "displayed" }];
     });

@@ -43,6 +43,7 @@ import {
 import { openSharedSession } from "../../../apps/web/src/lib/worker/shared-session.ts";
 import { SharedMailbox } from "../../../apps/web/src/lib/worker/shared-mailbox.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
+import { JOB_NOTICES } from "../../../apps/web/src/lib/worker/notice.ts";
 import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
 import { parsePushMessage } from "../../../apps/web/src/lib/worker/payload.ts";
 import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
@@ -1392,4 +1393,168 @@ test.skipIf(!e2eEnabled)(
   "F2 U18/U20: a stopped follower's replay history is confirmed from outcome across rotation",
   () => sharedFlow(true),
   90_000,
+);
+
+/** A browser of its own: a real session with this device's key, and the notices that it shows. */
+async function browser(
+  { server, wasm: signerWasm }: Awaited<ReturnType<typeof launchSignerFixture>>,
+  account: string,
+  device: Awaited<ReturnType<typeof pair>>,
+  transport: typeof fetch,
+) {
+  const wasm = await wasmForSync();
+  const { signer_key: signerKey, user_key: userKey } = await devices(server.signed(device.key));
+  const texts: (string | undefined)[] = [];
+  const journal = new Map<string, Response>();
+  const notifier = new NotificationCleanup(
+    {
+      getNotifications: () => Promise.resolve([]),
+      showNotification: (_title, options) => {
+        texts.push(options?.body);
+        return Promise.resolve();
+      },
+    },
+    {
+      has: () => Promise.resolve(journal.size > 0),
+      open: () =>
+        Promise.resolve({
+          keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+          match: (url) => Promise.resolve(journal.get(url)?.clone()),
+          put: (url, response) => {
+            journal.set(url, response.clone());
+            return Promise.resolve();
+          },
+          delete: (url) => Promise.resolve(journal.delete(url)),
+        }),
+    },
+    server.publicOrigin,
+  );
+  const { db, key, anchor } = device;
+  const worker = new SharedWorker({
+    db,
+    origin: server.publicOrigin,
+    locks: new SharedLocks(),
+    notifier,
+    syncClock: () => Promise.resolve(true),
+    changed: () => Promise.resolve(),
+    open: async (signal, releaseSignal, release, jobWriter) => {
+      const ref = await observeCurrentDevice(
+        db,
+        server.publicOrigin,
+        { key: key.publicKey, account },
+        signal,
+      );
+      if (ref === undefined || jobWriter === undefined) return null;
+      if (!(await fenceJob(db, jobWriter, ref, signal))) return null;
+      const api = server.signed(key, gatedFetch(signal, releaseSignal, transport, release));
+      const opened = { api, db, key, anchor, signal, signerKey, jobWriter };
+      const log = openPermissionLog({ ...opened, wasm, accountId: account, current: ref });
+      const signer = new Signer({
+        api,
+        accountId: account,
+        userKey,
+        signerKey,
+        db,
+        wasm: signerWasm,
+        log,
+        jobWriter,
+      });
+      return {
+        account,
+        device: key.publicKey,
+        jobs: new Jobs(api),
+        log,
+        writer: jobWriter,
+        run: (outcome, asking) => signer.handleShared(outcome, asking),
+        close() {},
+      };
+    },
+  });
+  return { worker, texts };
+}
+
+test.skipIf(!e2eEnabled)(
+  "t552: of two devices that get the same push, the one that comes second says that the request is finished",
+  async () => {
+    const fixture = await launchSignerFixture(true, "shared");
+    const trusted = getCACertificates("default");
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    const pool = new SimplePool({ enablePing: false });
+    const { server } = fixture;
+    const first = await owner(server, 0);
+    const opened: Awaited<ReturnType<typeof pair>>[] = [first];
+    try {
+      await rotate(first.log, await rotationVersion(first.log, first.key.publicKey));
+      const second = await pair(server, first.account, first, (await current(first.log)).anchor);
+      opened.push(second);
+      await rotate(first.log, await rotationVersion(first.log, first.key.publicKey));
+      const issued = await first.log.issueBunkerSecret(
+        await current(first.log),
+        expandTemplate("broad", null),
+      );
+      if (issued.result !== "appended") throw new Error("Missing bunker secret");
+      const api = server.signed(first.key);
+      const { signer_key: signerKey } = await devices(api);
+      const claims: string[] = [];
+      const deliveries: Promise<string>[] = [];
+      const devicesOf = await Promise.all(
+        opened.map(async (device) => {
+          const { worker, texts } = await browser(
+            fixture,
+            first.account,
+            device,
+            async (input, init) => {
+              const { pathname } = new URL(requestUrl(input));
+              if (pathname.endsWith("/claim")) claims.push(device.key.publicKey);
+              // The other device looks at the request while this one is still at work.
+              if (pathname.endsWith("/complete")) await delay(1500);
+              return fetch(input, init);
+            },
+          );
+          await fixture.push.subscribe(server.signed(device.key), (value) => {
+            const push = parsePushMessage(value);
+            if (push?.type !== "job") return Promise.resolve();
+            const handled = worker.push(push);
+            deliveries.push(handled.then(() => push.job_id));
+            return handled;
+          });
+          return texts;
+        }),
+      );
+      await delay(1100);
+      const app = generateSecretKey();
+      const request = async (id: string, method: string, params: string[]) => {
+        const before = deliveries.length;
+        const content = nip44.encrypt(
+          JSON.stringify({ id, method, params }),
+          nip44.utils.getConversationKey(app, signerKey),
+        );
+        const event = { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content };
+        await Promise.any(pool.publish([fixture.builtin], finalizeEvent(event, app)));
+        await expect.poll(() => deliveries.length, { timeout: 8000 }).toBe(before + 2);
+        const [job] = await Promise.all(deliveries.slice(before));
+        if (job === undefined) throw new Error("No delivery");
+        return job;
+      };
+      await request("two-connect", "connect", [signerKey, issued.secret]);
+      claims.length = 0;
+      for (const texts of devicesOf) texts.length = 0;
+      const job = await request("two-sign", "sign_event", [
+        JSON.stringify({ kind: 1, content: "two devices", tags: [], created_at: api.now() }),
+      ]);
+      expect(await new Jobs(api).outcome(job)).toMatchObject({ state: "completed" });
+      expect(new Set(devicesOf.map((texts) => texts.join(" / ")))).toEqual(
+        new Set([JOB_NOTICES.automatic, JOB_NOTICES.handled]),
+      );
+      // The second one asked for the request once, and after that it only read.
+      expect(claims).toHaveLength(2);
+      expect(new Set(claims)).toEqual(new Set(opened.map(({ key }) => key.publicKey)));
+    } finally {
+      pool.destroy();
+      dispose(...opened);
+      await server.close();
+      setDefaultCACertificates(trusted);
+    }
+  },
+  60_000,
 );

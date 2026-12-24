@@ -11,6 +11,8 @@ export const NOTICE_TITLE = "Rime";
 export const NOTICE_JOB = "署名の要求があります";
 /** 結果がまだ分からないとき。自動で処理しても、承認が要っても、期限が切れても本当になる文だけを使う。 */
 export const NOTICE_SHARED_JOB = "要求を受け取りました。開くと状況を確認できます";
+/** 5 秒で終わらなかったが、処理が進んでいる（または順番を待っている）と確かめたとき。後で終わっても、確認を求めない文にする。 */
+export const NOTICE_WORKING = "要求を処理しています。開くと状況を確認できます";
 export const NOTICE_ASK = "確認が必要な要求があります。開いて内容を確かめてください";
 export const NOTICE_UPDATE = "アカウントの更新があります";
 
