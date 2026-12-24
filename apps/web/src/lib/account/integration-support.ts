@@ -339,6 +339,7 @@ export async function launchDeviceServer(
       | "RIME_RELAY_URL"
       | "RIME_RELAY_DEV_LOOPBACK_CA_FILE"
       | "RIME_RELAY_ALLOW"
+      | "RIME_RELAY_CONFIG"
       | "RIME_PUSH_DEV_LOOPBACK_CA_FILE"
       | "LD_PRELOAD"
       | "STORAGE_FAULT_FILE"

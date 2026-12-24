@@ -413,7 +413,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   }
 
   beforeAll(async () => {
-    fixture = await launchSignerFixture(true, "legacy");
+    fixture = await launchSignerFixture(true, "legacy", false, { manyApps: true });
     setDefaultCACertificates([...trusted, fixture.ca]);
     d1 = await owner(fixture.server, 0);
     const { user_key, signer_key } = await devices(fixture.server.signed(d1.key));

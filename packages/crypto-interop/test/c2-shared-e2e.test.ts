@@ -693,7 +693,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
 
   beforeAll(async () => {
-    fixture = await launchSignerFixture(true);
+    fixture = await launchSignerFixture(true, undefined, false, { manyApps: true });
     setDefaultCACertificates([...trusted, fixture.ca]);
     vi.stubGlobal("navigator", { locks: new SharedLocks() });
     await startAccount();

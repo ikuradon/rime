@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use super::*;
 use crate::store::jobs::{
-  ApprovalPush, ClaimPairs, JobAccess, JobError, OutboundJobInput, OutboxEntry, SignIntent,
-  SignPurpose,
+  ApprovalPush, ClaimPairs, Completion, JobAccess, JobError, OutboundJobInput, OutboxEntry,
+  SignIntent, SignPurpose,
 };
 
 const JOB: Id = [70; 32];
@@ -316,6 +316,65 @@ async fn refuse_confirmations(store: &Store, refuse: bool) {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn a_stored_session_change_counts_although_the_local_confirmation_fails() {
+  use crate::ports::KnownClients as _;
+  use rime_api::{SessionBegin, SessionEnd, SessionUpdate};
+  for logout in [false, true] {
+    let files = Files::new();
+    let mut db = files.open();
+    waiting_for_approval(&mut db);
+    let (signer, event): (Id, Vec<u8>) = db
+      .main
+      .query_row(
+        "SELECT signer_key, event FROM jobs JOIN job_approval_waits ON job_id = id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .unwrap();
+    if logout {
+      db.main
+        .execute(
+          "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, 'known', NULL, ?3, ?4)",
+          params![signer, CLIENT, DEVICE, NOW],
+        )
+        .unwrap();
+      db.load_session_snapshot().unwrap();
+    }
+    let known = |db: &Database| {
+      db.known.is_known(
+        &nostr::prelude::PublicKey::from_byte_array(signer),
+        &nostr::prelude::PublicKey::from_byte_array(CLIENT),
+      )
+    };
+    assert_eq!(known(&db), logout);
+    db.local
+      .execute_batch(
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON ratchet
+           BEGIN SELECT RAISE(ABORT, 'full'); END;",
+      )
+      .unwrap();
+    let completion = Completion {
+      body_hash: [1; 32],
+      event: serde_json::from_slice(&event).unwrap(),
+      relays: Vec::new(),
+      session: Some(SessionUpdate {
+        relays: None,
+        begin: (!logout).then_some(SessionBegin {
+          client_generation: 0,
+        }),
+        end: logout.then_some(SessionEnd::Logout),
+      }),
+    };
+    assert!(matches!(
+      db.finish_leased_job(&access(), completion, NOW),
+      Err(JobError::Storage(_))
+    ));
+    assert_eq!(job_state(&db, JOB), "completed");
+    assert_eq!(known(&db), !logout);
+  }
 }
 
 /// Leaves an answer in the main database that `local.db` has not confirmed.
