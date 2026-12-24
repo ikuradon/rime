@@ -9,6 +9,8 @@ const store = STORES.approvalMailbox;
 const replacement = "approval-notification-replacement";
 const cleanup = "job-notification-cleanup";
 const keepMs = 48 * 60 * 60 * 1000;
+/** Longer than a request stays in the log after its end (`validUntilMax`). Afterwards it costs one more look. */
+const doneMs = 2 * 60 * 60 * 1000;
 
 interface Job {
   account: string;
@@ -92,6 +94,10 @@ export interface CleanupIntent extends Job {
   expiresAt: number;
   device?: string;
   revision?: number;
+  /** The server said that the request has ended. */
+  ended?: true;
+  /** It has ended and this clean-up was carried out: the entry stays only so that nobody asks for the request again. */
+  done?: true;
 }
 
 function isReplacement(value: unknown): value is ApprovalReplacement {
@@ -122,6 +128,7 @@ export function recordCleanup(
   { account, job }: Job,
   fence?: number,
   ref?: CurrentDeviceRef,
+  ended = false,
 ): void {
   const through = Date.now();
   const intent: CleanupIntent = {
@@ -131,6 +138,7 @@ export function recordCleanup(
     through,
     ...(fence === undefined ? {} : { fence }),
     ...(ref === undefined ? {} : { device: ref.key, revision: ref.revision }),
+    ...(ended ? { ended } : {}),
     expiresAt: through + keepMs,
   };
   const mailbox = tx.objectStore(store);
@@ -267,41 +275,66 @@ export class NotificationMailbox {
   }
 
   forgetReplacement({ account, job }: Job, instance: string, signal?: AbortSignal): Promise<void> {
-    return this.remove([replacement, account, job], "instance", instance, signal);
-  }
-
-  cleanups(): Promise<CleanupIntent[]> {
-    return transact<CleanupIntent[]>(this.db, [store], "readonly", [], (tx, done) => {
-      onSuccess<unknown[]>(
-        tx.objectStore(store).getAll(IDBKeyRange.bound([cleanup], [cleanup, []])),
-        (values) => {
-          done(values.filter((value) => isCleanup(value)));
-        },
-      );
-    });
-  }
-
-  finishCleanup({ account, job, id }: CleanupIntent): Promise<void> {
-    return this.remove([cleanup, account, job], "id", id);
-  }
-
-  private remove(
-    key: string[],
-    field: "id" | "instance",
-    id: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
+    const key = [replacement, account, job];
     return commit(
       this.db,
       "approval",
       (tx) => {
         const mailbox = tx.objectStore(store);
         onSuccess<unknown>(mailbox.get(key), (entry) => {
-          if (isRecord(entry) && entry[field] === id) mailbox.delete(key);
+          if (isRecord(entry) && entry["instance"] === instance) mailbox.delete(key);
         });
       },
       signal,
     );
+  }
+
+  /** The clean-ups that still have to be carried out. */
+  cleanups(): Promise<CleanupIntent[]> {
+    return this.intents((entry) => entry.done !== true);
+  }
+
+  /** The requests that this registration of the device knows to have ended, and that are cleaned up. */
+  async finished({ account, key, revision }: CurrentDeviceRef): Promise<string[]> {
+    const done = await this.intents(
+      (entry) =>
+        entry.done === true &&
+        entry.account === account &&
+        entry.device === key &&
+        entry.revision === revision,
+    );
+    return done.map(({ job }) => job);
+  }
+
+  private intents(wanted: (entry: CleanupIntent) => boolean): Promise<CleanupIntent[]> {
+    return transact<CleanupIntent[]>(this.db, [store], "readonly", [], (tx, done) => {
+      onSuccess<unknown[]>(
+        tx.objectStore(store).getAll(IDBKeyRange.bound([cleanup], [cleanup, []])),
+        (values) => {
+          done(values.filter((value): value is CleanupIntent => isCleanup(value) && wanted(value)));
+        },
+      );
+    });
+  }
+
+  finishCleanup({ account, job, id }: CleanupIntent): Promise<void> {
+    const key = [cleanup, account, job];
+    return commit(this.db, "approval", (tx) => {
+      const mailbox = tx.objectStore(store);
+      onSuccess<unknown>(mailbox.get(key), (entry) => {
+        if (!isCleanup(entry) || entry.id !== id) return;
+        const now = Date.now();
+        if (entry.ended === true)
+          mailbox.put({ ...entry, done: true, expiresAt: now + doneMs }, key);
+        else mailbox.delete(key);
+        onSuccess(mailbox.index("expires").openCursor(IDBKeyRange.upperBound(now)), (cursor) => {
+          if (cursor === null) return;
+          const old: unknown = cursor.value;
+          if (isCleanup(old) && old.done === true) cursor.delete();
+          cursor.continue();
+        });
+      });
+    });
   }
 }
 

@@ -14,6 +14,7 @@ import { displayHash } from "../sync/shared-wire.ts";
 import { STORES, observeCurrentDevice, saveNotificationSetting } from "../storage/index.ts";
 import {
   rawCommit,
+  rawGet,
   rawPut,
   freshFactory,
   hex,
@@ -110,6 +111,8 @@ async function rig() {
     return Promise.resolve({ result: "appended", seq: 2 });
   });
   const paired = vi.fn<NonNullable<PermissionSnapshot["pairing"]>>();
+  /** What the log has decided and not settled yet. */
+  const unsettled = new Map<string, unknown>();
   const catchUp: PermissionLog["catchUp"] = () =>
     Promise.resolve({
       result: "current",
@@ -117,7 +120,7 @@ async function rig() {
         shared,
         members: [device],
         lastNarrowing: () => narrowing,
-        pending: new Map(),
+        pending: unsettled,
         pairing: paired,
       } as unknown as PermissionSnapshot,
     });
@@ -187,6 +190,7 @@ async function rig() {
     shared,
     current,
     paired,
+    unsettled,
     make,
     outcome(next: JobOutcome) {
       outcome = next;
@@ -3478,15 +3482,44 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 
+  test("a push that takes over from one that got no claim claims the request once no device has it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(100);
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValueOnce(new ApiFailure("conflict", 409, 8000));
+      setTimeout(() => {
+        // The other device stopped, and its lease ran out.
+        p.outcomes.set(job, openJob(job));
+      }, 2000);
+      await Promise.all([p.send(job), sleep(1500).then(() => p.send(job))]);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB, JOB_NOTICES.automatic]);
+      expect(p.run).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  test("a push that takes over from one that had the claim and gave it back claims nothing", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(1000);
+        return { kind: "released" };
+      });
+      await Promise.all([p.send(job), p.send(job), p.send(job)]);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
   test("the takeover waits for the lock, which the earlier push releases later than its result", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);
       const request = p.locks.request.bind(p.locks);
       vi.spyOn(p.locks, "request").mockImplementation((name, options, use) =>
         request(name, options, async (lock) => {
-          const result = await use(lock);
-          if (lock !== null) await sleep(150);
-          return result;
+          try {
+            return await use(lock);
+          } finally {
+            if (lock !== null) await sleep(150);
+          }
         }),
       );
       p.outcomes.set(job, takenJob(job));
@@ -3534,6 +3567,106 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 });
+
+describe("t557: a finished request is not asked for again", () => {
+  const entry = ["job-notification-cleanup", account, job];
+
+  /** The log lists `job` as one that waits. `pass`: what a wake does after its own push. It counts the questions. */
+  async function finishedRequest() {
+    const r = await rig();
+    const platform = notificationRig();
+    r.outcome(finishedJob(job));
+    const pass = async () => {
+      r.inspect.mockClear();
+      const sw = r.make(platform.restart());
+      await sw.tick(account);
+      await sw.cleanup();
+      return r.inspect.mock.calls.length;
+    };
+    return { ...r, platform, pass };
+  }
+
+  test.each<[string, (r: Awaited<ReturnType<typeof finishedRequest>>) => Promise<unknown>]>([
+    [
+      "one of its notices stands",
+      ({ platform }) => platform.notifier.show(jobNotice(account, job, deadline, false), "late"),
+    ],
+    [
+      "its decision is not settled",
+      ({ unsettled }) => Promise.resolve(unsettled.set(job, { record: { kind: "other" } })),
+    ],
+    [
+      "its form is stored",
+      ({ mailbox }) => mailbox.project(account, device, wait, pending, undefined, stop),
+    ],
+    [
+      "the device was registered again",
+      async ({ db }) => {
+        const old: unknown = await rawGet(db, STORES.approvalMailbox, entry);
+        await rawPut(db, STORES.approvalMailbox, entry, { ...(old as object), revision: 99 });
+      },
+    ],
+    ["the notices cannot be listed", ({ platform }) => failList(platform)],
+  ])("one look, and another one when %s", async (_reason, arrange) => {
+    const r = await finishedRequest();
+    expect([await r.pass(), await r.pass(), await r.pass()]).toEqual([1, 0, 0]);
+    await arrange(r);
+    expect(await r.pass()).toBe(1);
+  });
+
+  test.each<[string, (r: Awaited<ReturnType<typeof finishedRequest>>) => unknown]>([
+    [
+      "it still waits for the user",
+      (r) => {
+        r.outcome(wait);
+      },
+    ],
+    [
+      "the server has not ended it, although the time to answer is over",
+      (r) => {
+        r.outcome(wait);
+        r.time(deadline);
+      },
+    ],
+    [
+      "the server names a state that this version does not know",
+      (r) => {
+        r.outcome({ ...finishedJob(job), state: "paused" } as unknown as JobOutcome);
+      },
+    ],
+    [
+      "the server does not know it",
+      (r) => r.inspect.mockRejectedValue(new ApiFailure("not_found", 404)),
+    ],
+    ["its clean-up is not carried out", ({ platform }) => failList(platform)],
+  ])("it stays in the round while %s", async (_reason, arrange) => {
+    const r = await finishedRequest();
+    await arrange(r);
+    expect([await r.pass(), await r.pass(), await r.pass()]).toEqual([1, 1, 1]);
+  });
+
+  test("what is known about finished requests goes away again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const r = await finishedRequest();
+      await r.pass();
+      expect(await rawGet(r.db, STORES.approvalMailbox, entry)).toMatchObject({ done: true });
+      vi.setSystemTime(Date.now() + 3 * 60 * 60 * 1000);
+      await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+        recordCleanup(tx, { account, job: hex(11) });
+      });
+      await r.make(r.platform.restart()).cleanup();
+      expect(await rawGet(r.db, STORES.approvalMailbox, entry)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+function failList({ current }: ReturnType<typeof notificationRig>): Promise<void> {
+  current.mockRejectedValue(new Error("list unavailable"));
+  return Promise.resolve();
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {

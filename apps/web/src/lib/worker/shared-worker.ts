@@ -138,6 +138,8 @@ interface Delivery {
   working?: boolean;
   /** Another device still had the request when this push stopped looking. */
   elsewhere?: boolean;
+  /** This push, or the one it takes over from, asked for the request and was not told that another device has it. */
+  claimed?: boolean;
   /** The run of this push used up its claims because of newer records of the log. */
   overtaken?: boolean;
   /** The earlier push of the same request that still has it in hand. What it learns holds for this push too. */
@@ -172,6 +174,9 @@ function commonNotice(
   }
   return spec;
 }
+
+/** May a request that waits for a device be claimed? `free`: only if no device holds it. */
+type Start = boolean | "free";
 
 /** Test builds only (R1d-2 body, `vite.config.ts`). Absent where it is not defined (other packages' tests). */
 declare const RIME_PUSH_DELIVERY_DROP: boolean | undefined;
@@ -908,16 +913,19 @@ export class SharedWorker {
       if (session.account !== account) return [];
       const snapshot = await current(session.log);
       const local = await this.mailbox.list(account, session.device, signal);
+      const shown = await this.currentNotice();
+      const finished = await this.finished(session, shown);
       const pending = [...(snapshot.shared?.pendingApprovals.values() ?? [])]
         .filter(
           ({ record }) =>
             record.validUntilMax >= session.jobs.api.now() &&
-            snapshot.shared?.history.has(record.jobId) !== true,
+            snapshot.shared?.history.has(record.jobId) !== true &&
+            // A decision in the log still has to be settled (`finalize`).
+            (!finished.has(record.jobId) || snapshot.pending.has(record.jobId)),
         )
         .map(({ record }) => record.jobId);
       // An approval shown from memory has no stored form, so only its notice leads back to the request.
-      const shown = (await this.currentNotice()) ?? [];
-      const asked = shown.flatMap((notice) => {
+      const asked = (shown ?? []).flatMap((notice) => {
         const [, owner, job] = REPLACEMENT_TAG.exec(notice.tag) ?? [];
         const fence = notificationStamp(notice)?.fence;
         return job !== undefined && owner === account && fence !== undefined ? [job] : [];
@@ -929,11 +937,31 @@ export class SharedWorker {
     /* oxlint-enable eslint/no-await-in-loop */
   }
 
+  /**
+   * Requests that need no more look, although the log lists them until its next checkpoint: the server told this
+   * registration that they have ended, and none of their notices stands. Without the list of notices, none.
+   */
+  private async finished(
+    { account, current: ref }: SharedSession,
+    shown: Displayed | null,
+  ): Promise<Set<string>> {
+    if (shown === null || ref === undefined) return new Set();
+    const jobs = await this.withNotificationStorage(() => this.notifications.finished(ref));
+    const standing = new Set(
+      shown.filter((notice) => notificationStamp(notice)?.automatic !== true).map(({ tag }) => tag),
+    );
+    const quiet = (jobs ?? []).filter((job) => {
+      const tag = jobTag(account, job);
+      return !standing.has(tag) && !standing.has(temporaryTag(tag));
+    });
+    return new Set(quiet);
+  }
+
   private async job(
     account: string,
     job: string,
     delivery?: Delivery,
-    start = delivery !== undefined,
+    start: Start = delivery !== undefined,
   ): Promise<void> {
     try {
       if (await this.tryLock(account, job, delivery, start)) return;
@@ -944,11 +972,13 @@ export class SharedWorker {
         delivery === undefined ? {} : { attempt: delivery.instance },
       );
       if (delivery === undefined) return;
-      // The earlier push claimed the request, so this one only reads. A third push may be faster: then wait for that.
+      // If the earlier push claimed the request, this one only reads. A third push may be faster: then wait for that.
       // oxlint-disable-next-line eslint/no-await-in-loop -- one earlier push after the other, inside this push's 5 s
-      while (await this.waitForFront(account, job, delivery))
+      while (await this.waitForFront(account, job, delivery)) {
+        const next = delivery.claimed === true ? false : "free";
         // oxlint-disable-next-line eslint/no-await-in-loop -- as above
-        if (await this.tryLock(account, job, delivery, false)) return;
+        if (await this.tryLock(account, job, delivery, next)) return;
+      }
     } catch (error) {
       // Another device has the request (`conflict`): the storage and the server did answer.
       if (!isApiError(error, "conflict")) this.answered.delete(account);
@@ -967,7 +997,7 @@ export class SharedWorker {
     account: string,
     job: string,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
   ): Promise<boolean> {
     const attempts = delivery === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
     /* oxlint-disable eslint/no-await-in-loop -- one attempt after the other */
@@ -1006,7 +1036,7 @@ export class SharedWorker {
     account: string,
     job: string,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
   ): Promise<boolean> {
     const tag = jobTag(account, job);
     try {
@@ -1088,6 +1118,7 @@ export class SharedWorker {
     delivery.front = front;
     await Promise.race([entry.done, pause(this.budgetLeft(delivery))]);
     if (delivery.shown !== undefined || this.budgetLeft(delivery) === 0) return false;
+    if (front.claimed === true) delivery.claimed = true;
     if (front.known === "approval" && front.shown !== "final") {
       delivery.known = "approval";
       return true;
@@ -1237,7 +1268,7 @@ export class SharedWorker {
     outcome: JobOutcome,
     signal: AbortSignal,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
     pass: () => void,
   ): Promise<void> {
     const { account, device, jobs, log } = session;
@@ -1248,7 +1279,8 @@ export class SharedWorker {
     // Before the second run: a wait or a lease ends the pass. A request that has ended is told below.
     if (delivery?.overtaken === true && openOutcome(outcome) && !free) return;
     if (wait === undefined || !openOutcome(outcome)) {
-      if (outcome.state === "open" && start) {
+      if (outcome.state === "open" && (start === "free" ? free : start)) {
+        if (delivery !== undefined) delivery.claimed = true;
         const result = await session
           .run(outcome, (asked) => {
             if (delivery === undefined) return;
@@ -1257,6 +1289,7 @@ export class SharedWorker {
           })
           .catch(async (error: unknown) => {
             if (delivery !== undefined && isApiError(error, "conflict")) {
+              delete delivery.claimed;
               pass();
               await this.watchElsewhere(session, job, delivery);
             }
