@@ -688,12 +688,13 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
 
   test("js_switch_relays_success and js_switch_relays_failure", async () => {
     const client = await bunker();
+    const issued = [...client.bp.relays];
     try {
       candidates = [`${fixture.external}-unavailable`];
       expect(await client.sendRequest("switch_relays", [])).toBe("null");
       expect(await client.switchRelays()).toBe(false);
       await client.ping();
-      expect(client.bp.relays).toEqual([fixture.builtin]);
+      expect(client.bp.relays).toEqual(issued);
       candidates = [fixture.external, "ws://127.0.0.1:1/relay"];
       expect(await client.switchRelays()).toBe(true);
       expect(client.bp.relays).toEqual([fixture.external]);

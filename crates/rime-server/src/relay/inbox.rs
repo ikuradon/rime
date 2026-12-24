@@ -27,10 +27,11 @@ const LOGIN_BURST: u32 = 4;
 const NOT_CONNECTED: &str =
   "rate-limited: too many requests from apps that are not connected to this signer";
 /// All senders that are not connected to a signer, together: 4 at once by default, then one every
-/// 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs can stand before a
-/// connected app's request. A phone that takes two seconds for each still answers the app within 30
-/// seconds. Those who hold a ticket have as much again, for themselves: strangers cannot take the
-/// places of an app that the user is connecting.
+/// 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs wait at once. Those
+/// who hold a ticket have as much again, for themselves: strangers cannot take the places of an app
+/// that the user is connecting. A device puts all of them, with a ticket or without, into one lane
+/// and takes turns with the connected apps, so a connected app waits for about one of them, however
+/// many there are. The app that is being connected stands in that lane, behind the others.
 const STRANGERS_REFILL: u32 = 20;
 /// One key of theirs: three quarters of that at once, by default 3 for a connect that is tried three
 /// times, then one a minute. So from a setting of 4 on, one key cannot take every place.

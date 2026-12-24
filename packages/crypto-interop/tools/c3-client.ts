@@ -98,6 +98,11 @@ async function subscribeReplies(
   };
 }
 
+/** The address without the ticket (`t`) that a bunker URI adds. Any other difference stays. */
+function withoutTicket(relay: string): string {
+  return relay.replace(/\?t=[0-9a-f]{64}$/u, "");
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- The request and response subscription share a NIP-44 session.
 export async function c3Client(uri: string, relayUrl: string) {
   const pointer = await parseBunkerInput(uri);
@@ -105,7 +110,7 @@ export async function c3Client(uri: string, relayUrl: string) {
     pointer === null ||
     pointer.secret === null ||
     pointer.secret === "" ||
-    !pointer.relays.includes(relayUrl)
+    !pointer.relays.some((relay) => withoutTicket(relay) === relayUrl)
   ) {
     throw new Error("The product did not issue a bunker invite for the local Relay");
   }
