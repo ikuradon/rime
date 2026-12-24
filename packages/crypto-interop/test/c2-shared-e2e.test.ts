@@ -532,7 +532,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           log,
           current: ref,
           ...(writer === undefined ? {} : { writer }),
-          run: (outcome) => signer.handleShared(outcome),
+          run: (outcome, asking) => signer.handleShared(outcome, asking),
           close() {},
         };
       },
@@ -556,18 +556,67 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     });
     if (choice === "hold") return;
     if (!(await entry.mailbox.submit(row, choice, fixture.server.signed().now()))) return;
-    await entry.worker.resume(entry.account.id, job);
+    await carryOut(index, job, row.fence);
   }
+
+  /**
+   * Carries out a press as the open page does: it wakes the device again about every 5 seconds while the request waits.
+   * So a press that a slow disk of the server cuts off before its claim is late, not lost. Once the claim has an
+   * answer, the server wakes the device.
+   */
+  async function carryOut(index: number, job: string, fence: number | undefined): Promise<void> {
+    const { worker, account, device } = deviceUnit(index);
+    const claims = () =>
+      jobPosts(job, index).filter(
+        ({ action, status }) => action === "claim" && status !== undefined,
+      ).length;
+    const before = claims();
+    /* oxlint-disable eslint/no-await-in-loop -- one look after the other */
+    for (let looks = 1; looks <= 3; looks += 1) {
+      if (looks > 1) await delay(5000);
+      await worker.resume(account.id, job);
+      if (claims() > before) return;
+      const outcome = await fixture.server
+        .signed(device.key)
+        .request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`)
+        .catch(() => null);
+      if (outcome?.state !== "awaiting_approval" || outcome.approval?.fence !== fence) return;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /** A device gives up one run of its work after 12 seconds. */
+  const CUT_OFF_MS = 11_900;
 
   let handling = 0;
   async function handle(index: number, push: JobPush): Promise<void> {
     handling += 1;
     try {
-      await deviceUnit(index).worker.push(push);
+      const { worker } = deviceUnit(index);
+      const start = Date.now();
+      await worker.push(push);
+      // The service worker ticks once after each push. That matters if the push was cut off after the server had recorded
+      // that the request waits for the user: the tick then finds the wait in the log and stores it. If the tick is cut
+      // off too, or joins an older one, nothing is stored until a notice is tapped, Rime is opened or comes back, or a
+      // later push ticks. The push has shown the approval notice all the same. This harness does not tap notices, so a
+      // case can fail there although a device that shows notices would go on.
+      if (Date.now() - start >= CUT_OFF_MS) await worker.tick(push.account_id);
       await settle(index, push.job_id);
     } finally {
       handling -= 1;
     }
+  }
+
+  /** Jobs that a device took over although `route` keeps it asleep. */
+  const takenOver = new Set<string>();
+
+  /**
+   * Hands over the push of a job that arrived while the device was asleep. From then on it gets the later ones too: the
+   * server sends them if this attempt is cut off, and nobody else may answer.
+   */
+  function takeOver(index: number, job: string): Promise<void> {
+    takenOver.add(`${index}:${job}`);
+    return handle(index, required(arrivals.find(({ push }) => push.job_id === job)).push);
   }
 
   /** A device records a finished connection just after its answer. This waits until it has. */
@@ -582,7 +631,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         const push = parsePushMessage(value);
         if (push?.type !== "job") return;
         arrivals.push({ device: index, push });
-        if (route(index, push)) await handle(index, push);
+        if (route(index, push) || takenOver.has(`${index}:${push.job_id}`))
+          await handle(index, push);
       },
     );
     units.set(index, {
@@ -2209,11 +2259,10 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const signed = client.signEvent(draft("handoff"));
       void signed.catch(() => {});
       const job = await stopped.promise;
-      const push = required(arrivals.find(({ push: { job_id } }) => job_id === job)).push;
       await expect
         .poll(async () => (await jobOutcome(job)).lease_expires_at, { timeout: 15_000 })
         .toBeUndefined();
-      await handle(2, push);
+      await takeOver(2, job);
       const event = await signed;
       expect(verifyEvent({ ...event })).toBe(true);
       expect(signSteps(job)).toBe(1);
@@ -2261,7 +2310,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await jobOutcome(job)).lease_expires_at, { timeout: 15_000 })
         .toBeUndefined();
-      await handle(2, required(arrivals.find(({ push }) => push.job_id === job)).push);
+      await takeOver(2, job);
       expect(await run.done).toBe(true);
       expect(signJob(seen)).toBe(job);
       expect(signSteps(job)).toBe(1);
@@ -2387,7 +2436,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       syncFault = undefined;
       expect((await backup.log.catchUp(written.seq)).result).toBe("current");
       approver = denyAll;
-      await handle(2, required(arrivals.find(({ push }) => push.job_id === job)).push);
+      await takeOver(2, job);
       expect(await jobOutcome(job)).toMatchObject({ state: "completed" });
       expect(signSteps(job)).toBe(0);
     } finally {
@@ -3278,7 +3327,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
             ({ step, status }) => step === "sign_user_event" && status === 200,
           ),
         ).toHaveLength(0);
-        await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        await takeOver(1, job);
         expect(verifyEvent({ ...(await signing) })).toBe(true);
         expect(signSteps(job)).toBe(1);
         expect(
@@ -3508,7 +3557,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         const after = trail.slice(required(saved.at)).filter(({ device }) => device === 1);
         expect(after.map(({ at }) => at).filter((at) => at !== "read")).toEqual(["release"]);
         await undo();
-        await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        await takeOver(1, job);
         expect(await answer).toBe("answered without an error");
         if (effect === "sign_user_event") expect(signSteps(job)).toBe(1);
       } finally {
@@ -3787,9 +3836,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   /** Device `index` takes over a job whose lease ended: a wait resumes from its tick, an open job is delivered. */
   async function retake(index: number, job: string): Promise<void> {
-    const state = (await jobOutcome(job)).state;
-    if (state === "awaiting_approval") await deviceUnit(index).worker.resume(accountId, job);
-    else await handle(index, required(arrivals.find(({ push }) => push.job_id === job)).push);
+    const { state, approval } = await jobOutcome(job);
+    if (state === "awaiting_approval") await carryOut(index, job, approval?.fence);
+    else await takeOver(index, job);
   }
 
   /**
@@ -3804,8 +3853,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     process.stdout.write(`held complete of ${job.slice(0, 8)}: ${state}\n`);
     // An approval wait resumes from the tick; an open job is delivered again.
     if (state === "awaiting_approval") await deviceUnit(1).worker.resume(accountId, job);
-    else if (state === "open")
-      await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+    else if (state === "open") await takeOver(1, job);
     expect((await jobOutcome(job)).state).toBe("completed");
   }
 
@@ -4065,7 +4113,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect(
         secondApi.request<JobClaim>("POST", `/v1/jobs/${job}/claim`, {}),
       ).rejects.toMatchObject({ code: "forbidden" });
-      await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+      await takeOver(1, job);
       expect(await jobOutcome(job)).toMatchObject({ state: "completed" });
       await expect(secondApi.request("GET", "/v1/sync/records/after/0")).rejects.toMatchObject({
         code: "forbidden",
@@ -4089,7 +4137,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect(
         secondApi.request<JobClaim>("POST", `/v1/jobs/${rustJob}/claim`, {}),
       ).rejects.toMatchObject({ code: "forbidden" });
-      await handle(1, required(arrivals.find(({ push }) => push.job_id === rustJob)).push);
+      await takeOver(1, rustJob);
       expect(JSON.parse(await run.next())).toMatchObject({ id, result: "pong" });
       expect(await run.done).toBe(true);
     } finally {
