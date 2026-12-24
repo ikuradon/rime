@@ -10,6 +10,7 @@ import Page from "./+page.svelte";
 
 const resume = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 const opening = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
+const publishing = vi.hoisted(() => vi.fn<() => Promise<void>>(() => new Promise(() => {})));
 const platform = vi.hoisted(() => ({ reason: null as "install" | "version" | null }));
 
 const revoked = vi.hoisted(() => vi.fn<() => Promise<boolean>>(() => Promise.resolve(false)));
@@ -27,7 +28,7 @@ vi.mock("../../lib/account/recovery-runtime.ts", async (original) => ({
 vi.mock("../../lib/account/recovery-flow.ts", async (original) => ({
   ...(await original<typeof recoveryFlow>()),
   acceptPopup: () => Promise.resolve(),
-  publishReplacement: () => new Promise(() => {}),
+  publishReplacement: () => publishing(),
 }));
 vi.mock("../../lib/platform/requirements.ts", async (original) => ({
   ...(await original<object>()),
@@ -67,6 +68,7 @@ afterEach(() => {
   resume.mockReset();
   opening.mockReset().mockResolvedValue();
   revoked.mockReset().mockResolvedValue(false);
+  publishing.mockReset().mockReturnValue(new Promise(() => {}));
   platform.reason = null;
   location.hash = "";
   window.opener = null;
@@ -243,4 +245,16 @@ test("while the kit page waits for the saved file, the tab in front names that p
   expect(
     await screen.findByText(/^キットのページのタブに戻り、そこに出る案内のとおりに/u),
   ).toBeTruthy();
+});
+
+test("a browser revoked while its new kit is published is told that, not that the kit is registered", async () => {
+  resume.mockResolvedValue(true);
+  publishing.mockRejectedValue(new ApiFailure("forbidden", 403));
+  revoked.mockResolvedValue(true);
+  fromKitPage("replace-");
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "このブラウザの端末は失効しているため",
+  );
+  expect(screen.queryByText(/新しいキットを登録しました/u)).toBeNull();
+  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
 });

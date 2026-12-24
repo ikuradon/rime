@@ -20,6 +20,7 @@
   import { deviceFacts, kitGraceMessage } from "../devices.ts";
   import { describeError } from "../messages.ts";
   import {
+    addedAfter,
     handedOver,
     hasKit,
     liveOthers,
@@ -78,9 +79,9 @@
   const stale = $derived(reading.stale);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
-  const browsers = $derived(list === undefined ? [] : otherBrowsers(list, self));
-  /** 最後の段で、このタブのほかに有効なブラウザがある。許可が渡っていれば、残るのはこのタブの端末の失効だけ。 */
-  const joined = $derived(tab && current === 3 && browsers.length > 0 ? list : undefined);
+  const added = $derived(list === undefined ? [] : addedAfter(list, self));
+  /** 最後の段で、このタブの後にブラウザが加わった。許可が渡っていれば、残るのはこのタブの端末の失効だけ。 */
+  const joined = $derived(tab && current === 3 && added.length > 0 ? list : undefined);
   /** 今の一覧の端末に許可が渡ったことを、権限ログを読んで確かめた。読めなければ偽に戻す。 */
   let handed = $state(false);
 
@@ -398,10 +399,10 @@
       <section aria-labelledby="rest-title">
         <h2 class="section" id="rest-title">このタブの端末を失効させてください</h2>
         <p>
-          {browsers
+          {added
             .map(({ name }) => `「${name}」`)
-            .join("")}にアプリの許可が渡りました。ホーム画面の Rime
-          がこの中にあれば、それを開き、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+            .join("")}が読めるように、アプリの許可を渡しました。ホーム画面の Rime
+          がこの中にあれば、それを開き、「アプリの許可が届くのを待っています」と出ていなければ、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
         </p>
         <p>
           ホーム画面の Rime がこの中に無ければ、失効させる前に、このタブから<a
@@ -424,6 +425,14 @@
           のアイコンがあるときは、追加するときに名前を変えると見分けられます。開くのは、新しく追加したほうです。
         </p>
         <p><a class="button" href={resolve("/devices?sheet=add")}>端末を追加する</a></p>
+        {#if list !== undefined && otherBrowsers(list, self).length > 0}
+          <!-- 前からあるブラウザが今も動くかは分からないので、このタブからは失効を勧めない。開けることが証拠になる。 -->
+          <p>
+            ホーム画面の Rime がもう端末の一覧にあって署名もできるなら、追加は要りません。その Rime
+            の「端末」で、このタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。許可が届くのを待っているなら、届くまでこのタブを開いたままにしてください。
+          </p>
+          <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
+        {/if}
       </section>
     {/if}
   {:else if app.push === "granted"}

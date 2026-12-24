@@ -414,6 +414,13 @@
   <meta name="referrer" content="no-referrer" />
 </svelte:head>
 
+{#snippet kitPage()}
+  <p>
+    <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
+    <a class="button" href={kitOrigin}>復旧キットのページを開く</a>
+  </p>
+{/snippet}
+
 <main>
   <h1>端末の復旧</h1>
   {#if busy || (blocked && !done)}
@@ -455,6 +462,10 @@
     {/if}
   {:else if repairCancelled}
     <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
+  {:else if deviceGone && !busy}
+    <!-- 済んだ段の後に失効したときも、これを先に言う（新しいキットの登録の途中など）。 -->
+    <p role="alert">{REVOKED_HERE}</p>
+    {@render kitPage()}
   {:else if done && !busy}
     {#if repairDone}
       <p class="success" role="status">{REPAIR_DONE}</p>
@@ -469,12 +480,9 @@
     <RecoverySteps />
   {:else if recovered && !busy}
     <RecoverySteps />
-  {:else if (unstarted || deviceGone) && !busy}
-    <p role={deviceGone ? "alert" : undefined}>{deviceGone ? REVOKED_HERE : START_AGAIN}</p>
-    <p>
-      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
-      <a class="button" href={kitOrigin}>復旧キットのページを開く</a>
-    </p>
+  {:else if unstarted && !busy}
+    <p>{START_AGAIN}</p>
+    {@render kitPage()}
   {:else if !busy}
     {#if needsKit}
       <p class="warning" role="status">

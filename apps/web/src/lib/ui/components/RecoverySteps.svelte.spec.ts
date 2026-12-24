@@ -448,6 +448,7 @@ test.each([
 });
 
 const REVOKE_TAB = "このタブの端末を失効させてください";
+const ADD_HOME = "ホーム画面の Rime を追加してください";
 const KEEP_TAB = "このタブを開いたままにしてください";
 const homeApp = device("66", "Home screen app", { created_at: 1_950_000 });
 
@@ -474,23 +475,33 @@ test("the tab asks for its revocation only after the log shows every other devic
   expect(screen.queryByRole("heading", { name: KEEP_TAB })).toBeNull();
 });
 
-// t549: after a second recovery the home-screen app is older than this tab. It cannot be added again.
-test("an app that was added before this tab counts once it has the permissions", async () => {
+// t549: after a second recovery or with a computer, the other browsers are older than this tab. They may be lost or dead.
+test("with only older browsers the step keeps the how-to and never asks for the revocation", async () => {
   mocks.answered = true;
   mocks.reason = "install";
   app.list = listOf(me, kit, phone);
-  app.refreshMembership.mockReset().mockResolvedValue(new Set([self, kit.device_key]));
-  render(RecoverySteps);
-  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
-  cleanup();
-
   const all = new Set([self, kit.device_key, phone.device_key]);
   app.refreshMembership.mockReset().mockResolvedValue(all);
   render(RecoverySteps);
-  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
-  expect(screen.getByText(/「Phone」/u)).toBeTruthy();
-  // The other device may be a computer: the app can still be added.
+  expect(await screen.findByRole("heading", { name: ADD_HOME })).toBeTruthy();
+  expect(screen.getByText(/Safari の共有ボタンから「ホーム画面に追加」を選び/u)).toBeTruthy();
   expect(screen.getByRole("link", { name: "端末を追加する" })).toBeTruthy();
+  // The way on for an app that is already there starts in that app: opening it proves that it lives.
+  expect(
+    screen.getByText(/もう端末の一覧にあって署名もできるなら、追加は要りません/u),
+  ).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+  expect(screen.queryByRole("heading", { name: KEEP_TAB })).toBeNull();
+  cleanup();
+
+  // An app that is added now brings the revocation back, and only that app is named.
+  app.list = listOf(me, kit, phone, homeApp);
+  app.refreshMembership.mockResolvedValue(new Set([...all, homeApp.device_key]));
+  render(RecoverySteps);
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  expect(
+    screen.getByText(/^「Home screen app」が読めるように、アプリの許可を渡しました。/u),
+  ).toBeTruthy();
 });
 
 test("a revoked tab names the kit as the way when the home-screen app still waits", () => {
