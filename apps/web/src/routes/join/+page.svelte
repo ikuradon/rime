@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- 追加の待ち受けの配線の入口。
+  // oxlint-disable eslint/max-lines, import/max-dependencies -- 追加の待ち受けの配線の入口。
   import { onDestroy, onMount, untrack } from "svelte";
   import { beforeNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
@@ -8,6 +8,7 @@
   import { QrRetainedClosed } from "../../lib/account/qr-pin.ts";
   import { loadRecipientReservation, type RecipientReservation } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import type { Account } from "../../lib/ui/account-flow.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
   import { cancelJoining, pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
@@ -30,6 +31,12 @@
   let now = $state(Date.now());
   let error = $state("");
   let done = $state(false);
+  /** 登録は済み、この端末の準備だけが残る。使い終わったコードと、読み取る手順は出さない。 */
+  let joined = $state(false);
+  /** 許可が届いて、この端末も署名できると確かめた。 */
+  const permitted = $derived(
+    app.account !== undefined && app.publishedMembers?.has(app.account.key.publicKey) === true,
+  );
   let persistent = $state<boolean>();
   let attempt: RecipientEnrollment | undefined;
   let stopped = false;
@@ -143,8 +150,7 @@
             // adopt can retain the account before its devices request finishes.
             keyHandedOff = true;
             // oxlint-disable-next-line eslint/no-await-in-loop
-            await app.adopt(result.account, result.persistent);
-            done = true;
+            await adopt(result);
             return;
           }
         } catch (cause) {
@@ -162,6 +168,13 @@
       current.free();
       if (key === undefined && !keyHandedOff) current.key.free();
     }
+  }
+
+  /** 許可が届いているかはすぐに確かめる。まだなら、待っていると帯が言う。 */
+  async function adopt(result: { account: Account; persistent: boolean }): Promise<void> {
+    await app.adopt(result.account, result.persistent);
+    done = true;
+    void app.refreshMembership().catch(ignore);
   }
 
   async function closeSas(): Promise<void> {
@@ -230,8 +243,8 @@
           persistent = result.persistent;
           // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
           invite = "";
-          await app.adopt(result.account, result.persistent);
-          done = true;
+          joined = true;
+          await adopt(result);
           return;
         }
         error = "";
@@ -311,7 +324,12 @@
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if done}
-    <p class="success" role="status">追加されました。この端末でも署名の要求を受けられます。</p>
+    <p class="success" role="status">
+      追加されました。{permitted ? "この端末でも署名の要求を受けられます。" : ""}
+    </p>
+    {#if app.push !== undefined && app.push !== "granted"}
+      <p class="notice">この端末の通知はまだオフです。ホームで有効にしてください。</p>
+    {/if}
     {#if app.account !== undefined}
       <section class="card" aria-label="追加の確認">
         <h2>どのアカウントに加わったか</h2>
@@ -364,6 +382,11 @@
         </button>
       {/if}
     </div>
+  {:else if joined}
+    <p role="status">この端末の登録が済みました。使う準備をしています…</p>
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    <p class="muted">進まないときは、読み込み直してください。登録は残ります。</p>
+    <button type="button" class="secondary" onclick={() => location.reload()}>読み込み直す</button>
   {:else}
     {#if !needsInvitation}
       <section class="card" aria-label="追加の進み具合">

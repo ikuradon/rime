@@ -49,6 +49,7 @@
     KIT_GIVEN_UP_NOTICE,
     KIT_HALF_NOTE,
     KIT_LOST_NOTE,
+    KIT_WAIT_LIMIT_NOTE,
     KIT_OTHER_NOTICE,
     KIT_PREPARING_GUARD,
     KIT_PUBLISHING_GUARD,
@@ -58,6 +59,9 @@
     KIT_WAITING_NOTICE,
   } from "../../lib/ui/kit-sheet-texts.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
+  import { dropKitNote, saveKitNote } from "../../lib/ui/kit-note.ts";
+  import { restoreKit } from "../../lib/ui/kit-restore.ts";
+  import { acrossBackground } from "../../lib/ui/kit-wait.ts";
   import {
     countKits,
     KIND_LABELS,
@@ -168,6 +172,7 @@
     if (event.persisted) {
       restart();
       revocation.gate.recheck();
+      resumeKit();
     }
   }
   onMount(() => {
@@ -221,6 +226,9 @@
   /** 権限ログの公開を、まだ一度も確かめていない。 */
   const unchecked = $derived(app.publishedMembers === undefined);
   const kitCount = $derived(stale ? undefined : countKits(list));
+  const kitMaking = $derived(
+    kitJob !== undefined || (!stale && visible.some((device) => kitInProgress(device))),
+  );
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
   // キットの文は、出した時点ではなく今の一覧の状態に合わせる: 有効になったらキットのページでの操作を求めず、有効で
@@ -611,7 +619,7 @@
         return deviceEnv().addDevice(
           account,
           submitted.invite,
-          submitted.name === "" ? "新しい端末" : submitted.name,
+          submitted.name || (kitKey === null ? "新しい端末" : "復旧キット"),
           submitted.kind,
           signal,
         );
@@ -696,9 +704,18 @@
           : deviceEnv().pairingInvite(submitted.invite, origin).device_key;
       void settle(job, key);
     } else {
-      const { giveUp, pairs } = job;
+      const { giveUp, pairs, enrollments } = job;
+      const { account } = app;
+      if (account !== undefined && pairs !== undefined && enrollments !== undefined)
+        saveKitNote({
+          account: account.accountId,
+          device: account.key.publicKey,
+          key: kitKey,
+          pairs,
+          enrollments,
+        });
       waitForKit({
-        account: app.account?.accountId,
+        account: account?.accountId,
         key: kitKey,
         pairs,
         finish: job.finish,
@@ -715,12 +732,27 @@
     void settleKit(job);
   }
 
-  /** 前にこのページを離れたときの、作成中のキットの待ちを続ける。別のアカウントで始めたものは捨てる。 */
+  /**
+   * 前にこのページを離れたとき、または読み直す前の、作成中のキットの待ちを続ける。別のアカウントで始めたものは捨てる。
+   */
   function resumeKit(): void {
     const job = app.kitWait;
-    if (job === undefined || addLive()) return;
-    if (job.account === app.account?.accountId) waitForKit(job);
-    else app.kitWait = undefined;
+    if (addLive()) return;
+    if (job === undefined) void resumeNoted();
+    else if (job.account === app.account?.accountId) waitForKit(job);
+    else {
+      app.kitWait = undefined;
+      dropKitNote();
+    }
+  }
+
+  async function resumeNoted(): Promise<void> {
+    const { account } = app;
+    const life = pageLifetime;
+    if (account === undefined) return;
+    const job = await restoreKit(account);
+    if (job === undefined || app.account !== account || addLive()) return;
+    if (life === pageLifetime && !life.signal.aborted) waitForKit(job);
   }
 
   function startScan(): void {
@@ -773,7 +805,7 @@
     kitWaiting = wait;
     messages.add.error = "";
     try {
-      const result = await app.settleKit(job, signal);
+      const result = await acrossBackground(() => app.settleKit(job, signal), signal);
       if (result === "closed" || signal.aborted) return;
       const givenUp = kitClosing === job;
       forgetKit(job);
@@ -803,8 +835,23 @@
     }
   }
 
+  function broughtIntoView(node: HTMLElement, _text: string): { update: () => void } {
+    const update = (): void => {
+      node.scrollIntoView({ block: "nearest" });
+    };
+    update();
+    return { update };
+  }
+
+  /** 離れて戻っても、読み直しても、この試みを続けない。 */
+  function releaseWait(job: KitJob): void {
+    if (app.kitWait !== job) return;
+    app.kitWait = undefined;
+    dropKitNote();
+  }
+
   function forgetKit(job: KitJob): void {
-    if (app.kitWait === job) app.kitWait = undefined;
+    releaseWait(job);
     if (kitJob === job) kitJob = undefined;
   }
 
@@ -827,7 +874,7 @@
     try {
       // 片付けの間に別の画面へ移って戻っても、やめたキットの待ちを続けない（t542）。
       const result = await job.giveUp(() => {
-        if (app.kitWait === job) app.kitWait = undefined;
+        releaseWait(job);
       });
       // 登録の待ちが先に終わりを知って、文も出し終えた（または、次の追加を始めた）。
       if (life !== pageLifetime || (kitJob !== job && (result === "given-up" || addLive()))) return;
@@ -870,7 +917,7 @@
       messages.add.notice = "";
       messages.add.error =
         cause instanceof DOMException && cause.name === "AbortError"
-          ? "追加の時間が切れました。新しい招待コードでやり直してください。"
+          ? "追加の待ちが途中で終わりました。一覧に新しい端末が無ければ、新しい招待コードでやり直してください。"
           : describeError(cause);
     } finally {
       await job.finish().catch(ignore);
@@ -1142,7 +1189,9 @@
               {kitCount === undefined
                 ? ""
                 : kitCount === 0
-                  ? "まだありません・"
+                  ? kitMaking
+                    ? "作成中です・"
+                    : "まだありません・"
                   : `${kitCount} 件・`}全端末を失ったときの最後の手段
             </span>
           </span>
@@ -1157,12 +1206,7 @@
 </main>
 
 {#if sheets.sheet?.kind === "kit"}
-  <RecoveryKitSheet
-    controller={sheets}
-    count={kitCount}
-    making={kitJob !== undefined || (!stale && visible.some(kitInProgress))}
-    onDevicesPage
-  />
+  <RecoveryKitSheet controller={sheets} count={kitCount} making={kitMaking} onDevicesPage />
 {:else if sheets.sheet?.kind === "device" && detail !== undefined}
   {@const device = detail}
   <DeviceDetailSheet
@@ -1187,22 +1231,33 @@
     onCancelGrace={() => void revocation.cancelGrace(device)}
   />
 {:else if sheets.sheet?.kind === "add"}
+  <!-- 結果の文はシートの上の方に出る。下のボタンを押した利用者にも見えるようにする（`broughtIntoView`）。 -->
   <Sheet controller={sheets} title="端末を追加" full>
     <p class="warning">
       <span class="note-title">心当たりのある端末だけ追加してください</span>
       追加した端末は、あなたの署名の持ち分の一部を持ちます。知らない QR は読み取らないでください。
     </p>
-    {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
+    {#if messages.add.error}<p class="error" role="alert" use:broughtIntoView={messages.add.error}>
+        {messages.add.error}
+      </p>{/if}
     {#if messages.add.error === KIT_STORAGE_LOST}<button
         type="button"
         onclick={() => location.reload()}
       >
         再読み込み
       </button>{/if}
-    {#if formError}<p class="error" role="alert">{formError}</p>{/if}
-    {#if addNotice}<p class="success" role="status">{addNotice}</p>{/if}
+    {#if formError}<p class="error" role="alert" use:broughtIntoView={formError}>
+        {formError}
+      </p>{/if}
+    {#if addNotice}<p class="success" role="status" use:broughtIntoView={addNotice}>
+        {addNotice}
+      </p>{/if}
     {#if handingOver && shown === undefined}<p role="status">{HANDING_OVER}</p>{/if}
     {#if formNotice}<p class="success" role="status">{formNotice}</p>{/if}
+    {#if kitJob === undefined && !kitPreparing && !stale && visible.some(kitInProgress)}
+      <!-- この画面は待っていない（控えも無い）。だれの試みかは分からないので、一覧の行と同じことだけを言う。 -->
+      <p class="notice">作成中の復旧キットが一覧にあります。{KIT_ROW_NOTE}</p>
+    {/if}
     <p class="muted">
       新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
       復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
@@ -1261,7 +1316,9 @@
           bind:value={name}
           maxlength="64"
           placeholder="例: 仕事用のパソコン"
+          aria-describedby="dname-hint"
         />
+        <p class="muted" id="dname-hint">名前は、空でもかまいません。</p>
         <label for="kind">種類</label>
         <select id="kind" bind:value={kind}>
           <option value="browser">ブラウザ</option>
@@ -1314,6 +1371,8 @@
       >
         {kitClosing === undefined ? "このキットをやめる" : "やめています…"}
       </button>
+    {:else if kitJob && waitingForKit && kitJob.giveUp === undefined && kitProgress(list, kitJob, now) === "waiting"}
+      <p>{KIT_WAIT_LIMIT_NOTE}</p>
     {/if}
   </Sheet>
 {/if}

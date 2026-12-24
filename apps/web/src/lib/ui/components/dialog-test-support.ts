@@ -22,7 +22,14 @@ export function installDialogShim(): () => void {
     value: showModal,
   });
   Object.defineProperty(proto, "close", { configurable: true, writable: true, value: close });
+  // シートの結果の文を見える所へ動かす（端末の追加）。jsdom には配置が無い。
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    writable: true,
+    value: () => {},
+  });
   return () => {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
     Reflect.deleteProperty(proto, "showModal");
     Reflect.deleteProperty(proto, "close");
   };

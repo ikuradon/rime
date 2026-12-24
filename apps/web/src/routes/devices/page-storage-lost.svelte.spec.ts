@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
@@ -85,7 +85,13 @@ afterEach(() => {
   app.kitWait = undefined;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  sight("visible");
 });
+
+function sight(state: "visible" | "hidden"): void {
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
 
 async function startKit(): Promise<void> {
   render(Page);
@@ -124,6 +130,44 @@ test("a lost storage connection shows the unconfirmed-publication copy and a rel
   expect(mocks.finish).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "再読み込み" })).toBeNull();
   expect(screen.queryByText(LOST_COPY)).toBeNull();
+});
+
+// t549: iOS can end the storage of an app in the background. The user has to do nothing about it.
+test("a storage lost in the background is not shown, and the wait goes on by itself in front", async () => {
+  const lost = Promise.withResolvers<string>();
+  mocks.settle.mockReturnValueOnce(lost.promise).mockResolvedValueOnce("published");
+  await startKit();
+  await waitFor(() => {
+    expect(mocks.settle).toHaveBeenCalledOnce();
+  });
+  sight("hidden");
+  lost.reject(new DOMException("lost", "UnknownError"));
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  expect(mocks.settle).toHaveBeenCalledOnce();
+  expect(screen.queryByText(LOST_COPY)).toBeNull();
+  sight("visible");
+  expect(await screen.findByText(/復旧キットが有効になりました/u)).toBeTruthy();
+  expect(mocks.settle).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText(LOST_COPY)).toBeNull();
+});
+
+test("a storage that stays lost after the return is shown", async () => {
+  const lost = Promise.withResolvers<string>();
+  mocks.settle
+    .mockReturnValueOnce(lost.promise)
+    .mockRejectedValueOnce(new DOMException("lost", "UnknownError"));
+  await startKit();
+  await waitFor(() => {
+    expect(mocks.settle).toHaveBeenCalledOnce();
+  });
+  sight("hidden");
+  sight("visible");
+  // The page may learn of the loss only when it runs again.
+  lost.reject(new DOMException("lost", "UnknownError"));
+  expect(await screen.findByText(LOST_COPY)).toBeTruthy();
+  expect(mocks.settle).toHaveBeenCalledTimes(2);
 });
 
 test("a closing connection is treated the same way", async () => {

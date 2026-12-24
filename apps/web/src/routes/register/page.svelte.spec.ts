@@ -2,6 +2,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { RegistrationUnverified } from "../../lib/ui/registration-unverified.ts";
+import { NotStarted } from "../../lib/ui/not-started.ts";
 import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
 
 const mocks = vi.hoisted(() => ({
@@ -179,4 +180,30 @@ test("a failing start leaves no nsec in the field", async () => {
   await screen.findByRole("alert");
   const fields = document.querySelectorAll<HTMLInputElement>("input[type=password]");
   expect([...fields].every((field) => field.value === "")).toBe(true);
+});
+
+test("a start that the browser ended says so and names only the inputs it cleared", async () => {
+  mocks.start.mockRejectedValue(new NotStarted());
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "登録する" }));
+  const begun = "登録を始められませんでした。まだ何も登録していません。";
+  expect((await screen.findByRole("alert")).textContent).toBe(`${begun}もう一度お試しください。`);
+
+  await user.click(screen.getByLabelText(/いま使っている鍵（nsec）を取り込む/u));
+  await user.click(screen.getByLabelText(/この限界を理解したうえで/u));
+  await user.type(screen.getByLabelText("nsec"), "nsec1example");
+  await user.click(screen.getByRole("button", { name: "取り込んで登録する" }));
+  await screen.findByText(`${begun}入力した nsecは消したので、もう一度入れてください。`);
+  mocks.start.mockReset();
+});
+
+test("a continuation that the browser ended does not say that nothing is registered", async () => {
+  mocks.resuming = true;
+  mocks.run.mockRejectedValueOnce(new NotStarted());
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "続ける" }));
+  const text = (await screen.findByRole("alert")).textContent;
+  expect(text).toContain("登録の続きを始められませんでした。前に済んだところは変わっていません。");
+  expect(text).not.toContain("何も登録していません");
 });

@@ -27,11 +27,19 @@ export async function permissionsArrive(page, held) {
     .filter({ hasText: "アプリの許可が届くのを待っています" });
   await page.reload();
   await expect(waiting).toBeVisible();
-  await expect(page.getByText("アプリの許可を確認できなかったため")).toHaveCount(0);
+  const alarm = page.getByText("アプリの許可を確認できなかったため");
+  await expect(alarm).toHaveCount(0);
+  // The page of the apps cannot read its list yet either, and leaves the word to the notice (t549).
+  await page.goto(`${webOrigin}/clients`);
+  await expect(waiting).toBeVisible();
+  await expect(page.getByText("読み込んでいます…")).toHaveCount(0);
+  await expect(alarm).toHaveCount(0);
+  await expect(page.getByText("アプリの一覧を読めませんでした。")).toHaveCount(0);
   await held.release();
   // Well before the 30 second refresh of the list, and without a press.
   await expect(waiting).toHaveCount(0, { timeout: 10_000 });
-  await expect(page.getByText("アプリの許可を確認できなかったため")).toHaveCount(0);
+  await expect(page.getByText("まだアプリはありません。")).toBeVisible();
+  await expect(alarm).toHaveCount(0);
 }
 
 /** 「端末」 opened while the server cannot be reached: what was read before is never shown as the state now. */

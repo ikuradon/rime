@@ -1,9 +1,9 @@
+// oxlint-disable import/max-dependencies -- one offer joins the log, the lease, the API and its own records
 import { cancelEnrollment, devices, registrationClient } from "../account/index.ts";
 import { confirmOfferAnchor, offerAnchor, sealGate } from "../account/offer-anchor.ts";
 import { offerDevice, pairingInvite, reshareOperation, storedSource } from "../account/reshare.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
-  acquireRegistration,
   finishOfferedReshare,
   loadEnrollment,
   loadOp,
@@ -12,6 +12,7 @@ import {
 import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
 import { kitProgress } from "./devices.ts";
+import { startRegistration } from "./not-started.ts";
 import type { BrowserOffer, KitGiveUp } from "./qr-offer.ts";
 import { within } from "./storage-stall.ts";
 
@@ -32,6 +33,21 @@ async function closeEnrollment(api: ApiClient, id: string): Promise<boolean> {
   }
 }
 
+/**
+ * Closes the two enrollments of one attempt by their ids, never by the kit's key: a cancel cannot reach another attempt,
+ * and the server refuses it for an active enrollment. A kit needs both, so it can no longer become active once either is
+ * closed. False when the kit became active first.
+ */
+export async function closeAttempt(
+  client: ApiClient,
+  enrollments: NonNullable<BrowserOffer["enrollments"]>,
+): Promise<boolean> {
+  const request = client.withRequestTimeout(10_000).interruptOnAbort();
+  const user = await closeEnrollment(request, enrollments.user);
+  const signer = await closeEnrollment(request, enrollments.signer);
+  return user || signer;
+}
+
 /** The kit keeps its pending enrollment when the donor's page or lease ends. */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Finishing uses the rows observed under the original offer lease.
 export async function addKit(
@@ -41,7 +57,7 @@ export async function addKit(
   signal?: AbortSignal,
 ): Promise<BrowserOffer> {
   const { device_key: kitKey } = pairingInvite(inviteUri, rt.origin);
-  const lease = await acquireRegistration(rt.db, {
+  const lease = await startRegistration(rt.db, {
     kind: "offer",
     origin: rt.origin,
     expected: key.publicKey,
@@ -88,6 +104,7 @@ export async function addKit(
       }),
     );
     const pairIds = { user: pairs.user.pairId, signer: pairs.signer.pairId };
+    const enrollments = { user: pairs.user.enrollmentId, signer: pairs.signer.enrollmentId };
     const scope = { account: accountId, key: kitKey, pairs: pairIds };
     const completed = async () => {
       const list = await devices(api);
@@ -108,17 +125,13 @@ export async function addKit(
     return {
       completed,
       pairs: pairIds,
+      enrollments,
       /**
-       * Closes the two enrollments of this attempt by their ids, never by the kit's key: a cancel cannot reach another
-       * attempt, and the server refuses it for an active enrollment. A kit needs both, so it can no longer become
-       * active once either is closed. Safe to repeat after a lost answer, and after the lease has ended. `closed` runs as
-       * soon as the server has answered both, before the local clean-up, which can take seconds.
+       * Safe to repeat after a lost answer, and after the lease has ended. `closed` runs as soon as the server has
+       * answered both cancels, before the local clean-up, which can take seconds.
        */
       async giveUp(closed?: () => void): Promise<KitGiveUp> {
-        const request = client.withRequestTimeout(10_000).interruptOnAbort();
-        const user = await closeEnrollment(request, pairs.user.enrollmentId);
-        const signer = await closeEnrollment(request, pairs.signer.enrollmentId);
-        if (!user && !signer) return "active";
+        if (!(await closeAttempt(client, enrollments))) return "active";
         closed?.();
         await release(true);
         return "given-up";
