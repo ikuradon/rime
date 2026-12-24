@@ -66,6 +66,13 @@ const NEW_VERSION_MS = 2 * NOTIFICATION_STORAGE_MS + COMMON_ATTEMPT_MS;
 const commonDisplaySuperseded = new Error("common_display_superseded");
 /** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
 const TURN_MS = 5_000;
+/** The work of one push on a request is cut off after this. */
+const WORK_MS = 12_000;
+/** After a run that used up its claims because of newer records of the log, one more follows after 1 to 1.5 s. */
+const AGAIN_MS = 1_000;
+const AGAIN_SPREAD_MS = 500;
+/** It only starts with this much of the push's time left. A push on a phone needs 2.2 to 4.4 s. */
+const RUN_ROOM_MS = 5_000;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 /** How often a push reads whether the device that holds the request has finished it. */
@@ -112,6 +119,8 @@ interface Delivery {
   instance: string;
   deadline: number;
   start: number;
+  /** The same moment in elapsed time (`performance.now()`), for the work: the phone may correct its clock meanwhile. */
+  arrived: number;
   keepAlive?: (cleanup: Promise<void>) => void;
   confirming: Promise<boolean>;
   until: number;
@@ -129,6 +138,10 @@ interface Delivery {
   working?: boolean;
   /** Another device still had the request when this push stopped looking. */
   elsewhere?: boolean;
+  /** This push, or the one it takes over from, asked for the request and was not told that another device has it. */
+  claimed?: boolean;
+  /** The run of this push used up its claims because of newer records of the log. */
+  overtaken?: boolean;
   /** The earlier push of the same request that still has it in hand. What it learns holds for this push too. */
   front?: Delivery;
 }
@@ -161,6 +174,9 @@ function commonNotice(
   }
   return spec;
 }
+
+/** May a request that waits for a device be claimed? `free`: only if no device holds it. */
+type Start = boolean | "free";
 
 /** Test builds only (R1d-2 body, `vite.config.ts`). Absent where it is not defined (other packages' tests). */
 declare const RIME_PUSH_DELIVERY_DROP: boolean | undefined;
@@ -249,6 +265,7 @@ export class SharedWorker {
       instance,
       deadline,
       start,
+      arrived: performance.now(),
       confirming: this.confirming(account, job),
       until: start + PUSH_NOTICE_DEADLINE_MS,
       ...(keepAlive !== undefined && { keepAlive }),
@@ -896,16 +913,19 @@ export class SharedWorker {
       if (session.account !== account) return [];
       const snapshot = await current(session.log);
       const local = await this.mailbox.list(account, session.device, signal);
+      const shown = await this.currentNotice();
+      const finished = await this.finished(session, shown);
       const pending = [...(snapshot.shared?.pendingApprovals.values() ?? [])]
         .filter(
           ({ record }) =>
             record.validUntilMax >= session.jobs.api.now() &&
-            snapshot.shared?.history.has(record.jobId) !== true,
+            snapshot.shared?.history.has(record.jobId) !== true &&
+            // A decision in the log still has to be settled (`finalize`).
+            (!finished.has(record.jobId) || snapshot.pending.has(record.jobId)),
         )
         .map(({ record }) => record.jobId);
       // An approval shown from memory has no stored form, so only its notice leads back to the request.
-      const shown = (await this.currentNotice()) ?? [];
-      const asked = shown.flatMap((notice) => {
+      const asked = (shown ?? []).flatMap((notice) => {
         const [, owner, job] = REPLACEMENT_TAG.exec(notice.tag) ?? [];
         const fence = notificationStamp(notice)?.fence;
         return job !== undefined && owner === account && fence !== undefined ? [job] : [];
@@ -917,11 +937,31 @@ export class SharedWorker {
     /* oxlint-enable eslint/no-await-in-loop */
   }
 
+  /**
+   * Requests that need no more look, although the log lists them until its next checkpoint: the server told this
+   * registration that they have ended, and none of their notices stands. Without the list of notices, none.
+   */
+  private async finished(
+    { account, current: ref }: SharedSession,
+    shown: Displayed | null,
+  ): Promise<Set<string>> {
+    if (shown === null || ref === undefined) return new Set();
+    const jobs = await this.withNotificationStorage(() => this.notifications.finished(ref));
+    const standing = new Set(
+      shown.filter((notice) => notificationStamp(notice)?.automatic !== true).map(({ tag }) => tag),
+    );
+    const quiet = (jobs ?? []).filter((job) => {
+      const tag = jobTag(account, job);
+      return !standing.has(tag) && !standing.has(temporaryTag(tag));
+    });
+    return new Set(quiet);
+  }
+
   private async job(
     account: string,
     job: string,
     delivery?: Delivery,
-    start = delivery !== undefined,
+    start: Start = delivery !== undefined,
   ): Promise<void> {
     try {
       if (await this.tryLock(account, job, delivery, start)) return;
@@ -932,11 +972,13 @@ export class SharedWorker {
         delivery === undefined ? {} : { attempt: delivery.instance },
       );
       if (delivery === undefined) return;
-      // The earlier push claimed the request, so this one only reads. A third push may be faster: then wait for that.
+      // If the earlier push claimed the request, this one only reads. A third push may be faster: then wait for that.
       // oxlint-disable-next-line eslint/no-await-in-loop -- one earlier push after the other, inside this push's 5 s
-      while (await this.waitForFront(account, job, delivery))
+      while (await this.waitForFront(account, job, delivery)) {
+        const next = delivery.claimed === true ? false : "free";
         // oxlint-disable-next-line eslint/no-await-in-loop -- as above
-        if (await this.tryLock(account, job, delivery, false)) return;
+        if (await this.tryLock(account, job, delivery, next)) return;
+      }
     } catch (error) {
       // Another device has the request (`conflict`): the storage and the server did answer.
       if (!isApiError(error, "conflict")) this.answered.delete(account);
@@ -955,16 +997,38 @@ export class SharedWorker {
     account: string,
     job: string,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
   ): Promise<boolean> {
     const attempts = delivery === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
     /* oxlint-disable eslint/no-await-in-loop -- one attempt after the other */
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt !== 0) await pause(PUSH_LOCK_DELAY_MS);
-      if (await this.tryJob(account, job, delivery, start)) return true;
+      if (await this.tryJob(account, job, delivery, start)) {
+        if (delivery?.overtaken === true) await this.runAgain(account, job, delivery);
+        return true;
+      }
     }
     /* oxlint-enable eslint/no-await-in-loop */
     return false;
+  }
+
+  /**
+   * The server sends its next push only 15 s after the last one. So once the other device had time to finish, this push
+   * takes the request up again as that next push would: with its own turn, lock and session, a new read of the log and a
+   * new judgement. Nothing of the first run is left. It happens once, and only for a request that nobody has (`process`).
+   */
+  private async runAgain(account: string, job: string, delivery: Delivery): Promise<void> {
+    const wait = AGAIN_MS + Math.random() * AGAIN_SPREAD_MS;
+    if (this.workLeft(delivery) - wait < RUN_ROOM_MS) return;
+    await pause(wait);
+    delete delivery.asked;
+    delete delivery.known;
+    await this.tryJob(account, job, delivery, true);
+  }
+
+  /** A push has 12 s for its work. The second run gets what the first one and the wait have left. */
+  private workLeft(delivery: Delivery | undefined): number {
+    return delivery?.overtaken === true ? delivery.arrived + WORK_MS - performance.now() : WORK_MS;
   }
 
   /** `false` if another holder has the job's lock. */
@@ -972,37 +1036,43 @@ export class SharedWorker {
     account: string,
     job: string,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
   ): Promise<boolean> {
     const tag = jobTag(account, job);
     try {
       return await this.withJob(account, job, (writer) =>
         this.holding(tag, delivery, (watched) =>
-          this.inTurn(account, (pass) =>
-            this.bounded(async (session, signal) => {
-              if (session.account !== account) return;
-              if (session.writer === undefined) {
-                const ref = session.current;
-                if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
-                  throw jobFenceRejected;
-                session.writer = writer;
-              }
-              const outcome = await session.jobs.outcome(job);
-              signal.throwIfAborted();
-              this.answered.set(account, Date.now());
-              // Test builds only: the condition folds to false in every other build, which drops the hook's call.
-              const scoped =
-                // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
-                typeof RIME_PUSH_DELIVERY_DROP === "boolean" &&
-                RIME_PUSH_DELIVERY_DROP &&
-                delivery !== undefined
-                  ? (this.options.pushSignal?.(signal) ?? signal)
-                  : signal;
-              await this.process(session, outcome, scoped, delivery, start, pass);
-              if (watched && delivery !== undefined)
-                await this.watchOn(session, outcome, delivery, pass);
-            }, writer),
-          ),
+          this.inTurn(account, async (pass) => {
+            const left = this.workLeft(delivery);
+            if (left < RUN_ROOM_MS) return;
+            await this.bounded(
+              async (session, signal) => {
+                if (session.account !== account) return;
+                if (session.writer === undefined) {
+                  const ref = session.current;
+                  if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
+                    throw jobFenceRejected;
+                  session.writer = writer;
+                }
+                const outcome = await session.jobs.outcome(job);
+                signal.throwIfAborted();
+                this.answered.set(account, Date.now());
+                // Test builds only: the condition folds to false in every other build, which drops the hook's call.
+                const scoped =
+                  // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
+                  typeof RIME_PUSH_DELIVERY_DROP === "boolean" &&
+                  RIME_PUSH_DELIVERY_DROP &&
+                  delivery !== undefined
+                    ? (this.options.pushSignal?.(signal) ?? signal)
+                    : signal;
+                await this.process(session, outcome, scoped, delivery, start, pass);
+                if (watched && delivery !== undefined)
+                  await this.watchOn(session, outcome, delivery, pass);
+              },
+              writer,
+              left,
+            );
+          }),
         ),
       );
     } finally {
@@ -1048,6 +1118,7 @@ export class SharedWorker {
     delivery.front = front;
     await Promise.race([entry.done, pause(this.budgetLeft(delivery))]);
     if (delivery.shown !== undefined || this.budgetLeft(delivery) === 0) return false;
+    if (front.claimed === true) delivery.claimed = true;
     if (front.known === "approval" && front.shown !== "final") {
       delivery.known = "approval";
       return true;
@@ -1197,14 +1268,19 @@ export class SharedWorker {
     outcome: JobOutcome,
     signal: AbortSignal,
     delivery: Delivery | undefined,
-    start: boolean,
+    start: Start,
     pass: () => void,
   ): Promise<void> {
     const { account, device, jobs, log } = session;
     const job = outcome.job_id;
     const wait = outcome.approval;
+    const held = outcome.lease_expires_at !== undefined;
+    const free = outcome.state === "open" && wait === undefined && !held;
+    // Before the second run: a wait or a lease ends the pass. A request that has ended is told below.
+    if (delivery?.overtaken === true && openOutcome(outcome) && !free) return;
     if (wait === undefined || !openOutcome(outcome)) {
-      if (outcome.state === "open" && start) {
+      if (outcome.state === "open" && (start === "free" ? free : start)) {
+        if (delivery !== undefined) delivery.claimed = true;
         const result = await session
           .run(outcome, (asked) => {
             if (delivery === undefined) return;
@@ -1213,6 +1289,7 @@ export class SharedWorker {
           })
           .catch(async (error: unknown) => {
             if (delivery !== undefined && isApiError(error, "conflict")) {
+              delete delivery.claimed;
               pass();
               await this.watchElsewhere(session, job, delivery);
             }
@@ -1220,6 +1297,8 @@ export class SharedWorker {
           });
         pass();
         await this.after(session, outcome, result, signal, delivery);
+        if (result.kind === "released" && result.overtaken === true && delivery !== undefined)
+          delivery.overtaken = true;
       } else if (outcome.state !== "open") {
         if (delivery !== undefined) delivery.known = endedAs(outcome);
         await this.project(session, outcome, undefined, signal);
@@ -1777,6 +1856,7 @@ export class SharedWorker {
   private async bounded<T>(
     action: (session: SharedSession, signal: AbortSignal) => Promise<T>,
     writer?: JobWriter,
+    limit = WORK_MS,
   ): Promise<T | undefined> {
     const tenure = new Tenure(2000);
     const controller = new AbortController();
@@ -1785,7 +1865,7 @@ export class SharedWorker {
       controller.abort();
       tenure.startRelease();
       cutoff.resolve();
-    }, 12_000);
+    }, limit);
     const work = (async () => {
       const session = await this.options.open(
         controller.signal,
