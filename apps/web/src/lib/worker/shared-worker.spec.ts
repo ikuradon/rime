@@ -3568,6 +3568,75 @@ describe("t552: a notice that is no longer true", () => {
   });
 });
 
+const limited = () => new ApiFailure("rate_limited", 429, 20_000);
+
+describe("t561: the server refuses a push for now", () => {
+  test("the push says so once, without sound, and a later push of the request tells its end", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(100);
+      p.run.mockRejectedValueOnce(limited());
+      await p.send(job);
+      expect(p.texts()).toEqual([JOB_NOTICES.postponed]);
+      expect(p.platform.optionsShown[0]).toMatchObject({
+        silent: true,
+        data: { url: requestUrl },
+      });
+      await p.send(job);
+      expect(p.texts()).toEqual([JOB_NOTICES.postponed, JOB_NOTICES.automatic]);
+    });
+  });
+
+  test("a limit that no waiting lifts is not called a short one", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      // The cap on known apps: the server names no time.
+      p.run.mockRejectedValueOnce(new ApiFailure("rate_limited", 429));
+      await p.send(job);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB]);
+    });
+  });
+
+  test("a push that waited behind the refused one still announces the approval", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(1000);
+        // Another device got the request meanwhile and asks the user.
+        p.outcomes.set(job, wait);
+        throw limited();
+      });
+      await Promise.all([p.send(job), p.send(job)]);
+      expect(p.platform.optionsShown).toHaveLength(2);
+      expect(p.texts()).toContain(JOB_NOTICES.postponed);
+      expect(p.platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("after a press it says that the decision was received, and the next push that it was applied", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0, { automatic: false, pressed: true });
+      p.outcomes.set(job, wait);
+      await p.sw.tick(account);
+      await p.mailbox.submit(
+        must(await p.mailbox.read({ account, device, job })),
+        { action: "deny" },
+        100,
+      );
+      const before = p.texts().length;
+      p.run.mockRejectedValueOnce(limited());
+      await p.send(job);
+      expect(p.texts().slice(before)).toEqual([JOB_NOTICES.pressedPostponed]);
+      expect(p.platform.optionsShown.at(-1)).toMatchObject({ silent: true });
+      await p.send(job);
+      expect(p.texts().slice(before)).toEqual([
+        JOB_NOTICES.pressedPostponed,
+        JOB_NOTICES.delivered,
+      ]);
+    });
+  });
+});
+
 describe("t557: a finished request is not asked for again", () => {
   const entry = ["job-notification-cleanup", account, job];
 

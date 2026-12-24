@@ -639,6 +639,7 @@ test("shared (API 2): each 今後自動 crypto grant is listed with its warning 
   expect(mocks.approveClient).not.toHaveBeenCalled();
 });
 
+const manyDms = "一度に多くの DM を読むアプリでは、読めないものが出ることがあります";
 const reads = () => screen.getByRole<HTMLInputElement>("switch", { name: /DM をすべて読む/u });
 
 test("t508: DM reading is off, is given only after the warning, and is taken back with one tap", async () => {
@@ -648,6 +649,7 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
   expect(reads().checked).toBe(false);
+  expect(screen.queryByText(manyDms)).toBeNull();
   await user.click(reads());
   const warning = "DM の読み取りを許可しますか？";
   expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
@@ -673,6 +675,8 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
   });
   await waitForListIdle();
   expect(reads().checked).toBe(true);
+  // 許可しても読めないものがあり得ることは、スイッチが ON の間だけ言う（t561）。
+  expect(screen.getByText(manyDms)).toBeTruthy();
   await user.click(reads());
   await waitFor(() => {
     expect(mocks.setDecryptAll).toHaveBeenLastCalledWith(

@@ -201,6 +201,7 @@
       <p class="muted small">
         処理の結果がすぐに分からないときは、設定にかかわらず「{NOTICE_WORKING}」か「{NOTICE_SHARED_JOB}」と表示します。
         承認待ちの詳細をすぐに表示できないときは、「{JOB_NOTICES.approval}」と知らせます。
+        短い時間の上限に達して処理を後に回したときは、音を鳴らさずに「{JOB_NOTICES.postponed}」と表示します。
         自動処理の通知をオフにしていても、「{JOB_NOTICES.automatic}」のように結果だけを知らせる、音の鳴らない通知が出ます。
       </p>
 
