@@ -896,16 +896,19 @@ export class SharedWorker {
       if (session.account !== account) return [];
       const snapshot = await current(session.log);
       const local = await this.mailbox.list(account, session.device, signal);
+      const shown = await this.currentNotice();
+      const finished = await this.finished(session, shown);
       const pending = [...(snapshot.shared?.pendingApprovals.values() ?? [])]
         .filter(
           ({ record }) =>
             record.validUntilMax >= session.jobs.api.now() &&
-            snapshot.shared?.history.has(record.jobId) !== true,
+            snapshot.shared?.history.has(record.jobId) !== true &&
+            // A decision in the log still has to be settled (`finalize`).
+            (!finished.has(record.jobId) || snapshot.pending.has(record.jobId)),
         )
         .map(({ record }) => record.jobId);
       // An approval shown from memory has no stored form, so only its notice leads back to the request.
-      const shown = (await this.currentNotice()) ?? [];
-      const asked = shown.flatMap((notice) => {
+      const asked = (shown ?? []).flatMap((notice) => {
         const [, owner, job] = REPLACEMENT_TAG.exec(notice.tag) ?? [];
         const fence = notificationStamp(notice)?.fence;
         return job !== undefined && owner === account && fence !== undefined ? [job] : [];
@@ -915,6 +918,26 @@ export class SharedWorker {
     /* oxlint-disable eslint/no-await-in-loop -- each job has its own lock and bounded tenure */
     for (const job of jobs ?? []) await this.job(account, job);
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /**
+   * Requests that need no more look, although the log lists them until its next checkpoint: the server told this
+   * registration that they have ended, and none of their notices stands. Without the list of notices, none.
+   */
+  private async finished(
+    { account, current: ref }: SharedSession,
+    shown: Displayed | null,
+  ): Promise<Set<string>> {
+    if (shown === null || ref === undefined) return new Set();
+    const jobs = await this.withNotificationStorage(() => this.notifications.finished(ref));
+    const standing = new Set(
+      shown.filter((notice) => notificationStamp(notice)?.automatic !== true).map(({ tag }) => tag),
+    );
+    const quiet = (jobs ?? []).filter((job) => {
+      const tag = jobTag(account, job);
+      return !standing.has(tag) && !standing.has(temporaryTag(tag));
+    });
+    return new Set(quiet);
   }
 
   private async job(

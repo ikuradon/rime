@@ -51,7 +51,13 @@ import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { STORES, fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
-import { hex, rawGet, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
+import {
+  hex,
+  must,
+  rawGet,
+  rawPut,
+  stallTransactions,
+} from "../../../apps/web/src/lib/storage/test-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
 
 vi.hoisted(() => {
@@ -1444,10 +1450,11 @@ async function browser(
         { key: key.publicKey, account },
         signal,
       );
-      if (ref === undefined || jobWriter === undefined) return null;
-      if (!(await fenceJob(db, jobWriter, ref, signal))) return null;
+      if (ref === undefined) return null;
+      if (jobWriter !== undefined && !(await fenceJob(db, jobWriter, ref, signal))) return null;
       const api = server.signed(key, gatedFetch(signal, releaseSignal, transport, release));
-      const opened = { api, db, key, anchor, signal, signerKey, jobWriter };
+      const writer = jobWriter === undefined ? {} : { jobWriter };
+      const opened = { api, db, key, anchor, signal, signerKey, ...writer };
       const log = openPermissionLog({ ...opened, wasm, accountId: account, current: ref });
       const signer = new Signer({
         api,
@@ -1457,14 +1464,15 @@ async function browser(
         db,
         wasm: signerWasm,
         log,
-        jobWriter,
+        ...writer,
       });
       return {
         account,
         device: key.publicKey,
         jobs: new Jobs(api),
         log,
-        writer: jobWriter,
+        current: ref,
+        ...(jobWriter === undefined ? {} : { writer: jobWriter }),
         run: (outcome, asking) => signer.handleShared(outcome, asking),
         close() {},
       };
@@ -1557,4 +1565,103 @@ test.skipIf(!e2eEnabled)(
     }
   },
   60_000,
+);
+
+test.skipIf(!e2eEnabled)(
+  "t557: after twenty finished approvals a push asks the server no more than before",
+  async () => {
+    const fixture = await launchSignerFixture(true, "shared");
+    const trusted = getCACertificates("default");
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    const pool = new SimplePool({ enablePing: false });
+    const { server } = fixture;
+    const device = await owner(server, 0);
+    const calls: string[] = [];
+    let writes = 0;
+    const counter = stallTransactions("late", (mode) => {
+      if (mode === "readwrite") writes += 1;
+      return false;
+    });
+    try {
+      await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+      const api = server.signed(device.key);
+      const jobs = new Jobs(api);
+      const { signer_key: signerKey } = await devices(api);
+      const mailbox = new SharedMailbox(device.db);
+      /** iOS starts a new worker for each push while the phone is locked. */
+      const start = async () => {
+        const { worker } = await browser(fixture, device.account, device, (input, init) => {
+          const { pathname } = new URL(requestUrl(input));
+          calls.push(pathname.replaceAll(/[0-9a-f]{64}|\d+$/gu, "…"));
+          return fetch(input, init);
+        });
+        return worker;
+      };
+      const arrivals: string[] = [];
+      await fixture.push.subscribe(api, async (value) => {
+        const push = parsePushMessage(value);
+        if (push?.type !== "job") return;
+        const worker = await start();
+        calls.length = 0;
+        writes = 0;
+        // As the service worker does it for each push.
+        await worker.push(push);
+        await worker.tick(device.account);
+        await worker.cleanup();
+        arrivals.push(push.job_id);
+      });
+      await delay(1100);
+      const request = async (app: Uint8Array, id: string, method: string, params: string[]) => {
+        const before = arrivals.length;
+        const content = nip44.encrypt(
+          JSON.stringify({ id, method, params }),
+          nip44.utils.getConversationKey(app, signerKey),
+        );
+        const event = { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content };
+        await Promise.any(pool.publish([fixture.builtin], finalizeEvent(event, app)));
+        await expect.poll(() => arrivals.length, { timeout: 20_000 }).toBe(before + 1);
+        return must(arrivals.at(-1));
+      };
+      const connect = async (scope: PermissionsV2) => {
+        const issued = await device.log.issueBunkerSecret(await current(device.log), scope);
+        if (issued.result !== "appended") throw new Error("Missing bunker secret");
+        const app = generateSecretKey();
+        await request(app, "connect", "connect", [signerKey, issued.secret]);
+        return app;
+      };
+      const note = (content: string) => [
+        JSON.stringify({ kind: 1, content, tags: [], created_at: api.now() }),
+      ];
+      const trustedApp = await connect(expandTemplate("broad", null));
+      const askingApp = await connect({ signKinds: [], crypto: [] });
+      const measure = async (id: string) => {
+        const job = await request(trustedApp, id, "sign_event", note(id));
+        expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
+        return { calls: calls.toSorted(), writes };
+      };
+      const before = await measure("before");
+      /* oxlint-disable eslint/no-await-in-loop -- one approval after the other, as a user gives them */
+      for (let index = 0; index < 20; index += 1) {
+        const job = await request(askingApp, `ask-${index}`, "sign_event", note(`ask ${index}`));
+        const form = must(
+          await mailbox.read({ account: device.account, device: device.key.publicKey, job }),
+        );
+        expect(await mailbox.submit(form, { action: "once" }, api.now())).toBe(true);
+        const worker = await start();
+        await worker.resume(device.account, job);
+        expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+      // This push still looks at the last approval, whose clean-up was open.
+      await measure("first");
+      expect(await measure("second")).toEqual(before);
+    } finally {
+      counter.restore();
+      pool.destroy();
+      dispose(device);
+      await server.close();
+      setDefaultCACertificates(trusted);
+    }
+  },
+  180_000,
 );

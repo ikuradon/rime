@@ -220,6 +220,7 @@ export class SharedMailbox {
       return false;
     let concurrentlyChanged = false;
     const wait = outcome.approval;
+    const ended = outcome.state !== "open" && outcome.state !== "awaiting_approval";
     // oxlint-disable-next-line eslint/max-lines-per-function -- Compare and construct the projected form in one transaction.
     const apply = (expected: SharedApprovalRow | undefined) =>
       this.update(
@@ -274,7 +275,9 @@ export class SharedMailbox {
         signal,
         ref,
         writer,
-        pending === undefined || acceptedBy !== undefined ? { fence: wait?.fence } : undefined,
+        pending === undefined || acceptedBy !== undefined
+          ? { fence: wait?.fence, ended }
+          : undefined,
       );
     const applied = await apply(await this.read(ids, signal));
     // A page can submit while this job owns its lock. Reevaluate once from the latest row.
@@ -363,7 +366,7 @@ export class SharedMailbox {
     signal?: AbortSignal,
     ref?: CurrentDeviceRef,
     writer?: JobWriter,
-    cleanup?: { fence: number | undefined },
+    cleanup?: { fence: number | undefined; ended: boolean },
   ): Promise<boolean> {
     /** The row an earlier run asked for. That run may have been stored although the browser said it was not. */
     let asked: { row: string | undefined } | undefined;
@@ -387,7 +390,7 @@ export class SharedMailbox {
               done(true);
               return;
             }
-            if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence, ref);
+            if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence, ref, cleanup.ended);
             if (next === intentOnly) return;
             asked = { row: JSON.stringify(rowFrom(next)) };
             if (next === undefined) store.delete(id);
