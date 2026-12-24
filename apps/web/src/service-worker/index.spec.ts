@@ -224,6 +224,7 @@ describe("service worker wiring", () => {
   it("registers the lifecycle, push, cleanup message and notificationclick handlers", () => {
     expect([...listeners.keys()].toSorted()).toEqual([
       "activate",
+      "fetch",
       "install",
       "message",
       "notificationclick",
@@ -997,6 +998,7 @@ describe("service worker without a required feature", () => {
     await import("./index.ts");
     expect([...listeners.keys()].toSorted()).toEqual([
       "activate",
+      "fetch",
       "install",
       "notificationclick",
       "push",
