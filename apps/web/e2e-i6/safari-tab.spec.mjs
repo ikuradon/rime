@@ -8,6 +8,7 @@ import { expect } from "@playwright/test";
 import { requestSignature, stage, test, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
 import { button, createKit, register, replaceKit } from "./browser.mjs";
+import { holdPublication } from "./device-list.mjs";
 
 const INSTALL_TITLE = "ホーム画面に追加してから開いてください";
 const TAB_NOTICE =
@@ -28,6 +29,7 @@ const REMINDER = "失くした端末がないか、まだ確かめていませ�
 const MAKE_KIT = "新しい復旧キットを作ってください";
 const ADD_HOME = "ホーム画面の Rime を追加してください";
 const REVOKE_TAB = "このタブの端末を失効させてください";
+const KEEP_TAB = "このタブを開いたままにしてください";
 const heading = (page, name) => page.getByRole("heading", { name, exact: true });
 
 // Same steps as the shared `recover`, but the completion page stays open: it goes on with the steps.
@@ -190,6 +192,8 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
   });
 
   const home = await world.newDevice();
+  // Only the tab can give the new app its permissions. Hold that back on both of its Rime pages.
+  const held = await Promise.all([holdPublication(steps), holdPublication(devices)]);
   const homeKey = await stage("S4: the tab adds the home-screen app by invite paste", async () => {
     const before = new Set(server.membership().map(({ key }) => key));
     await home.page.goto(`${webOrigin}/join`);
@@ -219,6 +223,18 @@ test("an iPhone Safari tab recovers from the kit, adds the home-screen app and i
     expect(Boolean(added), "The home-screen app was enrolled").toBe(true);
     return added.key;
   });
+
+  await stage(
+    "the steps ask to revoke the tab only after the app got its permissions",
+    async () => {
+      await steps.reload();
+      await expect(heading(steps, KEEP_TAB)).toBeVisible();
+      await expect(heading(steps, REVOKE_TAB)).toHaveCount(0);
+      await Promise.all(held.map((hold) => hold.release()));
+      await expect(heading(steps, REVOKE_TAB)).toBeVisible({ timeout: 30_000 });
+      await expect(heading(steps, KEEP_TAB)).toHaveCount(0);
+    },
+  );
 
   await stage("S5: sign through the home-screen app with the original public key", async () => {
     await home.ready(homeKey);
