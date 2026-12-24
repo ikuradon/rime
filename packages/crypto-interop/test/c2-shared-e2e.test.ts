@@ -332,6 +332,16 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     [];
   /** What each device asked of the log and of its jobs, in order. `refused`: another record or head was first. */
   const trail: { device: number; at: string; refused?: boolean }[] = [];
+  let caseStart = 0;
+  /** The calls of the devices in this case that the server refused, or did not answer (0). A failed case prints them. */
+  const refusals: {
+    device: number;
+    path: string;
+    status: number;
+    body: unknown;
+    ms: number;
+    took: number;
+  }[] = [];
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
   const notices: { device: number; tag: string; body: string }[] = [];
@@ -436,6 +446,33 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     };
   }
 
+  function keepRefusals(device: number, transport: typeof fetch): typeof fetch {
+    return async (input, init) => {
+      const { pathname: path } = new URL(requestUrl(input));
+      const began = performance.now();
+      const keep = (status: number, body: unknown) => {
+        const ms = Math.round(began - caseStart);
+        const took = Math.round(performance.now() - began);
+        refusals.push({ device, path, status, body, ms, took });
+      };
+      try {
+        const reply = await transport(input, init);
+        if (!reply.ok)
+          keep(
+            reply.status,
+            await reply
+              .clone()
+              .json()
+              .catch(() => null),
+          );
+        return reply;
+      } catch (error) {
+        keep(0, String(error));
+        throw error;
+      }
+    };
+  }
+
   function makeWorker(index: number, device: Device, account: Account): SharedWorker {
     return new SharedWorker({
       db: device.db,
@@ -463,7 +500,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           return null;
         const api = fixture.server.signed(
           device.key,
-          gatedFetch(signal, releaseSignal, transportFor(index), release),
+          gatedFetch(signal, releaseSignal, keepRefusals(index, transportFor(index)), release),
         );
         const log = openPermissionLog({
           wasm: await wasmForSync(),
@@ -724,6 +761,14 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     // The real server refreshes its local signer watch on its one-second tick.
     await delay(1100);
   }
+
+  beforeEach(({ onTestFailed }) => {
+    refusals.length = 0;
+    caseStart = performance.now();
+    onTestFailed(() => {
+      console.error("refused or not answered by the server:", JSON.stringify(refusals, null, 1));
+    });
+  });
 
   afterAll(async () => {
     const directory = process.env["RIME_C2_LOG_DIR"];
@@ -2393,6 +2438,93 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       } finally {
         intercept = forwardJob;
         route = primaryOnly;
+        await client.close();
+      }
+    },
+    60_000,
+  );
+
+  /** Another record comes first while the server computes: it refuses the effect and ends the lease. */
+  const loseLease: Intercept = async (_device, { id, body }) => {
+    await append(required(d2).log, { kind: "cancel", jobId: opId() });
+    const lease = isRecord(body) ? body["lease"] : undefined;
+    await fixture.server.signed(d1.key).request("POST", `/v1/jobs/${id}/release`, { lease });
+    return Response.json(
+      { error: { code: "conflict", message: "operation conflicts with stored state" } },
+      { status: 409 },
+    );
+  };
+  /** Also those that the server refused: a run counts them too. */
+  const claimsBy = (job: string, device: number) =>
+    jobPosts(job, device).filter(({ action }) => action === "claim").length;
+
+  test.each([
+    ["the request is answered by one more run", "answered"],
+    ["also by one that takes 4 s, as on a slow device", "slow"],
+    ["a block during the wait is obeyed, and nothing is signed", "blocked"],
+    ["the other device that took it meanwhile answers it alone", "taken"],
+    ["a run that had decided on a refusal is not repeated", "refused"],
+    ["nor is one whose recorded decision is a refusal", "denied"],
+  ] as const)(
+    "t567: device 1 loses its four claims to records of device 2: %s",
+    async (_name, course) => {
+      await ensureBackup();
+      const key = clientKey();
+      const client = await bunker(key);
+      await rested();
+      if (course === "denied") await restrictApp(key, "block");
+      const seen = seenJobs();
+      const { shares, note } = sharesByClaim();
+      const lost = Promise.withResolvers<void>();
+      let job = "";
+      let losses = 0;
+      let second: Promise<void> | undefined;
+      intercept = async (device, post) => {
+        note(post);
+        if (device === 1 && post.action === "release" && claimsBy(job, 1) === 4) lost.resolve();
+        const effect = stepOf(post.body) === "sign_user_event" || post.action === "complete";
+        if (course === "slow" && post.action === "complete") await delay(4000);
+        if (device !== 1 || !effect || losses === 4) return post.send();
+        job = post.id;
+        losses += 1;
+        const reply = await loseLease(device, post);
+        // The refusal needs a lease of its own, and that takes the claims that are left.
+        if (course === "refused" && losses === 2) {
+          await restrictApp(key, "block");
+          losses = 4;
+        }
+        return reply;
+      };
+      try {
+        const work = timed(answerOf(client.signEvent(draft("overtaken"))));
+        await lost.promise;
+        if (course === "blocked") await restrictApp(key, "block");
+        if (course === "taken")
+          second = handle(2, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        if (course === "refused" || course === "denied") {
+          await rested();
+          expect(claimsBy(job, 1)).toBe(4);
+          await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
+        }
+        const { answer, ms } = await work;
+        await second;
+        await rested();
+        expect(ms).toBeLessThan(AT_ONCE_MS);
+        expect(newJobs(seen)).toEqual([job]);
+        // Twice the block comes after the recorded "allow" of the first claim, once before the request.
+        const refusal = {
+          blocked: "permission_changed",
+          refused: "permission_changed",
+          denied: "blocked",
+        };
+        const expected = Object.entries(refusal).find(([at]) => at === course)?.[1];
+        expect(answer).toBe(expected ?? "answered without an error");
+        expect(signSteps(job)).toBe(expected === undefined ? 1 : 0);
+        if (course === "answered" || course === "slow") expect(claimsBy(job, 1)).toBe(5);
+        if (course === "taken") expect([claimsBy(job, 1), claimsBy(job, 2)]).toEqual([4, 1]);
+        expect([...shares.values()].filter((sent) => sent.size !== 1)).toEqual([]);
+      } finally {
+        intercept = forwardJob;
         await client.close();
       }
     },

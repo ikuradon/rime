@@ -97,8 +97,9 @@ export async function handleSharedJob(
   const held: { lease?: Lease } = {};
   let claims = 0;
   let own = false;
+  let overtaken: boolean | undefined;
   const take = async (request: JobClaimRequest) => {
-    if (claims === CLAIM_LIMIT) throw new NoReply();
+    if (claims === CLAIM_LIMIT) throw overtaken === true ? new Overtaken() : new NoReply();
     claims += 1;
     const next = checkedClaim(await jobs.claim(id, request), id);
     // Each claim after the first exists to leave the lease before it behind.
@@ -122,6 +123,7 @@ export async function handleSharedJob(
       } catch (error) {
         if (!(error instanceof ClaimSpent)) throw error;
         refused = error.refusal ?? refused;
+        overtaken = error.overtaken && refused === undefined && overtaken !== false;
         claim = await take(error.ended ? fresh : { restart: claim.lease }).catch(
           (failure: unknown) => {
             // The server ended the lease before it could be replaced.
@@ -143,7 +145,7 @@ export async function handleSharedJob(
       isApiError(error, "forbidden")
     ) {
       notify(options, "released", id);
-      return { kind: "released" };
+      return { kind: "released", ...(error instanceof Overtaken && { overtaken: true }) };
     }
     // 別の端末が lease を持っている（conflict）のは失敗ではない。例外はそのまま投げる。
     notify(options, isApiError(error, "conflict") ? "released" : "failed", id);
@@ -183,6 +185,8 @@ interface Inbound {
    * the server, or any other failure, the log is always read.
    */
   known?: PermissionSnapshot | undefined;
+  /** The position of the log that the last judgement read. */
+  readTo?: number;
   /** What the server last authorized this lease for: the position of the log, and the refusal if it is one. */
   authorized?: { seq: number; refusal: string | undefined };
 }
@@ -833,15 +837,26 @@ function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Pro
   );
 }
 
-/** Only a new claim, with new nonces and a new judgement, can go on. `ended`: the server closed the lease itself. */
+/**
+ * Only a new claim, with new nonces and a new judgement, can go on. `ended`: the server closed the lease itself.
+ * `overtaken`: it did so because the log had a newer record than the one that it authorized the effect for, and the
+ * effect was not a refusal.
+ */
 class ClaimSpent extends NoReply {
   constructor(
     readonly ended: boolean,
     readonly refusal?: string,
+    readonly overtaken = false,
   ) {
     super();
   }
 }
+
+/**
+ * The run has no claim left. It lost each one to newer records of the log, and it had not decided on a refusal. So the
+ * request itself is all right, and a new run can answer it: `overtaken` in the result.
+ */
+class Overtaken extends NoReply {}
 
 /**
  * The server carries out an effect only at the head it authorized, and this device sends one only while that head is
@@ -857,7 +872,7 @@ async function carryOut<T>(
 ): Promise<T> {
   /* oxlint-disable eslint/no-await-in-loop -- one authorization, then one attempt */
   for (let attempt = 1; ; attempt += 1) {
-    const before = input.authorized?.seq;
+    const before = input.authorized;
     let conflict: ApiFailure | undefined;
     // The page or another worker of this device may have verified a newer log since. That needs no word of the server.
     if (input.known !== undefined && (await stillHeld(input.options.log, input.known)))
@@ -870,9 +885,13 @@ async function carryOut<T>(
     if (attempt === LOG_ATTEMPTS || leaseEnded(input)) throw conflict ?? new NoReply();
     input.known = undefined;
     await authorizeLatest(input, record).catch((failure: unknown) => {
-      throw isApiError(failure, "lease_lost") ? new ClaimSpent(true) : failure;
+      if (!isApiError(failure, "lease_lost")) throw failure;
+      // What it was about to do must not have been a refusal: a refusal is not repeated in this push.
+      const allowed = before !== undefined && before.refusal === undefined;
+      const moved = allowed && input.readTo !== undefined && input.readTo > before.seq;
+      throw new ClaimSpent(true, undefined, conflict !== undefined && moved && !leaseEnded(input));
     });
-    if (conflict !== undefined && input.authorized?.seq === before) throw conflict;
+    if (conflict !== undefined && input.authorized?.seq === before?.seq) throw conflict;
   }
   /* oxlint-enable eslint/no-await-in-loop */
 }
@@ -955,6 +974,7 @@ function authorizeLatest(input: Inbound, record: DecisionRecord): Promise<Effect
       (input.authorized !== undefined && input.authorized.refusal !== refusal)
     )
       throw new ClaimSpent(false, refusal ?? input.authorized?.refusal);
+    input.readTo = snapshot.head.seq;
     await atHead(log, snapshot, () =>
       authorizeHead(
         jobs,
