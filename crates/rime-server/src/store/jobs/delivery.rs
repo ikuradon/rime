@@ -320,6 +320,8 @@ impl Database {
       // Pushes can overtake each other. A sender that is not connected gets them one request at a
       // time, so a device never judges what an app sent right after its `connect` before that. One
       // that waits for the user has been judged and holds back nothing.
+      // The search for an older request must read the open jobs only, not two days of closed ones, so
+      // it names the partial index. That one applies only if all three of its states are listed.
       let mut statement = self.main.prepare(concat!(
         "SELECT j.id, j.account_id, j.deadline, d.device_key, ",
         lane!(),
@@ -338,10 +340,10 @@ impl Database {
            AND (",
         connected!(),
         " OR NOT EXISTS (
-             SELECT 1 FROM jobs o
+             SELECT 1 FROM jobs o INDEXED BY jobs_deadline
              WHERE o.signer_key = j.signer_key AND o.client_key = j.client_key AND o.rowid < j.rowid
                AND o.outbound_device IS NULL AND o.deadline > ?1
-               AND o.state IN ('queued', 'leased')
+               AND o.state IN ('queued', 'leased', 'awaiting_approval') AND o.state <> 'awaiting_approval'
            ))
          ORDER BY coalesce(j.next_push_at, j.deadline), p.sent_at, j.id, d.device_key",
       ))?;
