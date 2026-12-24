@@ -78,6 +78,18 @@ export function addedAfter(list: DeviceList, self: string): boolean {
   );
 }
 
+/**
+ * この端末を失効させても、ほかの端末が許可を失わないか。検証した権限ログの今の世代のメンバー（`members`）に、一覧の
+ * ほかの有効な端末とキットがすべて入っているときだけ真。入っていない端末は許可の鍵をまだ持たず、この端末が最後の
+ * 渡し手なら、先に失効させると誰も渡せなくなる（t549）。
+ */
+export function handedOver(list: DeviceList, self: string, members: ReadonlySet<string>): boolean {
+  return list.devices.every(
+    (device) =>
+      device.device_key === self || device.state !== "active" || members.has(device.device_key),
+  );
+}
+
 function states(list: readonly DeviceInfo[]): string {
   return list
     .map((device) => `${device.device_key}:${device.state}`)

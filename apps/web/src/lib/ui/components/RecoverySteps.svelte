@@ -21,6 +21,7 @@
   import { describeError } from "../messages.ts";
   import {
     addedAfter,
+    handedOver,
     hasKit,
     liveOthers,
     pendingBefore,
@@ -28,7 +29,8 @@
     sameDevices,
   } from "../recovery-steps.ts";
   import { LIST_OLD, LIST_READING, ListReading } from "../list-reading.svelte.ts";
-  import { storageWatchdog } from "../storage-stall.ts";
+  import { storageWatchdog, within } from "../storage-stall.ts";
+  import { ignore, sleep } from "../time.ts";
   import { afterStartup } from "../sheet/availability.ts";
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
@@ -42,6 +44,10 @@
   /** 保存が応答しない。書き込みは後から済むこともあるので、保存していないとは言わない。 */
   const ANSWER_STALLED =
     "この端末の保存が応答しません。答えを保存できたかは確認できていません。この画面では、このまま次へ進めます。保存できていなければ、次に開いたときにもう一度たずねます。";
+
+  /** 許可が渡ったかを確かめ直す間隔と、一回の確かめを待つ上限。 */
+  const HANDOVER_RETRY_MS = 5000;
+  const HANDOVER_WAIT_MS = 30_000;
 
   /** 保存した答えの読み取り。失効と問いはこれを待たない（読めるまでは、まだ答えていないとみなす）。 */
   let savedAnswer: Promise<RecoveryFollowup | undefined> | undefined;
@@ -72,6 +78,12 @@
   const stale = $derived(reading.stale);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
+  /** ホーム画面の Rime が加わり、残るのはこのタブの端末の失効だけ。 */
+  const joined = $derived(
+    tab && current === 3 && list !== undefined && addedAfter(list, self) ? list : undefined,
+  );
+  /** 今の一覧の端末に許可が渡ったことを、権限ログを読んで確かめた。読めなければ偽に戻す。 */
+  let handed = $state(false);
 
   function progress(step: number): StepState {
     return step < current ? "done" : step === current ? "now" : "todo";
@@ -116,6 +128,35 @@
       }
     });
   });
+
+  // このタブの端末の失効は、許可が渡ったと確かめてから勧める（t549）。一覧が新しくなるたびに確かめ直す。
+  $effect(() => {
+    const roster = stale ? undefined : joined;
+    if (roster === undefined) {
+      handed = false;
+      return;
+    }
+    const watch = new AbortController();
+    void untrack(() => confirmHandover(roster, watch.signal)).catch(ignore);
+    return () => {
+      watch.abort();
+    };
+  });
+
+  async function confirmHandover(roster: DeviceList, signal: AbortSignal): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop -- One check at a time. */
+    while (!signal.aborted) {
+      const check = app
+        .refreshMembership()
+        .then((members) => members !== undefined && handedOver(roster, self, members));
+      const confirmed = await within(check, HANDOVER_WAIT_MS, false);
+      if (signal.aborted) return;
+      handed = confirmed;
+      if (handed) return;
+      await sleep(HANDOVER_RETRY_MS, signal);
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
 
   // ほかに有効な端末もキットも無ければ、たずねることが無い。失効の送信の間（`busy`）は待ち、終わったら改めて見る。
   // 保存に失敗しても繰り返さないよう、一つの一覧につき一度だけ試す（その後は「ほかにはない」か、次の一覧で）。
@@ -347,7 +388,15 @@
       </p>
     </section>
   {:else if tab}
-    {#if addedAfter(list, self)}
+    {#if joined !== undefined && !handed}
+      <section aria-labelledby="rest-title">
+        <h2 class="section" id="rest-title">このタブを開いたままにしてください</h2>
+        <p role="status">
+          ホーム画面の Rime
+          にアプリの許可が渡ったことを、まだ確かめられていません。確かめられるまで、このタブを閉じず、このタブの端末を失効させないでください。先に失効させると、許可を渡せる端末が無くなることがあります。
+        </p>
+      </section>
+    {:else if joined !== undefined}
       <section aria-labelledby="rest-title">
         <h2 class="section" id="rest-title">このタブの端末を失効させてください</h2>
         <p>
@@ -361,7 +410,11 @@
         <h2 class="section" id="rest-title">ホーム画面の Rime を追加してください</h2>
         <p>
           Safari の共有ボタンから「ホーム画面に追加」を選び、ホーム画面の Rime
-          で「この端末を追加してもらう」を押して招待コードを作ります。そのコードを、このタブの「端末を追加する」に貼り付けてください。
+          で「この端末を追加してもらう」を押して招待コードを作ります。そのコードを、このタブの「端末を追加する」に貼り付けてください。追加した後も、復旧が終わるまで、このタブを閉じないでください。
+        </p>
+        <p>
+          ホーム画面にもう Rime
+          のアイコンがあるときは、追加するときに名前を変えると見分けられます。開くのは、新しく追加したほうです。
         </p>
         <p><a class="button" href={resolve("/devices?sheet=add")}>端末を追加する</a></p>
       </section>

@@ -39,6 +39,8 @@ const app = $state({
   init: () => Promise.resolve(),
   refresh: vi.fn<() => Promise<DeviceList | undefined>>(),
   refreshDevices: vi.fn<() => Promise<void>>(),
+  /** The members of the current epoch, once the permission log has been read and published. */
+  refreshMembership: vi.fn<() => Promise<ReadonlySet<string> | undefined>>(),
 });
 
 vi.mock("../app.svelte.ts", () => ({ app }));
@@ -443,4 +445,61 @@ test.each([
   await waitFor(() => {
     expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([href]);
   });
+});
+
+const REVOKE_TAB = "このタブの端末を失効させてください";
+const KEEP_TAB = "このタブを開いたままにしてください";
+const homeApp = device("66", "Home screen app", { created_at: 1_950_000 });
+
+/** The last step in a Safari tab, once the home-screen app is a member of the account. */
+function lastStep(): void {
+  mocks.answered = true;
+  mocks.reason = "install";
+  app.list = listOf(me, kit, homeApp);
+  render(RecoverySteps);
+}
+
+// t549: the tab is the only device that can hand the permissions over. Revoked before that, only the kit is left.
+test("the tab asks for its revocation only after the log shows every other device", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  app.refreshMembership.mockReset().mockResolvedValue(new Set([self, kit.device_key]));
+  lastStep();
+  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(app.refreshMembership).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+  app.refreshMembership.mockResolvedValue(new Set([self, kit.device_key, homeApp.device_key]));
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: KEEP_TAB })).toBeNull();
+});
+
+test("a log that cannot be read takes the tab's revocation back, or never offers it", async () => {
+  app.refreshMembership.mockReset().mockRejectedValue(new Error("offline"));
+  lastStep();
+  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  await waitFor(() => {
+    expect(app.refreshMembership).toHaveBeenCalled();
+  });
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+  cleanup();
+
+  const all = new Set([self, kit.device_key, homeApp.device_key]);
+  app.refreshMembership.mockReset().mockResolvedValue(all);
+  lastStep();
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  app.refreshMembership.mockRejectedValue(new Error("offline"));
+  app.list = listOf(me, kit, homeApp);
+  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+});
+
+test("a kit that is not in the log keeps the tab too: it could not take over", async () => {
+  app.refreshMembership.mockReset().mockResolvedValue(new Set([self, homeApp.device_key]));
+  lastStep();
+  await waitFor(() => {
+    expect(app.refreshMembership).toHaveBeenCalled();
+  });
+  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
 });
