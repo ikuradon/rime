@@ -49,6 +49,7 @@
   import { jobProtocol } from "../lib/ui/runtime.ts";
   import { workerUpdates } from "../lib/ui/worker-update.ts";
   import { followNewerVersion } from "../lib/ui/newer-version.ts";
+  import { rimeAnswers } from "../lib/ui/page-reopen.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
   import PermissionNotice from "../lib/ui/components/PermissionNotice.svelte";
@@ -209,7 +210,9 @@
     const path =
       RIME_NOTIFICATION_PROBE && target.pathname === "/diagnostics"
         ? resolve("/diagnostics?tap=1")
-        : resolve(`/confirm?${target.searchParams.toString()}`);
+        : target.pathname === "/clients"
+          ? resolve(`/clients?${target.searchParams.toString()}`)
+          : resolve(`/confirm?${target.searchParams.toString()}`);
     void goto(path, { replace: true })
       .catch(() => {
         if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
@@ -246,11 +249,21 @@
       return window.location.href;
     },
     assign: (url: string | URL) => {
-      leaveFromPage(() => {
-        window.location.assign(url);
-      });
+      void openTapped(new URL(url, window.location.origin));
     },
   };
+
+  /**
+   * SW が知らせた、押された通知の行き先。文書の読み込みで移るが、つながらないときは Rime の画面ごと失うので、この文書の
+   * まま移る（t568）。行き先のファイルがまだ無ければ、エラーの画面がアドレスを保ち、つながったら開き直す。
+   */
+  async function openTapped(target: URL): Promise<void> {
+    if (await rimeAnswers()) {
+      leaveFromPage(() => {
+        window.location.assign(target);
+      });
+    } else if (window.location.href !== target.href) navigateLanding(target);
+  }
 
   // 通知からの着地（R1c）は、シートのガードを通さない。
   onMount(() => provideLandingProbe(() => pendingLanding !== undefined));

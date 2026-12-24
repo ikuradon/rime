@@ -92,6 +92,10 @@ const test = {
   ],
 };
 
+// WebKit は、`<link rel="modulepreload">` で届かなかったファイルを、文書を読み込み直しても失敗のまま扱う。Vite が
+// `import()` の前に JS のリンクを足すと、つながった後も画面が開かない（t568。scripts/check-module-preload.mjs）。
+const build = { modulePreload: false } as const;
+
 export default defineConfig(({ command }) => ({
   define: {
     RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
@@ -139,5 +143,6 @@ export default defineConfig(({ command }) => ({
       }),
     ]) ?? []),
   ],
+  build,
   test,
 }));

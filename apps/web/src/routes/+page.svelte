@@ -12,6 +12,7 @@
   import ConnectResults from "../lib/ui/components/ConnectResults.svelte";
   import { createConnectFlow } from "../lib/ui/connect-flow.svelte.ts";
   import DeviceRevoked from "../lib/ui/components/DeviceRevoked.svelte";
+  import NotReady from "../lib/ui/components/NotReady.svelte";
   import RecoveryReminder from "../lib/ui/components/RecoveryReminder.svelte";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
   import { countKits, kitInProgress, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
@@ -66,14 +67,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "failed"}
-    {#if trouble === undefined}
-      <p class="error" role="alert">{app.failure}</p>
-    {:else}
-      <p class="warning" role="alert">
-        <span class="note-title">{trouble.title}</span>
-        {trouble.body}
-      </p>
-    {/if}
+    <NotReady />
   {:else if app.phase === "none"}
     <p>Nostr の署名を、この端末とサーバーで分け合って守る NIP-46 リモート署名器です。</p>
     {#if app.info?.registration === "closed"}

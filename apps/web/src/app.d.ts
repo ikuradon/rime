@@ -1,12 +1,10 @@
 // See https://svelte.dev/docs/kit/types#app.d.ts
 // for information about these interfaces
-declare global {
-  namespace App {
-    // interface Error {}
-    // interface Locals {}
-    // interface PageData {}
-    // interface PageState {}
-    // interface Platform {}
+declare namespace App {
+  // oxlint-disable-next-line eslint/no-redeclare -- SvelteKit's own name for the shape of `page.error`
+  interface Error {
+    /** The files of the page did not arrive (`hooks.client.ts`). */
+    unloaded?: true;
   }
 }
 

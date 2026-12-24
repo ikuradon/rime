@@ -53,7 +53,7 @@ function upstreamPort(child) {
   });
 }
 
-function tunnel(credentials, upstream, sockets) {
+function tunnel(credentials, upstream, sockets, lost) {
   const server = tlsServer(credentials, (client) => {
     const backend = connect(upstream, host);
     client.pipe(backend).pipe(client);
@@ -63,6 +63,10 @@ function tunnel(credentials, upstream, sockets) {
     backend.on("close", () => client.destroy());
   });
   server.on("connection", (socket) => {
+    if (lost()) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
@@ -87,6 +91,7 @@ export async function startServer(protocol, separate = false) {
   const sockets = new Set();
   let child;
   let db;
+  let lost = false;
   async function close() {
     const exited = stop(child);
     db?.close();
@@ -196,14 +201,14 @@ export async function startServer(protocol, separate = false) {
       const nothing = join(directory, "no-files");
       await mkdir(nothing);
       await serve(base + 4, nothing, api);
-      await listen(keep(tunnel({ cert, key: tlsKey }, base + 4, sockets)), base + 3);
+      await listen(keep(tunnel({ cert, key: tlsKey }, base + 4, sockets, () => lost)), base + 3);
       await serve(base + 2, web, files, `${host}:1`);
       await serve(base + 1, kitRoot, files, `${host}:1`);
     } else {
       await serve(base + 2, web, api);
       await serve(base + 1, kitRoot);
     }
-    await listen(keep(tunnel({ cert, key: tlsKey }, base + 2, sockets)), base);
+    await listen(keep(tunnel({ cert, key: tlsKey }, base + 2, sockets, () => lost)), base);
     db = new DatabaseSync(join(directory, "main.db"), { readOnly: true });
     const local = new DatabaseSync(join(directory, "local.db"), { readOnly: true });
     const latest = db.prepare(
@@ -292,6 +297,11 @@ export async function startServer(protocol, separate = false) {
         db
           .prepare("SELECT count(*) AS n FROM push_subscriptions WHERE device_key = unhex(?)")
           .get(key).n === 1,
+      /** t568: nothing at these addresses answers: files, API and Relay. The browser still says that it is online. */
+      lose(on) {
+        lost = on;
+        if (on) for (const socket of sockets) socket.destroy();
+      },
       hold: (on) => {
         stopAfterClaim = on;
       },
