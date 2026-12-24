@@ -508,6 +508,35 @@ async fn known_snapshot_reloads_only_approved_clients_after_restart() {
 }
 
 #[tokio::test]
+async fn apps_of_an_account_that_was_closed_at_the_start_are_connected_once_it_opens() {
+  let files = Files::new();
+  let store = files.store();
+  let signer = Keys::generate().public_key();
+  let app = Keys::generate().public_key();
+  files.account(ACCOUNT, signer);
+  files.subscribe([4; 32]);
+  files.client_session(signer, app, "known");
+  drop(store);
+  // A log repair that is not settled keeps the account closed.
+  let local = Connection::open(files.0.join("data/local.db")).unwrap();
+  local
+    .execute(
+      "INSERT INTO log_repair_publish_intents (account_id, operation, payload)
+       VALUES (?1, ?1, X'00')",
+      [ACCOUNT],
+    )
+    .unwrap();
+  let store = files.store();
+  let closed: [Id; 0] = [];
+  assert_eq!(store.relay_signers().await.unwrap(), closed);
+  local
+    .execute("DELETE FROM log_repair_publish_intents", [])
+    .unwrap();
+  assert_eq!(store.relay_signers().await.unwrap(), [signer.to_bytes()]);
+  assert!(store.known_clients().is_known(&signer, &app));
+}
+
+#[tokio::test]
 async fn relay_origin_limit_rejects_accumulation_without_replacing_recorded_origins() {
   let files = Files::new();
   let store = files.store();
@@ -656,6 +685,9 @@ async fn production_router_delivers_built_in_requests_and_publishes_to_subscribe
   let c = Keys::generate();
   files.account(ACCOUNT, b);
   files.subscribe([4; 32]);
+  files.client_session(b, c.public_key(), "known");
+  drop(store);
+  let store = files.store();
   let sender = Arc::new(Push::default());
   let (router, _relays, runtime) = start(
     store,

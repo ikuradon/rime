@@ -24,6 +24,16 @@ const CONNECTION_CAPACITY: &str = "rate-limited: signer-client rate table is ful
 const CONNECTION_PER_SECOND: u32 = 2;
 const CONNECTION_BURST: u32 = 120;
 const LOGIN_BURST: u32 = 4;
+const NOT_CONNECTED: &str =
+  "rate-limited: too many requests from apps that are not connected to this signer";
+/// All senders that are not connected to a signer, together: 4 at once by default, then one every
+/// 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs can stand before a
+/// connected app's request. A phone that takes two seconds for each still answers the app within 30
+/// seconds.
+const STRANGERS_REFILL: u32 = 20;
+/// One key of theirs: three quarters of that at once, by default 3 for a connect that is tried three
+/// times, then one a minute. So from a setting of 4 on, one key cannot take every place.
+const STRANGER_REFILL: u32 = 60;
 
 /// A verified kind 24133 request addressed to a local signer.
 ///
@@ -61,6 +71,8 @@ struct RequestState {
   prune_at: Instant,
   authors: HashMap<PublicKey, TokenBucket>,
   sources: HashMap<Origin, SourceBudget>,
+  strangers: Shares<PublicKey>,
+  stranger_keys: Shares<ConnectionKey>,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -163,6 +175,8 @@ impl Inbox {
         prune_at: now,
         authors: HashMap::new(),
         sources: HashMap::new(),
+        strangers: Shares::new(now),
+        stranger_keys: Shares::new(now),
       }),
       queue_full: AtomicU64::new(0),
       pressure: AtomicU64::new(0),
@@ -188,6 +202,28 @@ impl Inbox {
     result
   }
 
+  fn is_known(&self, signer: &PublicKey, author: &PublicKey) -> bool {
+    self
+      .known_clients
+      .as_ref()
+      .is_some_and(|clients| clients.is_known(signer, author))
+  }
+
+  /// Sorts an event from an outside relay before its signature is checked: whether its author, as
+  /// claimed, is connected to `signer`. `None` for a request that would be refused as old or as a
+  /// duplicate, so that repeating a connected app's requests does not use up that app's rate.
+  pub(super) fn screen(
+    &self,
+    config: &RelayConfig,
+    signer: &PublicKey,
+    event: &Event,
+  ) -> Option<bool> {
+    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.check_new(config, event, Instant::now()).ok()?;
+    drop(state);
+    Some(self.is_known(signer, &event.pubkey))
+  }
+
   fn try_enqueue(
     &self,
     config: &RelayConfig,
@@ -196,10 +232,8 @@ impl Inbox {
     event: &Arc<Event>,
     relay: RelayRef,
   ) -> Result<(), &'static str> {
-    let known = self
-      .known_clients
-      .as_ref()
-      .is_some_and(|clients| clients.is_known(&signer, &event.pubkey));
+    let known = self.is_known(&signer, &event.pubkey);
+    let stranger = self.known_clients.is_some() && !known;
     let source = match &relay {
       RelayRef::External(url) if !known => Source::External {
         url: Arc::from(url.as_str()),
@@ -214,20 +248,24 @@ impl Inbox {
       .get_key_value(&origin)
       .map_or(origin, |(active, _)| active.clone());
     let instant = Instant::now();
-    let now = state.clock.now(instant, Timestamp::now().as_secs());
-    let created_at = event.created_at.as_secs();
-    let past = u64::from(config.signer_request_clock_skew_seconds);
-    let future = u64::from(config.signer_request_future_skew_seconds);
-    if created_at < now.saturating_sub(past) || created_at > now.saturating_add(future) {
-      return Err("invalid: signer request timestamp outside the allowed window");
-    }
-    state.expire(now);
-    let expiration = (created_at.saturating_add(past), event.id);
-    if state.expirations.contains_key(&expiration) {
-      return Err(DUPLICATE);
+    let expiration = state.check_new(config, event, instant)?;
+    let connection = (signer, event.pubkey);
+    let at_once = config.signer_requests_unconnected_at_once;
+    let (all, one) = (
+      Share::every(STRANGERS_REFILL),
+      Share::every(STRANGER_REFILL),
+    );
+    let all_burst = at_once.saturating_mul(STRANGERS_REFILL);
+    let one_burst = (at_once - at_once / 4).saturating_mul(STRANGER_REFILL);
+    if stranger
+      && !(state.strangers.allows(&signer, all, all_burst, instant)
+        && state
+          .stranger_keys
+          .allows(&connection, one, one_burst, instant))
+    {
+      return Err(NOT_CONNECTED);
     }
     state.check_replay_room(config, &origin)?;
-    let connection = (signer, event.pubkey);
     state.check_connection(connection, config.signer_replay_capacity, instant)?;
 
     let permit = self.sender.try_reserve().map_err(|error| match error {
@@ -251,6 +289,14 @@ impl Inbox {
     }
     state.global_rate.take(instant, global);
     state.charge_sender(rate, &origin, event.pubkey, instant);
+    if stranger {
+      state.strangers.prune_full(all, all_burst, instant);
+      state.strangers.charge(signer, all, all_burst, instant);
+      state.stranger_keys.prune_full(one, one_burst, instant);
+      state
+        .stranger_keys
+        .charge(connection, one, one_burst, instant);
+    }
 
     let slot = Arc::new(());
     state.outstanding.push(Outstanding {
@@ -272,6 +318,28 @@ impl Inbox {
 }
 
 impl RequestState {
+  /// The key of a new request in the replay record.
+  fn check_new(
+    &mut self,
+    config: &RelayConfig,
+    event: &Event,
+    instant: Instant,
+  ) -> Result<(u64, EventId), &'static str> {
+    let now = self.clock.now(instant, Timestamp::now().as_secs());
+    let created_at = event.created_at.as_secs();
+    let past = u64::from(config.signer_request_clock_skew_seconds);
+    let future = u64::from(config.signer_request_future_skew_seconds);
+    if created_at < now.saturating_sub(past) || created_at > now.saturating_add(future) {
+      return Err("invalid: signer request timestamp outside the allowed window");
+    }
+    self.expire(now);
+    let expiration = (created_at.saturating_add(past), event.id);
+    if self.expirations.contains_key(&expiration) {
+      return Err(DUPLICATE);
+    }
+    Ok(expiration)
+  }
+
   fn check_connection(
     &mut self,
     connection: ConnectionKey,
@@ -518,7 +586,10 @@ mod tests {
     let signer = Keys::generate().public_key();
     let known_client = Keys::generate();
     let known_signer = Keys::generate().public_key();
-    let known = Arc::new(Known::new([(known_signer, known_client.public_key())]));
+    let known = Arc::new(Known::new([
+      (known_signer, known_client.public_key()),
+      (signer, client.public_key()),
+    ]));
     let (sender, mut receiver) = mpsc::channel(1);
     let inbox = Inbox::new(sender, &config, Some(known));
     let a = IpAddr::from([192, 0, 2, 1]);
@@ -1035,13 +1106,80 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn strangers_share_one_allowance_and_a_refusal_costs_them_nothing() {
+    let config = RelayConfig::default();
+    let signer = Keys::generate().public_key();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(Known::new([]))));
+    let (start, clock) = (Timestamp::now(), Instant::now());
+    let mut submit = |author: &Keys, source: u8, content: &str| {
+      let event = request(author, signer, start + clock.elapsed(), content);
+      let ip = IpAddr::from([192, 0, 2, source]);
+      let result = inbox.try_enqueue(&config, ip, signer, &event, RelayRef::BuiltIn);
+      if result.is_ok() {
+        drop(receiver.try_recv().unwrap());
+        // Sent again, it is a duplicate and takes no second place.
+        assert_eq!(
+          inbox.try_enqueue(&config, ip, signer, &event, RelayRef::BuiltIn),
+          Err(DUPLICATE)
+        );
+      }
+      result
+    };
+
+    // An app that sends its connect three times, and another new app right after it.
+    let first = Keys::generate();
+    for index in 0..3 {
+      submit(&first, 1, &format!("connect {index}")).unwrap();
+    }
+    assert_eq!(submit(&first, 1, "one more"), Err(NOT_CONNECTED));
+    submit(&Keys::generate(), 2, "second app").unwrap();
+
+    // Ten minutes of many keys from many addresses. A new app keeps trying all the time.
+    let strangers: Vec<_> = (0..40).map(|_| Keys::generate()).collect();
+    let new_app = Keys::generate();
+    let mut admitted = Vec::new();
+    for second in 0..600_u32 {
+      for index in 0..4_u32 {
+        let number = second * 4 + index;
+        let key = &strangers[number as usize % strangers.len()];
+        if submit(key, (number % 40) as u8, &number.to_string()).is_ok() {
+          admitted.push(second);
+        }
+      }
+      assert_eq!(
+        submit(&new_app, 200, &format!("try {second}")),
+        Err(NOT_CONNECTED)
+      );
+      tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert!((29..=30).contains(&admitted.len()), "{}", admitted.len());
+    assert!(admitted.windows(2).all(|pair| pair[1] - pair[0] >= 20));
+    assert!(inbox.state.lock().unwrap().stranger_keys.len() <= 13);
+
+    // The flood stops. Within 20 seconds the new app has its place and all of its own share.
+    tokio::time::advance(Duration::from_secs(19)).await;
+    submit(&new_app, 200, "after the flood").unwrap();
+    for index in 0..2 {
+      tokio::time::advance(Duration::from_secs(20)).await;
+      submit(&new_app, 200, &format!("retry {index}")).unwrap();
+    }
+    tokio::time::advance(Duration::from_secs(200)).await;
+    submit(&first, 1, "much later").unwrap();
+    assert_eq!(inbox.state.lock().unwrap().stranger_keys.len(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn known_client_survives_reviewed_connection_churn_and_source_pressure() {
     // Model the review's 8 and 64 rotating connections, and the source count
     // needed to exhaust the old shared bucket. Drive the real connection and
     // inbox state on paused time so this test does not depend on machine speed.
+    // By default the allowance for unknown clients holds them back long before that. With a high
+    // setting only the room that is kept for known clients protects them.
     for slots in [8_u16, 64, 128] {
       let config = RelayConfig {
         max_connections: 129,
+        signer_requests_unconnected_at_once: u32::MAX,
         ..RelayConfig::default()
       };
       let signer = Keys::generate().public_key();
@@ -1165,13 +1303,13 @@ mod tests {
 
     // Revoking the session immediately removes its access to known credit.
     known.0.write().unwrap().remove(&account_b);
-    for index in 0..7 {
+    for index in 0..3 {
       submit(&clients[7], b, &format!("now unknown {index}")).unwrap();
       drop(receiver.try_recv().unwrap());
     }
     assert_eq!(
-      submit(&clients[7], b, "beyond the unknown source share"),
-      Err(GLOBAL_RATE)
+      submit(&clients[7], b, "beyond the share of one stranger"),
+      Err(NOT_CONNECTED)
     );
   }
 

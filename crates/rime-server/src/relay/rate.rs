@@ -82,6 +82,11 @@ impl Share {
     Self(u128::from(rate) * TOKEN)
   }
 
+  /// One request every `seconds`.
+  pub(super) fn every(seconds: u32) -> Self {
+    Self(TOKEN.div_ceil(u128::from(seconds)))
+  }
+
   pub(super) fn split(self, groups: usize) -> Self {
     Self(self.0 / groups.max(2) as u128)
   }
@@ -128,6 +133,14 @@ impl<K: Eq + Hash> Shares<K> {
     }
   }
 
+  /// Forgets the groups that have all their credit back.
+  pub(super) fn prune_full(&mut self, share: Share, factor: u32, now: Instant) {
+    let capacity = share.capacity(factor);
+    self
+      .buckets
+      .retain(|_, bucket| bucket.credit_at(now, share.0, capacity) < capacity);
+  }
+
   pub(super) fn is_empty(&self) -> bool {
     self.buckets.is_empty()
   }
@@ -161,6 +174,11 @@ impl<K: Eq + Hash> Shares<K> {
       .entry(key)
       .or_insert_with(|| TokenBucket::with_credit(now, capacity))
       .take_credit(now, share.0, capacity);
+  }
+
+  #[cfg(test)]
+  pub(super) fn len(&self) -> usize {
+    self.buckets.len()
   }
 
   fn has_only(&self, key: &K) -> bool {

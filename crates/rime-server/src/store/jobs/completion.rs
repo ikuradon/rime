@@ -541,6 +541,10 @@ impl Database {
     )?;
     let seq = record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    // Before anything that can fail: the session is stored, and no later step reads it again.
+    if let Some(changed) = changed_session {
+      self.known.apply(&changed.record);
+    }
     if let Some(metrics) = metrics {
       let mode = match (job.shared, job.approval_deadline) {
         (false, _) => JobMode::Legacy,
@@ -551,9 +555,6 @@ impl Database {
     }
     self.confirm_terminal_choice(seq)?;
     self.job_wakes.answers.notify_one();
-    if let Some(changed) = changed_session {
-      self.known.apply(&changed.record);
-    }
     // The committed transaction removed the nonce references. A local
     // cleanup failure leaves unreachable envelopes for startup to prune.
     if let Err(error) = self.prune_job_nonces(lease.id) {
@@ -562,6 +563,18 @@ impl Database {
     Ok(JobCompleted {
       event_id: input.event.id,
     })
+  }
+
+  /// Completes a leased job without a signing ticket.
+  #[cfg(test)]
+  pub(in crate::store) fn finish_leased_job(
+    &mut self,
+    access: &JobAccess,
+    input: Completion,
+    now: u64,
+  ) -> JobResult<JobCompleted> {
+    let (job, lease) = self.current_lease(access, now)?;
+    self.finish_job(&job, lease, input, now)
   }
 
   pub(super) fn job_response(

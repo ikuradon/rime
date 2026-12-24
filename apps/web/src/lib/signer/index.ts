@@ -71,7 +71,7 @@ export type PushResult =
       /** What a new connection by bunker URI was granted. */
       paired?: PermissionsV2;
     }
-  | { kind: "released" | "ignored" | "handled" | "deferred" };
+  | { kind: "released" | "ignored" | "handled" | "deferred"; overtaken?: true };
 
 /** The request that waits for the user, under the fence the server will record for the wait. */
 export interface AskedRequest {
