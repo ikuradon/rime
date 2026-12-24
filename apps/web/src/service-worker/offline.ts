@@ -25,6 +25,7 @@ const LIMIT_MS = 20_000;
  * arrives, the timers load anew only once in five minutes, and meanwhile their steps stay at 60 s at most, so that the next load
  * is not late. The time of the last one is the one value the page stores.
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- the text of one document
 const page = (nonce: string): string => `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>Rime につながりません | Rime</title>
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="text-scale" content="scale">
