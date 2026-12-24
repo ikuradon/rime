@@ -3353,15 +3353,44 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 
+  test("a push that takes over from one that got no claim claims the request once no device has it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(100);
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValueOnce(new ApiFailure("conflict", 409, 8000));
+      setTimeout(() => {
+        // The other device stopped, and its lease ran out.
+        p.outcomes.set(job, openJob(job));
+      }, 2000);
+      await Promise.all([p.send(job), sleep(1500).then(() => p.send(job))]);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB, JOB_NOTICES.automatic]);
+      expect(p.run).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  test("a push that takes over from one that had the claim and gave it back claims nothing", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(1000);
+        return { kind: "released" };
+      });
+      await Promise.all([p.send(job), p.send(job), p.send(job)]);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
   test("the takeover waits for the lock, which the earlier push releases later than its result", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);
       const request = p.locks.request.bind(p.locks);
       vi.spyOn(p.locks, "request").mockImplementation((name, options, use) =>
         request(name, options, async (lock) => {
-          const result = await use(lock);
-          if (lock !== null) await sleep(150);
-          return result;
+          try {
+            return await use(lock);
+          } finally {
+            if (lock !== null) await sleep(150);
+          }
         }),
       );
       p.outcomes.set(job, takenJob(job));
