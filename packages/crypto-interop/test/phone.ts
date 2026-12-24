@@ -28,10 +28,14 @@ import type { launchSignerFixture } from "./signer-fixture.ts";
 type Fixture = Awaited<ReturnType<typeof launchSignerFixture>>;
 
 interface Hooks {
+  /** Which account of the fixture. By default the first. */
+  account?: number;
   /** How long the app waits for one answer. */
   timeout: number;
   /** The user was asked about a request with this method and presses 「今回だけ許可」 right after this returns. */
   pressing: (method: string) => void;
+  /** Sees every push for a job. */
+  pushed?: (job: string) => void;
   /** Sees every request of the worker before it is sent. */
   transport?: typeof fetch;
   /** The app moves to this relay after it connected. By default it stays on the relay of the server. */
@@ -41,7 +45,7 @@ interface Hooks {
 /** The caller has made the fixture's CA trusted and `navigator.locks` available. */
 export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   const { server } = fixture;
-  const device = await owner(server, 0);
+  const device = await owner(server, hooks.account ?? 0);
   await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
   const keys = await devices(server.signed(device.key));
   const account = {
@@ -106,6 +110,7 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   const disconnect = await fixture.push.subscribe(server.signed(device.key), async (value) => {
     const push = parsePushMessage(value);
     if (push?.type !== "job") return;
+    hooks.pushed?.(push.job_id);
     await worker.push(push);
     const row = await mailbox.read({
       account: device.account,
@@ -132,13 +137,18 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   });
   const pointer = await parseBunkerInput(await page.createBunkerUri(expandTemplate("broad", null)));
   if (pointer === null) throw new Error("Unreadable bunker URI");
-  const app = BunkerSigner.fromBunker(generateSecretKey(), pointer, { timeout: hooks.timeout });
+  const appKey = generateSecretKey();
+  const app = BunkerSigner.fromBunker(appKey, pointer, { timeout: hooks.timeout });
   await app.connect();
   if (hooks.relay !== undefined && !(await app.switchRelays()))
     throw new Error("The app could not move to its relay");
   return {
     app,
+    appKey,
+    /** The Rime app on the phone. */
+    page,
     device,
+    signerKey: account.signerKey,
     async close(): Promise<void> {
       await app.close();
       await disconnect();
