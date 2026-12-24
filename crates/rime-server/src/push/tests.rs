@@ -214,18 +214,9 @@ impl MockPush {
   }
 
   fn subscription(&self, path: &str) -> WebPushSubscription {
-    let encode = |bytes: &[u8]| B64::try_from(URL_SAFE_NO_PAD.encode(bytes)).unwrap();
     WebPushSubscription {
       endpoint: format!("{}{path}", self.origin),
-      keys: PushKeys {
-        auth: encode(&[9; 16]),
-        p256dh: encode(
-          receiver_key()
-            .public_key()
-            .to_encoded_point(false)
-            .as_bytes(),
-        ),
-      },
+      keys: receiver_keys(),
     }
   }
 }
@@ -361,6 +352,19 @@ fn receiver_key() -> SecretKey {
   SecretKey::from_slice(&[8; 32]).unwrap()
 }
 
+fn receiver_keys() -> PushKeys {
+  let encode = |bytes: &[u8]| B64::try_from(URL_SAFE_NO_PAD.encode(bytes)).unwrap();
+  PushKeys {
+    auth: encode(&[9; 16]),
+    p256dh: encode(
+      receiver_key()
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes(),
+    ),
+  }
+}
+
 // The receiving side derives keys from the wire header and its own ECDH key.
 fn decrypt(body: &[u8]) -> PushMessage {
   serde_json::from_slice(&decrypt_payload(body)).unwrap()
@@ -418,7 +422,24 @@ fn job(id: Id, deadline: u64) -> PushMessage {
     job_id: Hex32::from_bytes(&id),
     account_id: Hex32::from_bytes(&ACCOUNT),
     deadline,
+    lane: Some(Hex32::from_bytes(&[0; 32])),
   }
+}
+
+#[test]
+fn the_push_service_cannot_tell_an_app_from_a_stranger() {
+  let keys = receiver_keys();
+  let seen = [[0; 32], [1; 32], [255; 32]].map(|app| {
+    let mut message = job(FIRST, NOW + 120);
+    if let PushMessage::Job { lane, .. } = &mut message {
+      *lane = Some(Hex32::from_bytes(&app));
+    }
+    let headers = DeliveryHeaders::for_message(&message, NOW, None).unwrap();
+    let body = crypto::encrypt(&keys, &serde_json::to_vec(&message).unwrap()).unwrap();
+    (body.len(), headers.ttl, headers.urgency, headers.topic)
+  });
+  assert_eq!(seen[0], seen[1]);
+  assert_eq!(seen[0], seen[2]);
 }
 
 #[test]
