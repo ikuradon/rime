@@ -343,7 +343,8 @@ export async function launchDeviceServer(
       | "RIME_PUSH_DEV_LOOPBACK_CA_FILE"
       | "LD_PRELOAD"
       | "STORAGE_FAULT_FILE"
-      | "RIME_JSON_LOGS",
+      | "RIME_JSON_LOGS"
+      | "RUST_LOG",
       string
     >
   > & { RIME_JOB_PROTOCOL?: "legacy" | "shared" | undefined } = {},
@@ -368,11 +369,11 @@ export async function launchDeviceServer(
       RIME_PUBLIC_ORIGIN: publicOrigin,
       ...(kitOrigin === undefined ? {} : { RIME_KIT_ORIGIN: kitOrigin }),
       RIME_RELAY_URL: "wss://rime.example/relay",
+      RUST_LOG: "info",
       ...relay,
       RIME_JOB_PROTOCOL: protocol,
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "invite",
-      RUST_LOG: "info",
       NO_COLOR: "1",
     };
     const vapidPublicKey = execFileSync(binary, ["vapid", "generate"], {

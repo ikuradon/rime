@@ -896,6 +896,7 @@ API の一覧:
 | `POST /v1/jobs/{job_id}/complete`              | リースを持つ端末                                                       | `JobCompletion` → `JobCompleted`                 |
 | `POST /v1/jobs/{job_id}/release`               | リースを持つ端末                                                       | `JobRelease` → 204                               |
 | `POST /v1/sessions`                            | 現役の端末                                                             | `StartSessionRequest` → `ClientSession`          |
+| `POST /v1/connect-tickets`                     | 現役の端末                                                             | 本文なし → `{ ticket }`（`docs/relay.md`）       |
 | `POST /v1/sessions/end`                        | 現役の端末                                                             | `EndSessionRequest` → `ClientSession`            |
 | `GET /v1/sessions`                             | 現役の端末                                                             | → `ClientSessionList`                            |
 | `POST /v1/outbound`                            | 現役の端末                                                             | `StartOutboundRequest` → `OutboundJob`           |
@@ -1975,6 +1976,8 @@ sequenceDiagram
   - **発行**。`issue_secret`（4.4.5.1）に、secret・展開した範囲・期限を書く。範囲は端末の署名と暗号で守られた権限ログに
     あるので、どの端末も同じ範囲を読み、サーバにもクライアントにも広げられない。範囲は URI に入れない。
     有効な secret はアカウントに一つで、新しく作ると前のものは使えなくなる。発行した端末が失効していれば使えない。
+    書く前に、Relay のアドレスに付ける券をサーバから受け取る。受け取れなければ発行しない。券は secret から導かず、今は何の
+    判断にも使わない（`docs/relay.md`）。
     範囲と期限のある `issue_secret`・`cancel_secret`・チェックポイントの `bunker` は、署名済みのヘッダの `rules_id` が、
     これらを足した項目以後のときだけ読む。それより前の規則の下では前と同じ扱いで、公開済みの復旧（F9）の再読は変わらない。
   - **使用**。SW は、範囲とアプリの申告（`connect` の第 3 引数）の積集合を権限にする。申告が無ければ範囲のまま。申告で

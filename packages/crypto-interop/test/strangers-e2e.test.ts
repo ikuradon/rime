@@ -68,7 +68,7 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
   const cleanups: (() => unknown)[] = [];
 
   beforeAll(async () => {
-    fixture = await launchSignerFixture(true, "shared");
+    fixture = await launchSignerFixture(true, "shared", false, { RUST_LOG: "debug" });
     setDefaultCACertificates([...trusted, fixture.ca]);
     vi.stubGlobal("navigator", { locks: new SharedLocks() });
   }, 30_000);
@@ -190,4 +190,20 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
       .toBe("connected");
     expect(verifyEvent(await late.signEvent(note("late")))).toBe(true);
   }, 240_000);
+
+  test("an app connects by the address with the ticket, and no log shows it", async () => {
+    const { pointer } = await phoneOf(2, () => {});
+    const bunker = await pointer();
+    const ticket = String(new URL(String(bunker.relays[0])).searchParams.get("t"));
+    expect(ticket).toMatch(/^[0-9a-f]{64}$/u);
+    const app = BunkerSigner.fromBunker(generateSecretKey(), bunker, { timeout: APP_WAIT });
+    cleanups.push(() => app.close());
+    await app.connect();
+    expect(verifyEvent(await app.signEvent(note("by the ticket's address")))).toBe(true);
+
+    const log = fixture.server.log();
+    expect(log).toContain("DEBUG");
+    expect(log).not.toContain(ticket);
+    expect(log).not.toContain("?t=");
+  }, 60_000);
 });
