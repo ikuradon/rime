@@ -192,7 +192,7 @@ export const unions = {
       variant: "v0",
       reservation_id: "b5529ad7-c06f-46c8-8db4-3f4779c1321c",
     },
-    job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
+    job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120, lane: k1 },
     enrollment: { type: "enrollment", enrollment_id: id },
     devices_changed: { type: "devices_changed", account_id: id },
     sync: { type: "sync", account_id: id, head: 18 },

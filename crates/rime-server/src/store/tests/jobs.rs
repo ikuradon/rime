@@ -785,9 +785,84 @@ async fn release_expiry_and_effective_revocation_requeue_push_with_device_cooldo
         job_id: Hex32::from_bytes(&JOB),
         account_id: Hex32::from_bytes(&TARGET),
         deadline: NOW + 120,
+        lane: Some(Hex32::from_bytes(&[0; 32])),
       }
     )],
   );
+}
+
+#[tokio::test]
+async fn a_push_names_the_connected_app_and_one_lane_for_all_other_senders() {
+  let files = Files::new();
+  let store =
+    Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
+      .unwrap();
+  let senders = [
+    ([61_u8; 32], Some("known")),
+    ([62; 32], Some("known")),
+    ([63; 32], Some("logged_out")),
+    ([64; 32], Some("blocked")),
+    ([65; 32], None),
+  ];
+  store
+    .run(move |db| {
+      fixture(db);
+      db.main
+        .execute("INSERT INTO push_subscriptions VALUES (?1, 1)", [DEVICE])?;
+      db.main.execute(
+        "INSERT INTO sealed_records VALUES (?1, 'device-push', X'')",
+        [DEVICE],
+      )?;
+      for (client, state) in senders {
+        db.main.execute(
+          "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at, shared)
+           VALUES (?1, ?2, ?3, ?1, X'', ?4, ?5, 1)",
+          params![client, TARGET, SIGNER, NOW + 120, NOW],
+        )?;
+        // The same app is connected to another signer, which says nothing here.
+        db.main.execute(
+          "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, 'known', NULL, ?3, ?4)",
+          params![[66_u8; 32], client, DEVICE, NOW],
+        )?;
+        if let Some(state) = state {
+          db.main.execute(
+            "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, ?3, NULL, ?4, ?5)",
+            params![SIGNER, client, state, DEVICE, NOW],
+          )?;
+        }
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let expected = |client: Id| {
+    let lane = if client[0] < 63 { client } else { [0; 32] };
+    Some(Hex32::from_bytes(&lane))
+  };
+  let pushes = store.take_job_pushes(16, Arc::new(At(NOW))).await.unwrap();
+  assert_eq!(pushes.len(), senders.len());
+  for (_, message) in pushes {
+    let PushMessage::Job { job_id, lane, .. } = message else {
+      panic!("unexpected push")
+    };
+    assert_eq!(lane, expected(job_id.to_bytes()));
+  }
+  // The same holds for the notice about a request that waits for the user.
+  store
+    .run(|db| {
+      db.main.execute(
+        "INSERT INTO job_approval_pushes SELECT id, ?1, 1, ?2 FROM jobs",
+        params![DEVICE, NOW],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let approvals = store.due_approval_pushes(NOW).await.unwrap();
+  assert_eq!(approvals.len(), senders.len());
+  for push in approvals {
+    assert_eq!(Some(Hex32::from_bytes(&push.lane)), expected(push.job));
+  }
 }
 
 fn claim_with_nonce(db: &mut Database) -> Result<JobAccess, JobError> {

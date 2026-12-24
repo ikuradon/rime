@@ -13,6 +13,16 @@ pub(super) const JOB_LIFETIME: u64 = 120;
 /// How often one wait (one fence) can be announced again because an attempt on it ended unfinished.
 const APPROVAL_REPEATS: u32 = 5;
 
+/// SQL for the line in which the device lets job `j` wait: its app, or zeros for
+/// every sender that is not connected. Otherwise a stranger with many keys would
+/// get as many turns as many apps.
+macro_rules! lane {
+  () => {
+    "iif(EXISTS (SELECT 1 FROM job_client_sessions c WHERE c.signer_key = j.signer_key
+       AND c.client_key = j.client_key AND c.state = 'known'), j.client_key, zeroblob(32))"
+  };
+}
+
 /// Wakes the device again whose attempt on a waiting approval ended unfinished.
 ///
 /// Call this before clearing such a lease. A device takes a lease on a job with
@@ -87,6 +97,7 @@ pub(crate) struct ApprovalPush {
   pub version: u64,
   pub deadline: u64,
   due: u64,
+  pub lane: Id,
 }
 
 impl Store {
@@ -96,13 +107,14 @@ impl Store {
         if db.in_safe_mode() {
           return Ok(Vec::new());
         }
-        let mut statement = db.main.prepare(
-          "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline, p.next_attempt_at
-         FROM job_approval_pushes p JOIN jobs j ON j.id = p.job_id
+        let mut statement = db.main.prepare(concat!(
+          "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline, p.next_attempt_at, ",
+          lane!(),
+          " FROM job_approval_pushes p JOIN jobs j ON j.id = p.job_id
          WHERE p.next_attempt_at <= ?1 AND j.deadline > ?1
            AND NOT (j.state = 'leased' AND j.device_key = p.device_key)
          ORDER BY p.next_attempt_at, j.id, p.device_key LIMIT 16",
-        )?;
+        ))?;
         Ok(
           statement
             .query_map([now], |row| {
@@ -113,6 +125,7 @@ impl Store {
                 version: row.get(3)?,
                 deadline: row.get(4)?,
                 due: row.get(5)?,
+                lane: row.get(6)?,
               })
             })?
             .collect::<rusqlite::Result<_>>()?,
@@ -297,8 +310,10 @@ impl Database {
       return Err(JobError::Unavailable);
     }
     let candidates = {
-      let mut statement = self.main.prepare(
-        "SELECT j.id, j.account_id, j.deadline, d.device_key FROM jobs j
+      let mut statement = self.main.prepare(concat!(
+        "SELECT j.id, j.account_id, j.deadline, d.device_key, ",
+        lane!(),
+        " FROM jobs j
          JOIN devices d ON d.account_id = j.account_id AND d.state = 'active'
          JOIN push_subscriptions s ON s.device_key = d.device_key
          JOIN sealed_records sr ON sr.id = d.device_key AND sr.purpose = ?3
@@ -311,15 +326,16 @@ impl Database {
                AND (p.sent_at IS NULL OR p.sent_at + ?2 <= ?1))
            )
          ORDER BY coalesce(j.next_push_at, j.deadline), p.sent_at, j.id, d.device_key",
-      )?;
+      ))?;
       let mut rows = statement.query(params![now, PUSH_INTERVAL, PUSH])?;
-      let mut candidates = Vec::<(Id, Id, u64, Id)>::new();
+      let mut candidates = Vec::<(Id, Id, u64, Id, Id)>::new();
       while candidates.len() < limit as usize {
         let Some(row) = rows.next()? else { break };
-        let (job, account, deadline, device) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        let (job, account, deadline) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let (device, lane) = (row.get(3)?, row.get(4)?);
         match self.check_job_scope(account, CounterKind::Account) {
           Ok(()) if self.device(&device, now)? == Device::Active => {
-            candidates.push((job, account, deadline, device));
+            candidates.push((job, account, deadline, device, lane));
           }
           Ok(()) | Err(JobError::Unavailable) => {}
           Err(error) => return Err(error),
@@ -330,7 +346,7 @@ impl Database {
     let tx = self.main.transaction()?;
     let mut touched = BTreeSet::new();
     let mut pushes = Vec::with_capacity(candidates.len());
-    for (job, account, deadline, device) in candidates {
+    for (job, account, deadline, device, lane) in candidates {
       tx.execute(
         "INSERT INTO job_push_attempts VALUES (?1, ?2, ?3)
          ON CONFLICT (job_id, device_key) DO UPDATE SET sent_at = excluded.sent_at",
@@ -343,6 +359,7 @@ impl Database {
           job_id: Hex32::from_bytes(&job),
           account_id: Hex32::from_bytes(&account),
           deadline,
+          lane: Some(Hex32::from_bytes(&lane)),
         },
       ));
     }

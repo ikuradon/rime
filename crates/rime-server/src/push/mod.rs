@@ -189,6 +189,7 @@ impl WebPush {
       job_id: Hex32::from_bytes(&work.job),
       account_id: Hex32::from_bytes(&work.account),
       deadline: work.deadline,
+      lane: Some(Hex32::from_bytes(&work.lane)),
     };
     let outcome = self
       .attempt_versioned(
