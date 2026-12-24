@@ -496,12 +496,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   async function settle(index: number, job: string): Promise<void> {
     const entry = deviceUnit(index);
     const ids = { account: entry.account.id, device: entry.device.key.publicKey, job };
-    let row = await entry.mailbox.read(ids);
-    if (row === undefined && (await waitFence(index, job)) !== undefined) {
-      // The device was cut off after the server had recorded the wait.
-      await look(index, job, async () => (await entry.mailbox.read(ids)) !== undefined);
-      row = await entry.mailbox.read(ids);
-    }
+    const row = await entry.mailbox.read(ids);
     // A repeated delivery of the same wait (the server pushes again under load) is decided once,
     // as the page does.
     if (row === undefined || decided.has(`${index}:${job}:${row.fence}`)) return;
@@ -515,55 +510,50 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     });
     if (choice === "hold") return;
     if (!(await entry.mailbox.submit(row, choice, fixture.server.signed().now()))) return;
-    await carryOut(index, job);
-  }
-
-  /** The fence of the wait for the user's decision, if the server says that the request waits. */
-  async function waitFence(index: number, job: string): Promise<number | undefined> {
-    const outcome = await fixture.server
-      .signed(deviceUnit(index).device.key)
-      .request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`)
-      .catch(() => null);
-    return outcome?.state === "awaiting_approval" ? outcome.approval?.fence : undefined;
+    await carryOut(index, job, row.fence);
   }
 
   /**
-   * Looks at a request that waits for the user, and again 5 seconds later if a slow disk of the server cut the device
-   * off before it got `through`. The service worker and the open page do the same, and nothing else would wake it.
+   * Carries out a press as the open page does: it wakes the device again about every 5 seconds while the request waits.
+   * So a press that a slow disk of the server cuts off before its claim is late, not lost. Once the claim has an
+   * answer, the server wakes the device.
    */
-  async function look(
-    index: number,
-    job: string,
-    through: () => boolean | Promise<boolean>,
-  ): Promise<void> {
-    const { worker, account } = deviceUnit(index);
-    const fence = await waitFence(index, job);
-    /* oxlint-disable eslint/no-await-in-loop -- one look after the other */
-    for (let looks = 1; looks <= 3; looks += 1) {
-      if (looks > 1) await delay(5000);
-      await worker.resume(account.id, job);
-      if (await through()) return;
-      const now = await waitFence(index, job);
-      if (now === undefined || now !== fence) return;
-    }
-    /* oxlint-enable eslint/no-await-in-loop */
-  }
-
-  /** Carries out a press. Once the claim has an answer, the server wakes the device if the work is cut off. */
-  function carryOut(index: number, job: string): Promise<void> {
+  async function carryOut(index: number, job: string, fence: number | undefined): Promise<void> {
+    const { worker, account, device } = deviceUnit(index);
     const claims = () =>
       jobPosts(job, index).filter(
         ({ action, status }) => action === "claim" && status !== undefined,
       ).length;
     const before = claims();
-    return look(index, job, () => claims() > before);
+    /* oxlint-disable eslint/no-await-in-loop -- one look after the other */
+    for (let looks = 1; looks <= 3; looks += 1) {
+      if (looks > 1) await delay(5000);
+      await worker.resume(account.id, job);
+      if (claims() > before) return;
+      const outcome = await fixture.server
+        .signed(device.key)
+        .request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`)
+        .catch(() => null);
+      if (outcome?.state !== "awaiting_approval" || outcome.approval?.fence !== fence) return;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
   }
+
+  /** A device gives up one run of its work after 12 seconds. */
+  const CUT_OFF_MS = 11_900;
 
   let handling = 0;
   async function handle(index: number, push: JobPush): Promise<void> {
     handling += 1;
     try {
-      await deviceUnit(index).worker.push(push);
+      const { worker } = deviceUnit(index);
+      const start = Date.now();
+      await worker.push(push);
+      // The service worker ticks once after each push. That matters if the push was cut off after the server had recorded
+      // that the request waits for the user: the tick then finds the wait in the log. If the tick is cut off too, or
+      // joins an older one that is, nothing shows the approval until the user opens Rime or comes back to it. A case
+      // that fails for that shows a limit of the product (docs/architecture.md 4.4.4), not of this harness.
+      if (Date.now() - start >= CUT_OFF_MS) await worker.tick(push.account_id);
       await settle(index, push.job_id);
     } finally {
       handling -= 1;
@@ -3518,8 +3508,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   /** Device `index` takes over a job whose lease ended: a wait resumes from its tick, an open job is delivered. */
   async function retake(index: number, job: string): Promise<void> {
-    const { state } = await jobOutcome(job);
-    if (state === "awaiting_approval") await carryOut(index, job);
+    const { state, approval } = await jobOutcome(job);
+    if (state === "awaiting_approval") await carryOut(index, job, approval?.fence);
     else await takeOver(index, job);
   }
 
