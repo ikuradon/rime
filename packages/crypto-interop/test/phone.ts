@@ -34,8 +34,8 @@ interface Hooks {
   timeout: number;
   /** The user was asked about a request with this method and presses 「今回だけ許可」 right after this returns. */
   pressing: (method: string) => void;
-  /** Sees every push for a job. */
-  pushed?: (job: string) => void;
+  /** Sees every push for a job. The worker gets it when this is done. */
+  pushed?: (job: string) => void | Promise<void>;
   /** Sees every request of the worker before it is sent. */
   transport?: typeof fetch;
   /** The app moves to this relay after it connected. By default it stays on the relay of the server. */
@@ -56,15 +56,20 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     relayCandidates: () => (hooks.relay === undefined ? [] : [hooks.relay]),
   };
   const identity = { key: device.key.publicKey, account: device.account };
-  const worker = new SharedWorker({
+  // The notices can be closed, and the clean-up is wired as in `service-worker/main.ts`.
+  const notifier = new NotificationCleanup(
+    shade(),
+    memoryCaches(),
+    server.publicOrigin,
+    true,
+    undefined,
+    (tag) => worker.noticeClosed(tag),
+  );
+  const worker: SharedWorker = new SharedWorker({
     db: device.db,
     origin: server.publicOrigin,
     locks: new SharedLocks(),
-    notifier: new NotificationCleanup(
-      { getNotifications: () => Promise.resolve([]), showNotification: () => Promise.resolve() },
-      memoryCaches(),
-      server.publicOrigin,
-    ),
+    notifier,
     syncClock: () => Promise.resolve(true),
     changed: () => Promise.resolve(),
     open: async (signal, releaseSignal, release, writer) => {
@@ -110,8 +115,11 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
   const disconnect = await fixture.push.subscribe(server.signed(device.key), async (value) => {
     const push = parsePushMessage(value);
     if (push?.type !== "job") return;
-    hooks.pushed?.(push.job_id);
+    await hooks.pushed?.(push.job_id);
+    void notifier.collect();
     await worker.push(push);
+    await worker.cleanup();
+    await notifier.collect();
     const row = await mailbox.read({
       account: device.account,
       device: device.key.publicKey,
@@ -135,11 +143,16 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     log: device.log,
     ...(current === undefined ? {} : { current }),
   });
-  const pointer = await parseBunkerInput(await page.createBunkerUri(expandTemplate("broad", null)));
-  if (pointer === null) throw new Error("Unreadable bunker URI");
-  const appKey = generateSecretKey();
-  const app = BunkerSigner.fromBunker(appKey, pointer, { timeout: hooks.timeout });
-  await app.connect();
+  const connect = async () => {
+    const uri = await page.createBunkerUri(expandTemplate("broad", null));
+    const pointer = await parseBunkerInput(uri);
+    if (pointer === null) throw new Error("Unreadable bunker URI");
+    const key = generateSecretKey();
+    const app = BunkerSigner.fromBunker(key, pointer, { timeout: hooks.timeout });
+    await app.connect();
+    return { app, key };
+  };
+  const { app, key: appKey } = await connect();
   if (hooks.relay !== undefined && !(await app.switchRelays()))
     throw new Error("The app could not move to its relay");
   return {
@@ -147,12 +160,39 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     appKey,
     /** The Rime app on the phone. */
     page,
+    /** Connects one more app. The caller closes it. */
+    connect,
     device,
     signerKey: account.signerKey,
     async close(): Promise<void> {
       await app.close();
       await disconnect();
       dispose(device);
+    },
+  };
+}
+
+/** The notices on the phone: one for each tag, until it is closed. */
+function shade(): ConstructorParameters<typeof NotificationCleanup>[0] {
+  type Notice = Pick<Notification, "close" | "data" | "tag">;
+  const shown = new Map<string, Notice>();
+  return {
+    getNotifications: (filter) =>
+      Promise.resolve(
+        [...shown.values()].filter(({ tag }) => filter?.tag === undefined || tag === filter.tag),
+      ),
+    showNotification: (_title, options) => {
+      const data: unknown = options?.data;
+      const tag = options?.tag ?? "";
+      const notice: Notice = {
+        data,
+        tag,
+        close() {
+          if (shown.get(tag) === notice) shown.delete(tag);
+        },
+      };
+      shown.set(tag, notice);
+      return Promise.resolve();
     },
   };
 }

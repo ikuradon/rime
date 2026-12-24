@@ -44,6 +44,7 @@ import {
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
 import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
+import { type Lane, Turns, USER } from "./turns.ts";
 import { either } from "./transport.ts";
 import type { DiagnosticFields, LocalEvent, WorkerEvent } from "./diagnostics.ts";
 
@@ -64,8 +65,6 @@ const COMMON_ATTEMPTS = 3;
 /** Reading the mark, the display and writing the mark. The push shows its neutral notice after that. */
 const NEW_VERSION_MS = 2 * NOTIFICATION_STORAGE_MS + COMMON_ATTEMPT_MS;
 const commonDisplaySuperseded = new Error("common_display_superseded");
-/** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
-const TURN_MS = 5_000;
 /** The work of one push on a request is cut off after this. */
 const WORK_MS = 12_000;
 /** After a run that used up its claims because of newer records of the log, one more follows after 1 to 1.5 s. */
@@ -188,6 +187,9 @@ function learnRefusal(delivery: Delivery | undefined, error: unknown): void {
   delivery.known = delivery.known === "pressed" ? "pressedPostponed" : "postponed";
 }
 
+/** The lane of a request that no app's lane is known for: the push of an older server, or work that nobody started. */
+const NO_LANE = "";
+
 /** May a request that waits for a device be claimed? `free`: only if no device holds it. */
 type Start = boolean | "free";
 
@@ -252,6 +254,9 @@ export class SharedWorker {
   private readonly notifications: NotificationMailbox;
   private readonly notificationFailures = new Set<string>();
   private readonly presentations = new Map<string, Promise<void>>();
+  private readonly turns = new Map<string, Turns>();
+  /** Requests that the user opened or answered on this device: a later push for one of them does not wait in a lane. */
+  private readonly started = new Set<string>();
   private readonly ticks = new Map<string, Promise<void>>();
   private readonly held = new Map<string, number>();
   /**
@@ -268,7 +273,7 @@ export class SharedWorker {
   }
 
   async push(
-    { account_id: account, job_id: job, deadline }: JobPush,
+    { account_id: account, job_id: job, deadline, lane = NO_LANE }: JobPush,
     keepAlive?: (cleanup: Promise<void>) => void,
     instance: string = crypto.randomUUID(),
   ): Promise<void> {
@@ -291,7 +296,7 @@ export class SharedWorker {
     }, PUSH_NOTICE_BUDGET_MS);
     try {
       await this.options.syncClock();
-      await this.job(account, job, delivery);
+      await this.job(account, job, lane, true, delivery);
     } catch (error) {
       this.options.report?.("approval.push", error);
     } finally {
@@ -808,20 +813,10 @@ export class SharedWorker {
       });
   }
 
-  /**
-   * Requests of one account take turns, so that they do not spoil each other's place in the permission log. This only
-   * saves retries: the log and the server refuse a stale one, whoever wrote in between. So a slow request passes the
-   * turn on after `TURN_MS`, and another SW global or device needs no lock.
-   */
-  private inTurn(account: string, work: (pass: () => void) => Promise<void>): Promise<void> {
-    return this.present(`log:${account}`, async (pass) => {
-      const timer = setTimeout(pass, TURN_MS);
-      try {
-        await work(pass);
-      } finally {
-        clearTimeout(timer);
-      }
-    });
+  private turnsOf(account: string): Turns {
+    const turns = this.turns.get(account) ?? new Turns();
+    this.turns.set(account, turns);
+    return turns;
   }
 
   private async currentNotice(
@@ -916,8 +911,23 @@ export class SharedWorker {
    */
   async resume(account: string, job: string): Promise<void> {
     this.options.diagnostic?.("resume", job);
+    this.started.add(jobTag(account, job));
+    // A push may hold the request's lock while it waits in a lane. Then that push carries out what the user pressed.
+    this.turnsOf(account).hurry(job);
     await this.options.syncClock();
-    await this.job(account, job, undefined, true);
+    await this.job(account, job, USER, true);
+  }
+
+  /**
+   * The clean-up closed an old notice of this request (`slotAvailable`), so there is room for a newer one. It runs with
+   * every push and nobody pressed anything: the request takes its turn like one of an app.
+   */
+  async noticeClosed(tag: string): Promise<void> {
+    const [, account, job] = tag.split(":");
+    if (account === undefined || job === undefined) return;
+    this.options.diagnostic?.("resume", job);
+    await this.options.syncClock();
+    await this.job(account, job, NO_LANE, true);
   }
 
   private async scan(account: string): Promise<void> {
@@ -946,7 +956,7 @@ export class SharedWorker {
       return [...new Set([...local.map(({ job }) => job), ...pending, ...asked])];
     });
     /* oxlint-disable eslint/no-await-in-loop -- each job has its own lock and bounded tenure */
-    for (const job of jobs ?? []) await this.job(account, job);
+    for (const job of jobs ?? []) await this.job(account, job, USER, false);
     /* oxlint-enable eslint/no-await-in-loop */
   }
 
@@ -973,11 +983,12 @@ export class SharedWorker {
   private async job(
     account: string,
     job: string,
+    lane: Lane,
+    start: Start,
     delivery?: Delivery,
-    start: Start = delivery !== undefined,
   ): Promise<void> {
     try {
-      if (await this.tryLock(account, job, delivery, start)) return;
+      if (await this.tryLock(account, job, lane, start, delivery)) return;
       // B1 (t442 option 6): another SW global holds this job's lock (it may be frozen inside the job).
       this.options.diagnostic?.(
         "job-lock-busy",
@@ -990,7 +1001,7 @@ export class SharedWorker {
       while (await this.waitForFront(account, job, delivery)) {
         const next = delivery.claimed === true ? false : "free";
         // oxlint-disable-next-line eslint/no-await-in-loop -- as above
-        if (await this.tryLock(account, job, delivery, next)) return;
+        if (await this.tryLock(account, job, lane, next, delivery)) return;
       }
     } catch (error) {
       // Another device has the request (`conflict`): the storage and the server did answer.
@@ -1009,15 +1020,16 @@ export class SharedWorker {
   private async tryLock(
     account: string,
     job: string,
-    delivery: Delivery | undefined,
+    lane: Lane,
     start: Start,
+    delivery: Delivery | undefined,
   ): Promise<boolean> {
     const attempts = delivery === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
     /* oxlint-disable eslint/no-await-in-loop -- one attempt after the other */
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt !== 0) await pause(PUSH_LOCK_DELAY_MS);
-      if (await this.tryJob(account, job, delivery, start)) {
-        if (delivery?.overtaken === true) await this.runAgain(account, job, delivery);
+      if (await this.tryJob(account, job, lane, start, delivery)) {
+        if (delivery?.overtaken === true) await this.runAgain(account, job, lane, delivery);
         return true;
       }
     }
@@ -1030,13 +1042,18 @@ export class SharedWorker {
    * takes the request up again as that next push would: with its own turn, lock and session, a new read of the log and a
    * new judgement. Nothing of the first run is left. It happens once, and only for a request that nobody has (`process`).
    */
-  private async runAgain(account: string, job: string, delivery: Delivery): Promise<void> {
+  private async runAgain(
+    account: string,
+    job: string,
+    lane: Lane,
+    delivery: Delivery,
+  ): Promise<void> {
     const wait = AGAIN_MS + Math.random() * AGAIN_SPREAD_MS;
     if (this.workLeft(delivery) - wait < RUN_ROOM_MS) return;
     await pause(wait);
     delete delivery.asked;
     delete delivery.known;
-    await this.tryJob(account, job, delivery, true);
+    await this.tryJob(account, job, lane, true, delivery);
   }
 
   /** A push has 12 s for its work. The second run gets what the first one and the wait have left. */
@@ -1044,18 +1061,27 @@ export class SharedWorker {
     return delivery?.overtaken === true ? delivery.arrived + WORK_MS - performance.now() : WORK_MS;
   }
 
+  /**
+   * Call this only where the request takes its place, without an await between: the user may press while the push asks
+   * for the lock. A press after that finds the request in its lane (`hurry`).
+   */
+  private laneOf(tag: string, lane: Lane): Lane {
+    return this.started.has(tag) ? USER : lane;
+  }
+
   /** `false` if another holder has the job's lock. */
   private async tryJob(
     account: string,
     job: string,
-    delivery: Delivery | undefined,
+    lane: Lane,
     start: Start,
+    delivery: Delivery | undefined,
   ): Promise<boolean> {
     const tag = jobTag(account, job);
     try {
       return await this.withJob(account, job, (writer) =>
         this.holding(tag, delivery, (watched) =>
-          this.inTurn(account, async (pass) => {
+          this.turnsOf(account).run(job, this.laneOf(tag, lane), async (pass) => {
             const left = this.workLeft(delivery);
             if (left < RUN_ROOM_MS) return;
             await this.bounded(
