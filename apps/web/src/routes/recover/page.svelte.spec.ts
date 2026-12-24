@@ -1,11 +1,15 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { locks } from "node:worker_threads";
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { ApiClient } from "../../lib/api/index.ts";
+import { ApiClient, ApiFailure } from "../../lib/api/index.ts";
+import type * as recoveryFlow from "../../lib/account/recovery-flow.ts";
 import type * as recoveryRuntime from "../../lib/account/recovery-runtime.ts";
+import { acquireRegistration, Connection, saveDeviceKey } from "../../lib/storage/index.ts";
+import { bytes, freshFactory, hex } from "../../lib/storage/test-support.ts";
 import Page from "./+page.svelte";
 
 const resume = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+const opening = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
 const platform = vi.hoisted(() => ({ reason: null as "install" | "version" | null }));
 
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
@@ -15,6 +19,12 @@ vi.mock("../../lib/account/recovery-runtime.ts", async (original) => ({
   webOrigin: location.origin,
   apiOrigin: location.origin,
   loadKitWasm: () => Promise.resolve({}),
+}));
+// キットの窓との最初のやり取りは済んだことにし、新しいキットの受け取りは終わらないままにする。
+vi.mock("../../lib/account/recovery-flow.ts", async (original) => ({
+  ...(await original<typeof recoveryFlow>()),
+  acceptPopup: () => Promise.resolve(),
+  publishReplacement: () => new Promise(() => {}),
 }));
 vi.mock("../../lib/platform/requirements.ts", async (original) => ({
   ...(await original<object>()),
@@ -26,20 +36,36 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
 }));
 vi.mock("../../lib/account/recovery.ts", () => ({
   RecoveryBrowser: {
-    open: () =>
-      Promise.resolve({
+    open: async () => {
+      await opening();
+      return {
         resumeRepair: () => Promise.resolve("none"),
         completeIfRevoked: resume,
         free() {},
-      }),
+      };
+    },
   },
 }));
+
+/** The storage of a browser whose recovery began: `RecoveryBrowser.open` saves its key before it returns. */
+async function begun(): Promise<void> {
+  vi.stubGlobal("indexedDB", freshFactory());
+  vi.stubGlobal("navigator", { locks });
+  const db = new Connection();
+  const lease = await acquireRegistration(db, { kind: "recover", origin: location.origin });
+  await saveDeviceKey(lease.writer, hex(1), bytes(2));
+  await lease.end();
+  db.close();
+}
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   resume.mockReset();
+  opening.mockReset().mockResolvedValue();
   platform.reason = null;
+  location.hash = "";
+  window.opener = null;
 });
 
 test.each([
@@ -55,7 +81,7 @@ test.each([
     message: "サーバーに接続できません。接続を確認して再試行してください。",
   },
 ])("shows the verified outcome for $name", async ({ transport, message }) => {
-  vi.stubGlobal("navigator", { locks });
+  await begun();
   const signer = { publicKey: "ab".repeat(32), signRequest: () => "test authorization" };
   const api = new ApiClient("https://rime.example", 1, signer, transport);
   resume.mockImplementation(() => api.request("GET", "/v1/sync/records/after/0"));
@@ -134,4 +160,55 @@ test("a Safari tab shows the hint only at the fresh state, not while running, af
   expect(await screen.findByText("このブラウザを復旧しました。")).toBeTruthy();
   expect(screen.queryByText(RECOVERED_HINT)).toBeNull();
   expect(screen.queryByRole("link", { name: "端末一覧を開く" })).toBeNull();
+});
+
+/** キットのページが開いた窓として開く。 */
+function fromKitPage(prefix = ""): void {
+  vi.stubGlobal("navigator", { locks });
+  window.opener = { closed: false, postMessage: () => {} };
+  location.hash = `${prefix}${"ab".repeat(32)}`;
+  render(Page);
+}
+
+const START_AGAIN = /このブラウザには、まだ復旧のデータを保存していません。やり直すには、/u;
+
+// t549: 始める前に止まった復旧には、再開できるものが無い。押しても同じ失敗になるボタンを出さない。
+test("a first recovery that ended before anything was saved says so and sends the user back to the kit page", async () => {
+  vi.stubGlobal("indexedDB", freshFactory());
+  opening.mockRejectedValue(new DOMException("aborted", "AbortError"));
+  fromKitPage();
+  expect((await screen.findByRole("alert")).textContent).toBe("復旧を始められませんでした。");
+  expect(screen.getByText(START_AGAIN)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "復旧を再開" })).toBeNull();
+  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
+});
+
+test("resuming where nothing was started does not claim that a device is saved here", async () => {
+  vi.stubGlobal("indexedDB", freshFactory());
+  vi.stubGlobal("navigator", { locks });
+  opening.mockRejectedValue(new ApiFailure("conflict"));
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を再開" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "このブラウザに、途中の復旧はありません。",
+  );
+  expect(screen.getByText(START_AGAIN)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "復旧を再開" })).toBeNull();
+});
+
+test("a failure with a device key in the storage keeps the way to resume", async () => {
+  await begun();
+  opening.mockRejectedValue(new DOMException("aborted", "AbortError"));
+  fromKitPage();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "復旧を再開" })).toBeTruthy();
+  expect(screen.queryByText(START_AGAIN)).toBeNull();
+});
+
+test("while the kit page waits for the saved file, the tab in front names that page and its button", async () => {
+  resume.mockResolvedValue(true);
+  fromKitPage("replace-");
+  expect(
+    await screen.findByText(/キットのページのタブに戻ってください。.*「新しいキットを保存」/u),
+  ).toBeTruthy();
 });

@@ -10,12 +10,13 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { sameBytes } from "../../../web/src/lib/storage/bytes.ts";
 
   let saveUrl = $state("");
   let filename = $state("");
   let error = $state("");
+  let link = $state<HTMLElement>();
   let download: Uint8Array | undefined;
   let confirmedFile: Uint8Array | undefined;
   let readBack: ReturnType<typeof Promise.withResolvers<Uint8Array>> | undefined;
@@ -47,6 +48,8 @@
       pending.reject(new Error("recovery_channel"));
     };
     signal.addEventListener("abort", abort, { once: true });
+    // 長いページの下や、別のタブから戻った画面の外に、次に押すものが隠れないようにする。
+    void tick().then(() => link?.scrollIntoView({ block: "center" }));
     try {
       return await pending.promise;
     } finally {
@@ -89,7 +92,8 @@
 {#if saveUrl}
   <p role="status">新しいキットを保存し、保存したファイルを選んで確認してください。</p>
   <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- local download blob -->
-  <a href={saveUrl} download={filename}>新しいキットを保存</a>
+  <a bind:this={link} href={saveUrl} download={filename}>新しいキットを保存</a>
+  <p>iPhone では、ふつう「ファイル」アプリの「ダウンロード」に入ります。</p>
   <label for="saved">保存したファイル</label>
   <input id="saved" type="file" accept=".json,.rime,application/json" onchange={verifyDownload} />
   {#if error}<p role="alert" class="error">{error}</p>{/if}

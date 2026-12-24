@@ -69,6 +69,7 @@
   let saveKit: SaveKit | undefined;
   let disposed = false;
   let invite = $state("");
+  let copied = $state(false);
   let pairingFileSaved = $state(false);
   let busy = $state(true);
   let ready = $state(false);
@@ -114,14 +115,17 @@
     freeAttempt(pairing);
     pairing = undefined;
     invite = "";
+    copied = false;
     pairingFileSaved = false;
   }
 
   async function copyInvite() {
     try {
       await navigator.clipboard.writeText(invite);
+      copied = true;
       error = "";
     } catch {
+      copied = false;
       error = "招待コードを選択してコピーしてください。";
     }
   }
@@ -220,6 +224,7 @@
     <button type="button" onclick={copyInvite}>コードをコピー</button>
     <button type="button" onclick={finishPairing}>ファイルの作成へ進む</button>
   </div>
+  {#if copied}<p role="status" class="status">コピーしました。</p>{/if}
 {:else if pairingFileSaved && !busy}
   <button type="button" onclick={finishPairing}>権限ログをもう一度確認する</button>
 {/if}

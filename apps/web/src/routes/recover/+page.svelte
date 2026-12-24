@@ -41,6 +41,7 @@
     REPAIR_UNCONFIRMED,
     repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
+  import { notStartedError, nothingStarted, START_AGAIN } from "../../lib/ui/recovery-start.ts";
 
   /** Safari のタブ（ホーム画面に追加していない）。開ける画面が限られるので、そこへの道だけを出す。 */
   const tab = unsupportedReason(globalThis) === "install";
@@ -55,6 +56,8 @@
   let done = $state(false);
   let busy = $state(false);
   let needsKit = $state(false);
+  /** 失敗したとき、この保存に復旧の端末が無い（再開できるものが無いので、キットのページからやり直す）。 */
+  let unstarted = $state(false);
   let framed = $state(false);
   let repairing = $state(false);
   let repairDone = $state(false);
@@ -246,6 +249,7 @@
     status = "復旧端末を確認しています。";
     error = "";
     needsKit = false;
+    unstarted = false;
     repairPending = false;
     try {
       if (window.location.origin !== webOrigin) throw new Error("web_origin");
@@ -254,8 +258,12 @@
         peer && repairing ? repair(peer) : recover(peer, replacement),
       );
     } catch (cause) {
-      if (!disposed) error = recoveryError(cause);
       peer?.reportFailure(cause);
+      const nothing = !replacement && !repairing && (await nothingStarted(cause));
+      if (!disposed) {
+        unstarted = nothing;
+        error = nothing ? notStartedError(cause, peer !== undefined) : recoveryError(cause);
+      }
     } finally {
       if (peer) window.opener = null;
       peer?.close();
@@ -302,7 +310,8 @@
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {
-        status = "新しいキットのファイル保存を待っています。";
+        status =
+          "キットのページのタブに戻ってください。そこに出る「新しいキットを保存」でファイルを保存し、保存したファイルを選ぶと、続きます。終わるまで、このタブも閉じないでください。";
         await publishReplacement(recipient, peer);
       } else if (peer && !replacement && !done) {
         await receiveRecovery(
@@ -438,6 +447,12 @@
     <RecoverySteps />
   {:else if recovered && !busy}
     <RecoverySteps />
+  {:else if unstarted && !busy}
+    <p>{START_AGAIN}</p>
+    <p>
+      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
+      <a class="button" href={kitOrigin}>復旧キットのページを開く</a>
+    </p>
   {:else if !busy}
     {#if needsKit}
       <p class="warning" role="status">

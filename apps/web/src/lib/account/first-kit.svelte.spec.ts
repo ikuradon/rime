@@ -71,10 +71,14 @@ function setup() {
     createObjectURL: { value: mocks.createObjectURL, configurable: true },
     revokeObjectURL: { value: mocks.revokeObjectURL, configurable: true },
   });
+  // jsdom has no scrolling.
+  Element.prototype.scrollIntoView = scrolled;
   mocks.createObjectURL.mockReturnValue("blob:kit-file");
   mocks.start.mockReturnValue("rime-pair:test");
   return render(Page);
 }
+
+const scrolled = vi.fn<(this: Element) => void>();
 
 async function startKit() {
   await fireEvent.click(screen.getByRole("button", { name: /最初のキットを作る/u }));
@@ -134,4 +138,25 @@ test("an expired enrollment frees the old key and can generate a fresh invitatio
   await fireEvent.click(screen.getByRole("button", { name: "戻る" }));
   await startKit();
   expect(mocks.start).toHaveBeenCalledTimes(2);
+});
+
+// t549: after the other tab or a long page, the one thing to press next must not be out of sight.
+test("the save link is brought into view when the file is ready", async () => {
+  setup();
+  await startKit();
+  await fireEvent.click(screen.getByRole("button", { name: "ファイルの作成へ進む" }));
+  const save = await screen.findByRole("link", { name: "新しいキットを保存" });
+  await vi.waitFor(() => {
+    expect(scrolled.mock.contexts).toEqual([save]);
+  });
+});
+
+test("copying the code says that it was copied", async () => {
+  const write = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+  setup();
+  vi.stubGlobal("navigator", { clipboard: { writeText: write } });
+  await startKit();
+  await fireEvent.click(screen.getByRole("button", { name: "コードをコピー" }));
+  expect(await screen.findByText("コピーしました。")).toBeTruthy();
+  expect(write).toHaveBeenCalledExactlyOnceWith("rime-pair:test");
 });
