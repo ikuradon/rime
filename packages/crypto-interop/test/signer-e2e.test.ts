@@ -499,6 +499,10 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     const api = fixture.server.signed(d1.key);
     const sessions = () => api.request<ClientSessionList>("GET", "/v1/sessions");
     const before = await sessions();
+    // The device records the finished connection just after its answer.
+    await expect
+      .poll(async () => (await current(d1.log)).clients.get(clientKey)?.connected)
+      .toBe(true);
     const grants = (await current(d1.log)).clients.get(clientKey);
     const approve = allow;
     const unexpectedlyAsked = new Error("Reconnect requested approval");

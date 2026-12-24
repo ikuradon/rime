@@ -374,7 +374,8 @@ export async function launchSignerFixture(
     const push = await mockPush(key, cert);
     stops.push(() => push.close());
     const storage = faulty ? faultyStorage(directory) : undefined;
-    const server = await launchDeviceServer(4, undefined, {
+    // One invite for each account. The shared C2 cases spread their use of the keys over several.
+    const server = await launchDeviceServer(12, undefined, {
       ...storage?.env,
       ...environment,
       RIME_RELAY_URL: builtin,

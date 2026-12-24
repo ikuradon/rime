@@ -9,6 +9,8 @@ use crate::enrollment::sync;
 mod metrics;
 #[path = "outbound.rs"]
 mod outbound;
+#[path = "wakes.rs"]
+mod wakes;
 
 fn shared_store(files: &Files, timeout: u64) -> Store {
   Store::open_with_job_protocol(&files.data(), &files.key(), JobProtocol::Shared, timeout).unwrap()

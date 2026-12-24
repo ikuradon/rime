@@ -69,6 +69,8 @@ interface Session {
 }
 interface Library {
   name: string;
+  /** Its own outside relay: the server prepares the same one for an account only twice in 10 seconds. */
+  relay: "externalRelay" | "outbound" | "switchedRelay";
   /** Logs in with a bunker:// URI the user pasted. */
   bunker(uri: string): Promise<Session>;
   /** Shows a nostrconnect:// URI for `relay`; `session` settles when a signer answers it. */
@@ -127,6 +129,7 @@ function applesauceSession(signer: NostrConnectSigner, pool: RelayPool): Session
 const libraries: Library[] = [
   {
     name: "NDK",
+    relay: "externalRelay",
     async bunker(uri) {
       const ndk = new NDK();
       const signer = NDKNip46Signer.bunker(ndk, uri);
@@ -147,6 +150,7 @@ const libraries: Library[] = [
   },
   {
     name: "welshman",
+    relay: "outbound",
     async bunker(uri) {
       const { relays, signerPubkey, connectSecret } = Nip46Broker.parseBunkerUrl(uri);
       const broker = new Nip46Broker({ relays, signerPubkey, clientSecret: makeSecret() });
@@ -170,6 +174,7 @@ const libraries: Library[] = [
   },
   {
     name: "applesauce",
+    relay: "switchedRelay",
     async bunker(uri) {
       const pool = new RelayPool();
       return applesauceSession(await NostrConnectSigner.fromBunkerURI(uri, { pool }), pool);
@@ -446,7 +451,7 @@ describe.skipIf(!e2eEnabled)("real client libraries on default settings", () => 
   test.each(libraries)(
     "$name: nostrconnect over an outside relay, then signing and DMs",
     async (library) => {
-      const relay = fixture.externalRelay;
+      const relay = fixture[library.relay];
       const prior = relay.subscriptions();
       const offer = await library.nostrconnect(relay.url);
       void offer.session.catch(() => {});

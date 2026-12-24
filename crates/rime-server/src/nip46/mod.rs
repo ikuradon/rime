@@ -22,6 +22,7 @@ use futures_util::future::join_all;
 use nostr::prelude::{Event, PublicKey};
 use rime_api::Nip46Request;
 use tokio::{
+  sync::Notify,
   task::JoinHandle,
   time::{self, MissedTickBehavior},
 };
@@ -247,7 +248,7 @@ impl Service {
   async fn deliver(&self) {
     let mut interval = ticker();
     loop {
-      interval.tick().await;
+      due(&mut interval, &self.store.job_wakes().pushes).await;
       self.deliver_once().await;
     }
   }
@@ -274,7 +275,7 @@ impl Service {
   async fn publish(&self) {
     let mut interval = ticker();
     loop {
-      interval.tick().await;
+      due(&mut interval, &self.store.job_wakes().answers).await;
       self.publish_once().await;
     }
   }
@@ -325,6 +326,14 @@ impl Service {
       }
     }))
     .await;
+  }
+}
+
+/// Waits for newly committed work or, as a fallback and for retries, the next tick.
+async fn due(interval: &mut time::Interval, wake: &Notify) {
+  tokio::select! {
+    _ = interval.tick() => {}
+    () = wake.notified() => {}
   }
 }
 

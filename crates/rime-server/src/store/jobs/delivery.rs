@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use rime_api::{Hex32, Nip46Request, PushMessage};
 use rusqlite::{Connection, OptionalExtension as _, params};
+use tokio::sync::Notify;
 
 use super::{Clock, CounterKind, Database, Device, Id, IncomingJob, JobError, JobResult, Store};
 use crate::store::push::PUSH;
@@ -38,6 +39,17 @@ pub(super) fn repeat_approval_push(tx: &Connection, job: Id, now: u64) -> rusqli
     )?;
   }
   Ok(())
+}
+
+/// Tells the NIP-46 loops that the writer committed new work for them.
+///
+/// Notify only after the commit. A wake during a batch is kept and starts one
+/// more batch, and several wakes count as one. The loops also run every second,
+/// so work without a wake is late but not lost.
+#[derive(Default)]
+pub(crate) struct JobWakes {
+  pub pushes: Notify,
+  pub answers: Notify,
 }
 
 pub(crate) struct ApprovalPush {
