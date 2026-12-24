@@ -50,6 +50,7 @@ const app = $state({
   refreshDevices: () => Promise.resolve(),
 });
 vi.mock("../app.svelte.ts", () => ({ app }));
+vi.mock("../../account/recovery-runtime.ts", () => ({ kitOrigin: "https://kit.example" }));
 
 const { default: PermissionNotice } = await import("./PermissionNotice.svelte");
 
@@ -114,8 +115,27 @@ test("the band names a device that can hand the permissions over, or the way bac
   app.list.devices = [browser(key, "active"), browser(adder, "revoked")];
   await tick();
   expect(band.textContent).not.toContain("Rime を開き");
-  expect(band.textContent).toContain("有効な復旧キットのファイルがあれば");
-  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
+  expect(band.textContent).toContain(
+    "有効な復旧キットのファイルがあれば、別のブラウザか別の端末で",
+  );
+  expect(band.textContent).toContain("このままにしておいてください");
+  // A link opens in this browser, where the recovery is refused because of the saved device.
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.getByText("https://kit.example")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "アドレスをコピー" })).toBeTruthy();
+});
+
+test("in the iPhone home-screen app the way back is Safari, by address", async () => {
+  vi.stubGlobal("navigator", {
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)",
+    standalone: true,
+  });
+  app.account.rt.db = await enrolled();
+  app.list.devices = [browser(key, "active"), browser(adder, "revoked")];
+  render(PermissionNotice);
+  const band = await screen.findByRole("status");
+  expect(band.textContent).toContain("Safari で復旧キットのページを開いて");
+  expect(screen.queryByRole("link")).toBeNull();
 });
 
 test.each([

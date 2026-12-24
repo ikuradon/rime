@@ -385,6 +385,8 @@
   {:else if joined}
     <p role="status">この端末の登録が済みました。使う準備をしています…</p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    <p class="muted">進まないときは、読み込み直してください。登録は残ります。</p>
+    <button type="button" class="secondary" onclick={() => location.reload()}>読み込み直す</button>
   {:else}
     {#if !needsInvitation}
       <section class="card" aria-label="追加の進み具合">

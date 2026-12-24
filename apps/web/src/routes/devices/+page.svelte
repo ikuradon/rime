@@ -49,6 +49,7 @@
     KIT_GIVEN_UP_NOTICE,
     KIT_HALF_NOTE,
     KIT_LOST_NOTE,
+    KIT_WAIT_LIMIT_NOTE,
     KIT_OTHER_NOTICE,
     KIT_PREPARING_GUARD,
     KIT_PUBLISHING_GUARD,
@@ -1370,6 +1371,8 @@
       >
         {kitClosing === undefined ? "このキットをやめる" : "やめています…"}
       </button>
+    {:else if kitJob && waitingForKit && kitJob.giveUp === undefined && kitProgress(list, kitJob, now) === "waiting"}
+      <p>{KIT_WAIT_LIMIT_NOTE}</p>
     {/if}
   </Sheet>
 {/if}

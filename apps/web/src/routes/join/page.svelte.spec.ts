@@ -141,6 +141,8 @@ test("the page says that this device can sign only once its permissions are ther
   await screen.findByText("この端末の登録が済みました。使う準備をしています…");
   expect(container.querySelector("svg")).toBeNull();
   expect(screen.queryByText(/この QR を読み取る/u)).toBeNull();
+  // The list may never come, so this state has a way on.
+  expect(screen.getByRole("button", { name: "読み込み直す" })).toBeTruthy();
 
   joined.account = {
     key: { publicKey: self },
@@ -158,11 +160,12 @@ test("the page says that this device can sign only once its permissions are ther
   await screen.findByText("追加されました。この端末でも署名の要求を受けられます。");
 });
 
-test("a wait that the browser ended at its start says that nothing was added", async () => {
+test("a wait that the browser ended at its start speaks of this start only: a half may be added already", async () => {
   mocks.startJoining.mockRejectedValueOnce(new NotStarted());
   render(Page);
   await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
   expect((await screen.findByRole("alert")).textContent).toBe(NOT_STARTED_TEXT);
+  expect(NOT_STARTED_TEXT).not.toContain("何も追加していません");
 });
 
 test("an unconfirmed retry reports ongoing checks and completes on a later notification", async () => {

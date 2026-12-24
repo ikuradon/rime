@@ -5,10 +5,12 @@
   // ならない）。
   import { getRecoveryState } from "../../storage/index.ts";
   import { kitOrigin } from "../../account/recovery-runtime.ts";
+  import { isAppleHomeScreenApp } from "../../platform/requirements.ts";
   import { app } from "../app.svelte.ts";
   import { formatLogBasis } from "../../sync/log-basis.ts";
   import { openedAgainInVain } from "../opened-again.ts";
   import { ignore, sleep } from "../time.ts";
+  import CopyButton from "./CopyButton.svelte";
 
   /** 届くのを待つ間の確かめ直し。この回数の後は、ふだんの一覧の読み直し（30 秒おき。`app.svelte.ts`）に任せる。 */
   const RETRY_MS = 3000;
@@ -31,6 +33,8 @@
     );
     return others ? "other" : "none";
   });
+
+  const elsewhere = isAppleHomeScreenApp(globalThis) ? "Safari で" : "別のブラウザか別の端末で";
 
   const mismatch = $derived(diagnostic?.reason === "rules_mismatch");
   const stale = $derived(mismatch || diagnostic?.reason === "protocol_mismatch");
@@ -88,12 +92,17 @@
           この端末を追加した端末は失効しています。ほかの有効な端末で Rime
           を開き、届くまで前に出したままにしてください。
         {:else}
-          この端末を追加した端末は失効していて、許可を渡せる端末がほかにありません。有効な復旧キットのファイルがあれば、キットのページで復旧してください。
+          この端末を追加した端末は失効していて、許可を渡せる端末がほかにありません。有効な復旧キットのファイルがあれば、{elsewhere}復旧キットのページを開いて、そこで復旧してください。この
+          Rime では復旧できないので、このままにしておいてください。
         {/if}
       </p>
       {#if giver === "none"}
-        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <p><a href={kitOrigin} rel="noopener noreferrer">復旧キットのページを開く</a></p>
+        <!-- リンクにはしない: このブラウザで開くと、復旧は保存済みの端末と競合して失敗する。 -->
+        <div>
+          <span class="muted">キットのページのアドレス</span>
+          <code class="address">{kitOrigin}</code>
+          <CopyButton value={kitOrigin} label="アドレスをコピー" />
+        </div>
       {/if}
     {:else}
       <p role="alert">{app.permissionFailure}</p>
@@ -126,3 +135,12 @@
     </details>
   </section>
 {/if}
+
+<style>
+  .address {
+    display: block;
+    margin: 0.3rem 0 0.5rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+</style>

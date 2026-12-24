@@ -361,6 +361,10 @@ test("a kit that is being made goes on after a reload, until its wait ends", asy
   expect(await screen.findByText(/復旧キットを作成中です/u)).toBeTruthy();
   const job = { account: "aa".repeat(32), key: "11".repeat(32), pairs: attempt };
   expect(mocks.settle).toHaveBeenLastCalledWith(expect.objectContaining(job), expect.anything());
+  // This browser's records do not prove the attempt, so it cannot be given up: the sheet says how long that can last.
+  await openAdd();
+  expect(screen.queryByRole("button", { name: "このキットをやめる" })).toBeNull();
+  expect(screen.getByText(/待ちが終わるまで 15 分ほどかかることがあります/u)).toBeTruthy();
   settled.resolve("published");
   await waitFor(() => {
     expect(sessionStorage).toHaveLength(0);
