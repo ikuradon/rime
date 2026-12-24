@@ -3,7 +3,7 @@
  * Senders that are not connected to a signer share one small allowance, on the relay of the server and on an
  * outside relay. They cannot stop the connected apps, and ordinary connecting fits into the allowance.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { BunkerSigner, createNostrConnectURI, parseBunkerInput } from "nostr-tools/nip46";
@@ -62,6 +62,22 @@ function startFlood(signer: string, relays: readonly [string, string]) {
   };
 }
 
+/**
+ * A push service that delivers the push for the first of `jobs` after the one for the second, whenever both are on
+ * their way. It writes down in `pushes` what came to it.
+ */
+function connectLast(jobs: () => string[], pushes: string[]) {
+  const other = Promise.withResolvers<void>();
+  return async (job: string) => {
+    pushes.push(job);
+    const [connect, next] = jobs();
+    if (job === next) other.resolve();
+    if (job !== connect) return;
+    await Promise.race([other.promise, delay(1000)]);
+    await delay(50);
+  };
+}
+
 describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
   let fixture: Awaited<ReturnType<typeof launchSignerFixture>>;
   const trusted = getCACertificates("default");
@@ -83,7 +99,11 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
     setDefaultCACertificates(trusted);
   });
 
-  async function phoneOf(account: number, pushed: (job: string) => void, relay?: string) {
+  async function phoneOf(
+    account: number,
+    pushed: (job: string) => void | Promise<void>,
+    relay?: string,
+  ) {
     const phone = await connectPhone(fixture, {
       account,
       timeout: APP_WAIT,
@@ -125,6 +145,36 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
     await expect(third.connect()).rejects.toThrow(REFUSED);
     expect(verifyEvent(await app.signEvent(note("first app")))).toBe(true);
   }, 90_000);
+
+  test("an app that asks for the key together with its connect logs in, whichever push comes first", async () => {
+    const pool = new SimplePool();
+    cleanups.push(() => {
+      pool.destroy();
+    });
+    const published = vi.spyOn(pool, "publish");
+    const pushes: string[] = [];
+    let account = "";
+    /** The jobs of the new app, in the order in which it sent them. */
+    const jobs = () =>
+      published.mock.calls.map(([, event]) =>
+        createHash("sha256").update(account, "hex").update(event.id, "hex").digest("hex"),
+      );
+    const phone = await phoneOf(2, connectLast(jobs, pushes));
+    ({ account } = phone.device);
+    const user = await phone.app.getPublicKey();
+    const bunker = await phone.pointer();
+    pushes.length = 0;
+    const app = BunkerSigner.fromBunker(generateSecretKey(), bunker, { pool, timeout: APP_WAIT });
+    cleanups.push(() => app.close());
+
+    const login = await Promise.allSettled([app.connect(), app.getPublicKey()]);
+    expect(login).toEqual([
+      { status: "fulfilled", value: undefined },
+      { status: "fulfilled", value: user },
+    ]);
+    expect([...new Set(pushes)]).toEqual(jobs());
+    expect(verifyEvent(await app.signEvent(note("logged in")))).toBe(true);
+  }, 60_000);
 
   test("an app that logged out comes back, and a flood on both relays does not touch it", async () => {
     const jobs = new Set<string>();
