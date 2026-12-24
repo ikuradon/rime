@@ -99,6 +99,7 @@ test("version 2: defaults, previews and the general notifications around deliver
   const delivery = flat(screen.getByText(/処理の結果がすぐに分からない/u).textContent);
   expect(delivery).toContain(`「${NOTICE_WORKING}」か「${NOTICE_SHARED_JOB}」`);
   expect(delivery).toContain(`「${JOB_NOTICES.approval}」`);
+  expect(delivery).toContain(`「${JOB_NOTICES.postponed}」`);
   expect(delivery).toContain(`「${JOB_NOTICES.automatic}」のように結果だけを知らせる`);
   const shown = examples().map((example) => flat(example.textContent));
   expect(shown).toHaveLength(2);

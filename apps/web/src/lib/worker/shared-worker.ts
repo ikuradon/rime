@@ -101,6 +101,8 @@ const settled: ReadonlySet<KnownJob> = new Set([
   "expired",
   "ended",
 ]);
+/** Nothing is asked of the user, and iOS may keep the notice, so it makes no sound. It still leads to the request. */
+const unasked: ReadonlySet<KnownJob> = new Set(["pressed", "postponed", "pressedPostponed"]);
 const automaticStatus = { ok: "automatic", denied: "refused", error: "failed" } as const;
 
 function endedAs({ state }: JobOutcome): KnownJob {
@@ -170,9 +172,16 @@ function commonNotice(
   } else {
     spec.options.data = { url: confirmUrl(account, job, deadline) };
     spec.link = true;
-    if (silent || known === "pressed") spec.options.silent = true;
+    if (silent || (known !== undefined && unasked.has(known))) spec.options.silent = true;
   }
   return spec;
+}
+
+/** The server refused the run because of a limit. If the user is being asked, that notice says more. */
+function learnRefusal(delivery: Delivery | undefined, error: unknown): void {
+  if (delivery === undefined || delivery.asked !== undefined || !isApiError(error, "rate_limited"))
+    return;
+  delivery.known = delivery.known === "pressed" ? "pressedPostponed" : "postponed";
 }
 
 /** May a request that waits for a device be claimed? `free`: only if no device holds it. */
@@ -1108,8 +1117,9 @@ export class SharedWorker {
   /**
    * An earlier push has this request in hand: wait for its result while this push may still wait with its notice.
    * `true`: it let go, and this push has to read the request itself. Either the earlier one learned nothing (the
-   * request can have moved on since its last read, and the server may have sent this push to say so), or the request
-   * waits for the user and the earlier push has not shown its approval notice.
+   * request can have moved on since its last read, and the server may have sent this push to say so), or it only learned
+   * that the server refused it for now, or the request waits for the user and the earlier push has not shown its
+   * approval notice.
    */
   private async waitForFront(account: string, job: string, delivery: Delivery): Promise<boolean> {
     const entry = this.inHand.get(jobTag(account, job));
@@ -1119,8 +1129,8 @@ export class SharedWorker {
     await Promise.race([entry.done, pause(this.budgetLeft(delivery))]);
     if (delivery.shown !== undefined || this.budgetLeft(delivery) === 0) return false;
     if (front.claimed === true) delivery.claimed = true;
-    if (front.known === "approval" && front.shown !== "final") {
-      delivery.known = "approval";
+    if ((front.known === "approval" && front.shown !== "final") || front.known === "postponed") {
+      delivery.known = front.known;
       return true;
     }
     if (!this.learnFromFront(delivery)) return true;
@@ -1288,6 +1298,7 @@ export class SharedWorker {
             else delivery.asked = asked;
           })
           .catch(async (error: unknown) => {
+            learnRefusal(delivery, error);
             if (delivery !== undefined && isApiError(error, "conflict")) {
               delete delivery.claimed;
               pass();
@@ -1415,6 +1426,7 @@ export class SharedWorker {
       pass();
       await this.after(session, outcome, result, signal, delivery);
     } catch (error) {
+      learnRefusal(delivery, error);
       if (
         isApiError(error, "conflict") &&
         isRecord(error) &&
