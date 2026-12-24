@@ -245,10 +245,13 @@ impl Database {
     if self.in_safe_mode() {
       return Ok(());
     }
-    for (_, signer) in self.relay_signers()? {
-      for row in self.sessions_for(signer)? {
-        self.known.apply(&row.record);
-      }
+    // Also those of an account that is closed now: it can open again while the server runs.
+    let mut sessions = self.main.prepare(
+      "SELECT signer_key, client_key, generation, state, changed_at, changed_by, relays
+       FROM job_client_sessions",
+    )?;
+    for row in sessions.query_map([], read)? {
+      self.known.apply(&row?.record);
     }
     Ok(())
   }
