@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { afterAll, beforeAll, describe, expect, test, vi } from "vite-plus/test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { BunkerSigner, createNostrConnectURI, parseBunkerInput } from "nostr-tools/nip46";
 import { SimplePool, type SubscribeManyParams } from "nostr-tools/pool";
 import type { NostrEvent } from "nostr-tools/core";
@@ -343,10 +343,11 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }
 
   function monitor(relay: string) {
+    const signer = signerKey;
     monitors.push(
       pool.subscribeMany(
         [relay],
-        { kinds: [24133], authors: [signerKey] },
+        { kinds: [24133], authors: [signer] },
         {
           onevent(event) {
             const client = event.tags.find(([name]) => name === "p")?.[1] ?? "";
@@ -354,7 +355,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
             const reply: WireReply = { relay, client, event: event.id };
             if (key !== undefined) {
               const message: unknown = JSON.parse(
-                nip44.decrypt(event.content, nip44.utils.getConversationKey(key, signerKey)),
+                nip44.decrypt(event.content, nip44.utils.getConversationKey(key, signer)),
               );
               if (isRecord(message)) {
                 reply.id = message["id"];
@@ -649,7 +650,48 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     fixture = await launchSignerFixture(true);
     setDefaultCACertificates([...trusted, fixture.ca]);
     vi.stubGlobal("navigator", { locks: new SharedLocks() });
-    d1 = await owner(fixture.server, 0);
+    await startAccount();
+  }, 30_000);
+
+  /**
+   * The server lets one account use its keys for ECDH 120 times in 60 seconds: once for each claim, and once for each
+   * encryption or decryption. All cases together need more. So once an account has more uses than this, the next case
+   * starts with a new account. No case needs more than 40.
+   */
+  const ACCOUNT_USES = 75;
+  let accounts = 0;
+  let accountStart = 0;
+
+  const ecdhUses = () =>
+    posts
+      .slice(accountStart)
+      .filter(
+        ({ action, step, status }) =>
+          status === 200 && (action === "claim" || step === "ecdh_partial"),
+      ).length;
+
+  beforeEach(async () => {
+    if (ecdhUses() <= ACCOUNT_USES) return;
+    await rested();
+    await Promise.all([...units.values()].map(({ disconnect }) => disconnect()));
+    units.clear();
+    const retired = [d1, d2].filter((device) => device !== undefined);
+    cleanups.push(() => {
+      dispose(...retired);
+    });
+    d2 = undefined;
+    await startAccount();
+  }, 30_000);
+
+  function newOwner() {
+    accounts += 1;
+    return owner(fixture.server, accounts - 1);
+  }
+
+  /** The account that the cases use from here on, with its first device. */
+  async function startAccount(): Promise<void> {
+    accountStart = posts.length;
+    d1 = await newOwner();
     accountId = d1.account;
     ({ user_key: userKey, signer_key: signerKey } = await devices(fixture.server.signed(d1.key)));
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
@@ -672,7 +714,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     for (const relay of [fixture.builtin, fixture.external, fixture.switched]) monitor(relay);
     // The real server refreshes its local signer watch on its one-second tick.
     await delay(1100);
-  }, 30_000);
+  }
 
   afterAll(async () => {
     const directory = process.env["RIME_C2_LOG_DIR"];
@@ -1416,7 +1458,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   test("a client known to B cannot reconnect to another account's B or bypass a block in the permission log", async () => {
     // #77 #3: a second account with its own B, served by its own shared device.
-    const other = await owner(fixture.server, 2);
+    const other = await newOwner();
     cleanups.push(() => {
       dispose(other);
     });
@@ -1531,7 +1573,11 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   // ───── switch_relays ─────
 
+  /** The server prepares one relay URL for an account only twice in 10 seconds, so a case can take one of its own. */
+  const ownUrl = (name: string) => `${fixture.external}?case=${name}`;
+
   test("js_switch_relays_success and js_switch_relays_failure", async () => {
+    const relay = ownUrl("switch");
     const client = await bunker();
     try {
       candidates = [`${fixture.external}-unavailable`];
@@ -1539,9 +1585,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(await client.switchRelays()).toBe(false);
       await client.ping();
       expect(client.bp.relays).toEqual([fixture.builtin]);
-      candidates = [fixture.external, "ws://127.0.0.1:1/relay"];
+      candidates = [relay, "ws://127.0.0.1:1/relay"];
       expect(await client.switchRelays()).toBe(true);
-      expect(client.bp.relays).toEqual([fixture.external]);
+      expect(client.bp.relays).toEqual([relay]);
       await client.ping();
       candidates = ["ws://127.0.0.1:1/relay"];
       expect(await client.sendRequest("switch_relays", [])).toBe("null");
@@ -1598,10 +1644,11 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }, 60_000);
 
   test("external relay backoff: after the WSS connection drops, the server resubscribes and the next request passes", async () => {
+    const relay = ownUrl("backoff");
     const key = clientKey();
     const client = await bunker(key);
     try {
-      candidates = [fixture.external];
+      candidates = [relay];
       expect(await client.switchRelays()).toBe(true);
       await client.ping();
     } finally {
@@ -1618,7 +1665,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     const reconnected = Date.now() - started;
     const known = await bunkerSession(
       key,
-      `bunker://${signerKey}?relay=${encodeURIComponent(fixture.external)}`,
+      `bunker://${signerKey}?relay=${encodeURIComponent(relay)}`,
     );
     try {
       await known.connect();
