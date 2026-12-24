@@ -3,6 +3,7 @@
   import { app } from "../../../lib/ui/app.svelte.ts";
   import Icon from "../../../lib/ui/components/Icon.svelte";
   import Steps from "../../../lib/ui/components/Steps.svelte";
+  import NotReady from "../../../lib/ui/components/NotReady.svelte";
   import {
     TRANSFER_DANGER,
     TRANSFER_LIMIT,
@@ -22,7 +23,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
   {:else}
     <p class="lead">{TRANSFER_SCOPE.lead}</p>
     <p class="muted">{TRANSFER_SCOPE.free}</p>

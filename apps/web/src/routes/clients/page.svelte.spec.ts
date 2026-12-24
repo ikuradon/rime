@@ -428,6 +428,18 @@ test("a failed list refresh keeps the rows, so the user can still block an app",
   });
 });
 
+test("t568: a list that could not be read does not say that there are no apps", async () => {
+  mocks.listClients.mockRejectedValue(new ApiFailure("network"));
+  render(Page);
+  expect((await screen.findByRole("alert")).textContent).toContain("サーバーに接続できません。");
+  expect(await screen.findByText("アプリの一覧を読めませんでした。")).toBeTruthy();
+  expect(screen.queryByText(/まだアプリはありません/u)).toBeNull();
+  await waitForListIdle();
+  mocks.listClients.mockResolvedValue([]);
+  await userEvent.click(refreshButton());
+  expect(await screen.findByText(/まだアプリはありません/u)).toBeTruthy();
+});
+
 test("t542: a list that waits for a storage without an answer says so, and that the rows are old", async () => {
   render(Page);
   await screen.findByRole("button", { name: "権限" });

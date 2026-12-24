@@ -10,6 +10,7 @@
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
  * - 前面に戻ったときの着地（t541）と、古い画面の読み込み直し（t548）は、離れると何かを失うページ（`keepPage`・
  *   入れかけの欄・`KEPT_PAGES`）では行わない。
+ * - 読み込めなかった画面（t568）は `KEPT_PAGES` でも何も持っていないので、`workOnPage` だけを見て読み込み直す。
  */
 import { hasUnsentInput } from "../unsent-input.ts";
 import type { WaitingApproval } from "../shared-navigation.ts";
@@ -119,8 +120,11 @@ export function enrolling(): boolean {
   return KEPT_PAGES.has(location.pathname);
 }
 
+/** 今の画面に、離れると失うものがある（操作の途中・表示中の URI・入れかけの欄）。 */
+export function workOnPage(): boolean {
+  return [...keepers].some((probe) => probe()) || hasUnsentInput(document);
+}
+
 export function pageKept(): boolean {
-  return (
-    landing() || enrolling() || [...keepers].some((probe) => probe()) || hasUnsentInput(document)
-  );
+  return landing() || enrolling() || workOnPage();
 }

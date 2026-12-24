@@ -22,6 +22,7 @@
   import { afterStartup } from "../../../lib/ui/sheet/availability.ts";
   import { createSheetController } from "../../../lib/ui/sheet/controller.svelte.ts";
   import DiagnosticsPanel from "../../diagnostics/DiagnosticsPanel.svelte";
+  import NotReady from "../../../lib/ui/components/NotReady.svelte";
   import { JOB_NOTICES, NOTICE_SHARED_JOB, NOTICE_WORKING } from "../../../lib/worker/notice.ts";
 
   const push = $derived(pushState(app.push));
@@ -121,7 +122,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
     <p><a href={resolve("/diagnostics")}>通知の診断</a>（この端末の記録を見ます）</p>
   {:else}
     <ul class="list">
