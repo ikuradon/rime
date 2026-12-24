@@ -474,6 +474,34 @@ test("the tab asks for its revocation only after the log shows every other devic
   expect(screen.queryByRole("heading", { name: KEEP_TAB })).toBeNull();
 });
 
+// t549: after a second recovery the home-screen app is older than this tab. It cannot be added again.
+test("an app that was added before this tab counts once it has the permissions", async () => {
+  mocks.answered = true;
+  mocks.reason = "install";
+  app.list = listOf(me, kit, phone);
+  app.refreshMembership.mockReset().mockResolvedValue(new Set([self, kit.device_key]));
+  render(RecoverySteps);
+  expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  cleanup();
+
+  const all = new Set([self, kit.device_key, phone.device_key]);
+  app.refreshMembership.mockReset().mockResolvedValue(all);
+  render(RecoverySteps);
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  expect(screen.getByText(/「Phone」/u)).toBeTruthy();
+  // The other device may be a computer: the app can still be added.
+  expect(screen.getByRole("link", { name: "端末を追加する" })).toBeTruthy();
+});
+
+test("a revoked tab names the kit as the way when the home-screen app still waits", () => {
+  mocks.reason = "install";
+  app.phase = "revoked";
+  render(RecoverySteps);
+  expect(screen.getByRole("alert").textContent).toContain("このタブの端末は失効しました。");
+  expect(screen.getByText(/アプリの許可が届くのを待っています.*復旧してください。/u)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
+});
+
 test("a log that cannot be read takes the tab's revocation back, or never offers it", async () => {
   app.refreshMembership.mockReset().mockRejectedValue(new Error("offline"));
   lastStep();

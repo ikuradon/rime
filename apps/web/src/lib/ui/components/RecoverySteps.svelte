@@ -20,10 +20,10 @@
   import { deviceFacts, kitGraceMessage } from "../devices.ts";
   import { describeError } from "../messages.ts";
   import {
-    addedAfter,
     handedOver,
     hasKit,
     liveOthers,
+    otherBrowsers,
     pendingBefore,
     revokedAfter,
     sameDevices,
@@ -78,10 +78,9 @@
   const stale = $derived(reading.stale);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
-  /** ホーム画面の Rime が加わり、残るのはこのタブの端末の失効だけ。 */
-  const joined = $derived(
-    tab && current === 3 && list !== undefined && addedAfter(list, self) ? list : undefined,
-  );
+  const browsers = $derived(list === undefined ? [] : otherBrowsers(list, self));
+  /** 最後の段で、このタブのほかに有効なブラウザがある。許可が渡っていれば、残るのはこのタブの端末の失効だけ。 */
+  const joined = $derived(tab && current === 3 && browsers.length > 0 ? list : undefined);
   /** 今の一覧の端末に許可が渡ったことを、権限ログを読んで確かめた。読めなければ偽に戻す。 */
   let handed = $state(false);
 
@@ -392,16 +391,24 @@
       <section aria-labelledby="rest-title">
         <h2 class="section" id="rest-title">このタブを開いたままにしてください</h2>
         <p role="status">
-          ホーム画面の Rime
-          にアプリの許可が渡ったことを、まだ確かめられていません。確かめられるまで、このタブを閉じず、このタブの端末を失効させないでください。先に失効させると、許可を渡せる端末が無くなることがあります。
+          ほかの有効な端末とキットのすべてに、アプリの許可が渡ったことを、まだ確かめられていません。確かめられるまで、このタブを閉じず、このタブの端末を失効させないでください。先に失効させると、許可を渡せる端末が無くなることがあります。
         </p>
       </section>
     {:else if joined !== undefined}
       <section aria-labelledby="rest-title">
         <h2 class="section" id="rest-title">このタブの端末を失効させてください</h2>
         <p>
-          ホーム画面の Rime
-          を開き、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+          {browsers
+            .map(({ name }) => `「${name}」`)
+            .join("")}にアプリの許可が渡りました。ホーム画面の Rime
+          がこの中にあれば、それを開き、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+        </p>
+        <p>
+          ホーム画面の Rime がこの中に無ければ、失効させる前に、このタブから<a
+            href={resolve("/devices?sheet=add")}
+          >
+            端末を追加する
+          </a>でホーム画面の Rime を加えてください。
         </p>
         <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
       </section>

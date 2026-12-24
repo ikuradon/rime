@@ -63,18 +63,14 @@ export function hasKit(list: DeviceList): boolean {
   return list.devices.some((device) => device.kind === "recovery_kit" && device.state === "active");
 }
 
-/** この端末より後に加わった、有効なブラウザがある（Safari のタブから追加した、ホーム画面の Rime）。 */
-export function addedAfter(list: DeviceList, self: string): boolean {
-  const since = list.devices.find((device) => device.device_key === self)?.created_at;
-  return (
-    since !== undefined &&
-    list.devices.some(
-      (device) =>
-        device.device_key !== self &&
-        device.kind === "browser" &&
-        device.state === "active" &&
-        device.created_at >= since,
-    )
+/**
+ * この端末のほかの、有効なブラウザ。ホーム画面の Rime は、もう一度復旧した後はこの端末より古いので、加わった順は見ない。
+ * どれがホーム画面の Rime かは、一覧からは分からない。
+ */
+export function otherBrowsers(list: DeviceList, self: string): DeviceInfo[] {
+  return list.devices.filter(
+    (device) =>
+      device.device_key !== self && device.kind === "browser" && device.state === "active",
   );
 }
 
