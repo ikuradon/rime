@@ -19,35 +19,28 @@ const APPROVAL_REPEATS: u32 = 5;
 /// a recorded wait to carry out a saved press, or to ask again after permissions
 /// were narrowed. Nobody else would finish either, so only that device is woken.
 /// Asking again records the wait under a new fence and starts a new count.
+/// After a restart `now` is 0: a notice that is still stored then keeps its time.
 pub(super) fn repeat_approval_push(tx: &Connection, job: Id, now: u64) -> rusqlite::Result<()> {
-  let due: Option<u64> = tx
+  let device = tx
     .query_row(
-      "UPDATE job_approval_waits SET repeats = repeats + 1
-       WHERE job_id = ?1 AND repeats < ?2
-         AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND state = 'leased')
-       RETURNING max(?3, coalesce(pushed_at, started_at) + ?4)",
-      params![job, APPROVAL_REPEATS, now, PUSH_INTERVAL],
+      "SELECT device_key FROM jobs WHERE id = ?1 AND state = 'leased'",
+      [job],
       |row| row.get(0),
     )
     .optional()?;
-  if let Some(due) = due {
-    tx.execute(
-      "INSERT OR REPLACE INTO job_approval_pushes
-       SELECT j.id, s.device_key, s.version, ?2
-       FROM jobs j JOIN push_subscriptions s ON s.device_key = j.device_key WHERE j.id = ?1",
-      params![job, due],
-    )?;
-  }
-  Ok(())
+  device.map_or(Ok(()), |device| {
+    retry_refused_claim(tx, job, device, now, now)
+  })
 }
 
 /// Wakes a device again whose claim on a waiting approval found the ECDH budget spent.
 ///
-/// Such a claim takes no lease, so no end of a lease would wake the device. The
-/// count and the spacing are those of [`repeat_approval_push`]. A notice that
-/// still waits for its time stays as it is, so an open page that keeps asking
-/// uses up nothing. One that is due may already be on its way: a later one
-/// takes its place. `room_at` is when the budget has room again.
+/// Such a claim takes no lease, so no end of a lease would wake the device.
+/// `room_at` is when the budget has room again. [`repeat_approval_push`] follows
+/// the same rule. A notice that still waits for its time stays as it is, so an
+/// open page that keeps asking uses up nothing. One that is due may already be
+/// on its way: one at least 15 seconds from now takes its place, which the end
+/// of that delivery leaves alone. Nothing changes if that is too late.
 pub(super) fn retry_refused_claim(
   tx: &Connection,
   job: Id,
