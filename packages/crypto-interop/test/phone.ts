@@ -56,15 +56,20 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     relayCandidates: () => (hooks.relay === undefined ? [] : [hooks.relay]),
   };
   const identity = { key: device.key.publicKey, account: device.account };
-  const worker = new SharedWorker({
+  // The notices can be closed, and the clean-up is wired as in `service-worker/main.ts`.
+  const notifier = new NotificationCleanup(
+    shade(),
+    memoryCaches(),
+    server.publicOrigin,
+    true,
+    undefined,
+    (tag) => worker.noticeClosed(tag),
+  );
+  const worker: SharedWorker = new SharedWorker({
     db: device.db,
     origin: server.publicOrigin,
     locks: new SharedLocks(),
-    notifier: new NotificationCleanup(
-      { getNotifications: () => Promise.resolve([]), showNotification: () => Promise.resolve() },
-      memoryCaches(),
-      server.publicOrigin,
-    ),
+    notifier,
     syncClock: () => Promise.resolve(true),
     changed: () => Promise.resolve(),
     open: async (signal, releaseSignal, release, writer) => {
@@ -111,7 +116,10 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
     const push = parsePushMessage(value);
     if (push?.type !== "job") return;
     await hooks.pushed?.(push.job_id);
+    void notifier.collect();
     await worker.push(push);
+    await worker.cleanup();
+    await notifier.collect();
     const row = await mailbox.read({
       account: device.account,
       device: device.key.publicKey,
@@ -160,6 +168,31 @@ export async function connectPhone(fixture: Fixture, hooks: Hooks) {
       await app.close();
       await disconnect();
       dispose(device);
+    },
+  };
+}
+
+/** The notices on the phone: one for each tag, until it is closed. */
+function shade(): ConstructorParameters<typeof NotificationCleanup>[0] {
+  type Notice = Pick<Notification, "close" | "data" | "tag">;
+  const shown = new Map<string, Notice>();
+  return {
+    getNotifications: (filter) =>
+      Promise.resolve(
+        [...shown.values()].filter(({ tag }) => filter?.tag === undefined || tag === filter.tag),
+      ),
+    showNotification: (_title, options) => {
+      const data: unknown = options?.data;
+      const tag = options?.tag ?? "";
+      const notice: Notice = {
+        data,
+        tag,
+        close() {
+          if (shown.get(tag) === notice) shown.delete(tag);
+        },
+      };
+      shown.set(tag, notice);
+      return Promise.resolve();
     },
   };
 }

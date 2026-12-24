@@ -587,6 +587,7 @@ function notificationRig({
   replaceByTag = true,
   refuseEarlyClose = false,
   closeByTag = false,
+  slotAvailable = (_tag: string) => noOp(),
 } = {}) {
   const displayed = new Map<string, Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const instances = new Set<Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
@@ -645,7 +646,7 @@ function notificationRig({
       "https://rime.example",
       false,
       cleanupClose,
-      noOp,
+      slotAvailable,
     );
   return {
     notifier: restart(),
@@ -3060,8 +3061,13 @@ async function phone(workMs: number, result: Partial<PushResult> = {}) {
       ...result,
     };
   });
-  const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
-  const sw = r.make(platform.notifier);
+  const platform = notificationRig({
+    replaceByTag: false,
+    refuseEarlyClose: true,
+    // As the service worker wires it (`service-worker/main.ts`).
+    slotAvailable: (tag) => sw.noticeClosed(tag),
+  });
+  const sw: SharedWorker = r.make(platform.notifier);
   return {
     ...r,
     outcomes,
@@ -3314,6 +3320,56 @@ describe("t570: connected apps take turns", () => {
       await Promise.all(pushes);
       expect(p.order.slice(0, 2)).toEqual([many[0], job]);
       expect(p.order).toHaveLength(11);
+    });
+  });
+
+  test("the clean-up of old notices puts no request before another app or before a press", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1900);
+      const swept = vi.spyOn(p.sw, "noticeClosed");
+      const { notifier } = p.platform;
+      /** One push event with its sweeps, as the service worker runs it. */
+      const wake = async (id: string, lane: string) => {
+        void notifier.collect();
+        await p.send(id, lane);
+        await p.sw.tick(account);
+        await p.sw.cleanup();
+        await notifier.collect();
+      };
+      const requests = Array.from({ length: 26 }, (_, index) => hex(100 + index));
+      const pressed = hex(130);
+      const other = hex(131);
+      const wakes = requests.map((id) => wake(id, list));
+      // The notices that came after 5 s are old enough to be closed now, and some of their requests still wait.
+      await sleep(38_000);
+      const before = p.order.length;
+      const waiting = requests.filter((id) => !p.order.includes(id));
+      wakes.push(wake(pressed, hex(22)), wake(other, note));
+      await sleep(500);
+      expect(
+        waiting.filter((id) => swept.mock.calls.some(([tag]) => tag.includes(id))),
+      ).not.toEqual([]);
+      await p.sw.resume(account, pressed);
+      await Promise.all(wakes);
+      const next = p.order.slice(before);
+      expect(p.order.toSorted()).toEqual([...requests, pressed, other].toSorted());
+      expect(next.indexOf(pressed)).toBe(0);
+      expect(next.indexOf(other)).toBeLessThanOrEqual(2);
+    });
+  }, 30_000);
+
+  test("requests whose notices were closed, and which no push holds, take their turn as one app", async () => {
+    await onFakeClock(async () => {
+      const p = await line(1000);
+      const [first, ...closed] = many;
+      const work = [p.send(must(first), list), p.send(hex(131), note)];
+      await sleep(100);
+      work.push(...closed.map((id) => p.sw.noticeClosed(jobTag(account, id))));
+      await sleep(100);
+      const last = must(closed.at(-1));
+      await p.sw.resume(account, last);
+      await Promise.all(work);
+      expect(p.order).toEqual([first, last, hex(131), ...closed.slice(0, -1)]);
     });
   });
 

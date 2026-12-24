@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vite-plus/test";
-import { Turns } from "./turns.ts";
+import { type Lane, Turns, USER } from "./turns.ts";
 
 const flush = () =>
   new Promise((resolve) => {
@@ -14,7 +14,7 @@ function rig() {
   return {
     turns,
     order,
-    add(job: string, lane: string | undefined) {
+    add(job: string, lane: Lane) {
       const end = Promise.withResolvers<void>();
       ends.set(job, end);
       return turns.run(job, lane, async () => {
@@ -78,7 +78,7 @@ test("a new lane name with every request holds back no request that already wait
 test("what the user started goes before every lane, also if it already waits in one", async () => {
   const r = rig();
   for (const job of ["a1", "a2", "a3", "b1"]) void r.add(job, job.slice(0, 1));
-  void r.add("opened", undefined);
+  void r.add("opened", USER);
   r.turns.hurry("a3");
   r.turns.hurry("unknown");
   await r.drain();

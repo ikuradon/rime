@@ -1,10 +1,14 @@
 /** How long one request may keep the next one of its account waiting. A phone needs 2.2 to 4.4 s for a push. */
 const TURN_MS = 5_000;
 
+/** The user's own line, before all lanes. A symbol, so that no lane of a push and no forgotten value can mean it. */
+export const USER = Symbol("user");
+
+export type Lane = string | typeof USER;
+
 interface Waiting {
   job: string;
-  /** Absent: the user started it on this device. */
-  lane: string | undefined;
+  lane: Lane;
   begin: () => void;
 }
 
@@ -16,7 +20,8 @@ interface Waiting {
  * Connected apps take turns: each has a lane, and the lane that has waited longest gives its oldest request. A lane
  * that starts to wait joins behind the others, and one that had its turn goes to the end. So nothing that comes later
  * can hold a waiting lane back for ever, whatever name the server gives it. The name decides the order and nothing
- * else. What the user started goes before all lanes; only this device puts a request there.
+ * else. What the user started, and the check of waiting approvals (`tick`, one request after the other), go before all
+ * lanes (`USER`); only this device puts a request there.
  */
 export class Turns {
   private busy = false;
@@ -24,14 +29,10 @@ export class Turns {
   /** In the order of their next turn. Never empty lanes. */
   private readonly lanes = new Map<string, Waiting[]>();
 
-  async run(
-    job: string,
-    lane: string | undefined,
-    work: (pass: () => void) => Promise<void>,
-  ): Promise<void> {
+  async run(job: string, lane: Lane, work: (pass: () => void) => Promise<void>): Promise<void> {
     const { promise: turn, resolve: begin } = Promise.withResolvers<void>();
     const waiting: Waiting = { job, lane, begin };
-    if (lane === undefined) this.user.push(waiting);
+    if (lane === USER) this.user.push(waiting);
     else {
       const line = this.lanes.get(lane);
       if (line === undefined) this.lanes.set(lane, [waiting]);
@@ -62,7 +63,7 @@ export class Turns {
       const waiting = line.find((entry) => entry.job === job);
       if (waiting === undefined) continue;
       this.leave(lane, line, waiting);
-      waiting.lane = undefined;
+      waiting.lane = USER;
       this.user.push(waiting);
       return;
     }
@@ -88,9 +89,9 @@ export class Turns {
     if (line.length === 0) this.lanes.delete(lane);
   }
 
-  private toEnd(lane: string | undefined): void {
-    const line = lane === undefined ? undefined : this.lanes.get(lane);
-    if (lane === undefined || line === undefined) return;
+  private toEnd(lane: Lane): void {
+    const line = lane === USER ? undefined : this.lanes.get(lane);
+    if (lane === USER || line === undefined) return;
     this.lanes.delete(lane);
     this.lanes.set(lane, line);
   }
