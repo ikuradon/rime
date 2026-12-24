@@ -384,6 +384,8 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   let intercept = forwardJob;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
+  // Each ticket makes an address, and so a connection, of its own. An unused one must not count for the next tests.
+  pool.idleTimeout = 500;
   const notify: { device: number; message: PushMessage; result: PushResult }[] = [];
   const arrivals: JobPush[] = [];
 

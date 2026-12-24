@@ -317,6 +317,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let afterRead: ((device: number) => Promise<void>) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
+  // Each ticket makes an address, and so a connection, of its own. An unused one must not count for the next tests.
+  pool.idleTimeout = 500;
   const units = new Map<
     number,
     {
