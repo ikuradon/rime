@@ -4,6 +4,7 @@
   // 自分で公開するので、同じ理由でも待つ相手がいない: 今までどおり警告する（最初の端末は空の状態から始まり、この理由に
   // ならない）。
   import { getRecoveryState } from "../../storage/index.ts";
+  import { kitOrigin } from "../../account/recovery-runtime.ts";
   import { app } from "../app.svelte.ts";
   import { formatLogBasis } from "../../sync/log-basis.ts";
   import { openedAgainInVain } from "../opened-again.ts";
@@ -18,8 +19,18 @@
    * ほかの端末に追加された端末だと確かめた（この端末鍵の復旧の印が無い）。読めないうちは、警告のままにする。印は直に読む:
    * 公開に失敗した復旧は予約が残り、`recoveryFollowup` は追加された端末と同じ `undefined` を返す。
    */
-  let added = $state(false);
-  const waiting = $derived(added && diagnostic?.reason === "no_epoch_keys");
+  const waiting = $derived(app.phase === "ready" && app.awaitingPermissions);
+  /** 許可を渡せる端末。この端末を追加した端末が失効していたら、その端末を開けとは言わない。 */
+  const giver = $derived.by((): "adder" | "other" | "none" => {
+    const { account, list } = app;
+    const adder = list?.devices.find(({ device_key: key }) => key === account?.identity.senderKey);
+    if (list === undefined || adder?.state !== "revoked") return "adder";
+    const others = list.devices.some(
+      ({ device_key: key, kind, state }) =>
+        key !== account?.key.publicKey && kind === "browser" && state === "active",
+    );
+    return others ? "other" : "none";
+  });
 
   const mismatch = $derived(diagnostic?.reason === "rules_mismatch");
   const stale = $derived(mismatch || diagnostic?.reason === "protocol_mismatch");
@@ -28,7 +39,7 @@
 
   $effect(() => {
     const account = app.account;
-    added = false;
+    app.addedHere = undefined;
     if (account === undefined) return;
     void (async () => {
       const { db, origin } = account.rt;
@@ -36,8 +47,10 @@
         kind: "recovery-browser",
         origin,
       });
-      if (app.account === account) added = recovered?.deviceKey !== account.key.publicKey;
-    })().catch(ignore);
+      if (app.account === account) app.addedHere = recovered?.deviceKey !== account.key.publicKey;
+    })().catch(() => {
+      if (app.account === account) app.addedHere = false;
+    });
   });
 
   async function retry(signal: AbortSignal): Promise<void> {
@@ -68,9 +81,20 @@
   <section class="notice">
     {#if waiting}
       <p role="status">
-        この端末にアプリの許可が届くのを待っています。届くまで、この端末では署名できません。届かないときは、この端末を追加した端末で
-        Rime を開いてください。
+        この端末にアプリの許可が届くのを待っています。届くまで、この端末では署名できません。
+        {#if giver === "adder"}
+          この端末を追加した端末で Rime を開き、届くまで前に出したままにしてください。
+        {:else if giver === "other"}
+          この端末を追加した端末は失効しています。ほかの有効な端末で Rime
+          を開き、届くまで前に出したままにしてください。
+        {:else}
+          この端末を追加した端末は失効していて、許可を渡せる端末がほかにありません。有効な復旧キットのファイルがあれば、キットのページで復旧してください。
+        {/if}
       </p>
+      {#if giver === "none"}
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
+        <p><a href={kitOrigin} rel="noopener noreferrer">復旧キットのページを開く</a></p>
+      {/if}
     {:else}
       <p role="alert">{app.permissionFailure}</p>
     {/if}

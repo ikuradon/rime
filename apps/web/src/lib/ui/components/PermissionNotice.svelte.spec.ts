@@ -1,5 +1,6 @@
 // The rows are real: what a browser stored while it came in decides which text it gets.
 import { cleanup, render, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { locks } from "node:worker_threads";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import {
@@ -26,9 +27,24 @@ const FAILURE = "アプリの許可を確認できなかったため、署名を
 const origin = "https://rime.example";
 const key = hex(0x11);
 const accountId = hex(0x22);
+const adder = hex(0x44);
+const browser = (deviceKey: string, state: "active" | "revoked") => ({
+  device_key: deviceKey,
+  kind: "browser",
+  state,
+});
 const app = $state({
   phase: "ready",
-  account: { key: { publicKey: key }, rt: { db: undefined as Connection | undefined, origin } },
+  account: {
+    key: { publicKey: key },
+    identity: { senderKey: adder },
+    rt: { db: undefined as Connection | undefined, origin },
+  },
+  list: { devices: [browser(key, "active"), browser(adder, "active")] },
+  addedHere: undefined as boolean | undefined,
+  get awaitingPermissions(): boolean {
+    return this.addedHere === true && this.permissionDiagnostic.reason === "no_epoch_keys";
+  },
   permissionDiagnostic: { origin, accountId, protocol: 2, reason: "no_epoch_keys", at: 0 },
   permissionFailure: FAILURE,
   refreshDevices: () => Promise.resolve(),
@@ -69,6 +85,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   app.permissionDiagnostic.reason = "no_epoch_keys";
+  app.list.devices = [browser(key, "active"), browser(adder, "active")];
 });
 
 test.each([
@@ -79,6 +96,26 @@ test.each([
   render(PermissionNotice);
   expect((await screen.findByRole("status")).textContent).toContain("届くのを待っています");
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+// t549: the wait ends only while a device that can hand the permissions over is in front.
+test("the band names a device that can hand the permissions over, or the way back when none is left", async () => {
+  app.account.rt.db = await enrolled();
+  render(PermissionNotice);
+  const band = await screen.findByRole("status");
+  expect(band.textContent).toContain("この端末を追加した端末で Rime を開き、届くまで");
+  expect(screen.queryByRole("link")).toBeNull();
+
+  app.list.devices = [browser(key, "active"), browser(adder, "revoked"), browser(hex(9), "active")];
+  await tick();
+  expect(band.textContent).toContain("ほかの有効な端末で Rime");
+  expect(screen.queryByRole("link")).toBeNull();
+
+  app.list.devices = [browser(key, "active"), browser(adder, "revoked")];
+  await tick();
+  expect(band.textContent).not.toContain("Rime を開き");
+  expect(band.textContent).toContain("有効な復旧キットのファイルがあれば");
+  expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
 });
 
 test.each([

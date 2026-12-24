@@ -1,8 +1,10 @@
+// oxlint-disable eslint/max-lines -- one page: the invitation, its end, the retry and what follows the registration
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { sleep } from "../../lib/ui/time.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { RecipientReservation } from "../../lib/storage/index.ts";
+import { NOT_STARTED_TEXT, NotStarted } from "../../lib/ui/not-started.ts";
 import { QrChecking } from "../../lib/account/qr-cleanup.ts";
 
 const mocks = vi.hoisted(() => ({
@@ -11,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   cancelJoining: vi.fn<() => Promise<string>>(),
   loadReservation: vi.fn<() => Promise<RecipientReservation | null>>(),
   resumed: false,
+  adopt: vi.fn<() => Promise<void>>(),
+  refreshMembership: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   releaseLease: vi.fn<() => Promise<void>>(),
   listeners: [] as ((event: MessageEvent<unknown>) => void)[],
 }));
@@ -29,18 +33,41 @@ vi.mock("$app/paths", () => ({
   resolve: (path: string) => path,
   asset: (path: string) => `/${path}`,
 }));
+const self = "11".repeat(32);
+/** What the page learns after the registration. */
+const joined = $state({
+  account: undefined as
+    | {
+        key: { publicKey: string };
+        accountId: string;
+        identity: { user: { groupKey: string }; senderKey: string };
+      }
+    | undefined,
+  members: undefined as ReadonlySet<string> | undefined,
+  push: "granted",
+});
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     get phase() {
       return mocks.resumed ? "joining" : "none";
     },
+    get account() {
+      return joined.account;
+    },
+    get publishedMembers() {
+      return joined.members;
+    },
+    get push() {
+      return joined.push;
+    },
+    refreshMembership: mocks.refreshMembership,
     rt: {},
     get boot() {
       return mocks.resumed
         ? { kind: "joining", key: { publicKey: "11".repeat(32) } }
         : { kind: "none" };
     },
-    adopt: vi.fn<() => Promise<void>>(),
+    adopt: mocks.adopt,
   },
 }));
 vi.mock("../../lib/storage/index.ts", () => ({ loadRecipientReservation: mocks.loadReservation }));
@@ -74,6 +101,9 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+  joined.account = undefined;
+  joined.members = undefined;
+  joined.push = "granted";
 });
 
 test("D: an enrollment notice runs the next poll at once instead of waiting for the timer", async () => {
@@ -100,6 +130,41 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
 
 const INVITE = "rime-pair:SECRETSECRETSECRET";
 
+// t549: the permissions come later, from the device that added this one.
+test("the page says that this device can sign only once its permissions are there", async () => {
+  const adopted = Promise.withResolvers<void>();
+  mocks.adopt.mockReturnValueOnce(adopted.promise);
+  mocks.pollJoining.mockResolvedValue({ account: {}, persistent: true });
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  // The code is used up while the page still reads the list: neither the code nor its steps are shown.
+  await screen.findByText("この端末の登録が済みました。使う準備をしています…");
+  expect(container.querySelector("svg")).toBeNull();
+  expect(screen.queryByText(/この QR を読み取る/u)).toBeNull();
+
+  joined.account = {
+    key: { publicKey: self },
+    accountId: "22".repeat(32),
+    identity: { user: { groupKey: "33".repeat(32) }, senderKey: "44".repeat(32) },
+  };
+  joined.push = "default";
+  adopted.resolve();
+  await screen.findByText("追加されました。");
+  expect(mocks.refreshMembership).toHaveBeenCalledOnce();
+  expect(screen.queryByText(/署名の要求を受けられます/u)).toBeNull();
+  expect(screen.getByText(/この端末の通知はまだオフです。/u)).toBeTruthy();
+
+  joined.members = new Set([self]);
+  await screen.findByText("追加されました。この端末でも署名の要求を受けられます。");
+});
+
+test("a wait that the browser ended at its start says that nothing was added", async () => {
+  mocks.startJoining.mockRejectedValueOnce(new NotStarted());
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(NOT_STARTED_TEXT);
+});
+
 test("an unconfirmed retry reports ongoing checks and completes on a later notification", async () => {
   mocks.startJoining.mockResolvedValue({
     attempt: {
@@ -122,7 +187,7 @@ test("an unconfirmed retry reports ongoing checks and completes on a later notif
   for (const listener of mocks.listeners) {
     listener(new MessageEvent("message", { data: { type: "enrollment" } }));
   }
-  await screen.findByText("追加されました。この端末でも署名の要求を受けられます。");
+  await screen.findByText("追加されました。");
   expect(mocks.pollJoining).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("alert")).toBeNull();
 });
@@ -242,7 +307,7 @@ test("after the registration succeeded the expiry still releases the invite sess
   render(Page);
   await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
   await waitFor(() => {
-    expect(screen.getByText("追加されました。この端末でも署名の要求を受けられます。")).toBeTruthy();
+    expect(screen.getByText("追加されました。")).toBeTruthy();
   });
   expect(expireInvite).not.toHaveBeenCalled();
   // 完了画面に留まったまま期限を過ぎる。
