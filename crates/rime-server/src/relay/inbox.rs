@@ -29,7 +29,8 @@ const NOT_CONNECTED: &str =
 /// All senders that are not connected to a signer, together: 4 at once by default, then one every
 /// 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs can stand before a
 /// connected app's request. A phone that takes two seconds for each still answers the app within 30
-/// seconds.
+/// seconds. Those who hold a ticket have as much again, for themselves: strangers cannot take the
+/// places of an app that the user is connecting.
 const STRANGERS_REFILL: u32 = 20;
 /// One key of theirs: three quarters of that at once, by default 3 for a connect that is tried three
 /// times, then one a minute. So from a setting of 4 on, one key cannot take every place.
@@ -57,6 +58,23 @@ pub(super) struct Inbox {
   pressure: AtomicU64,
 }
 
+/// The connection a request came over.
+pub(super) struct Sender {
+  pub ip: IpAddr,
+  /// It has a valid ticket for the signer. That counts only for a sender that is not connected,
+  /// which then shares its places with nobody but other such senders.
+  pub ticketed: bool,
+}
+
+impl From<IpAddr> for Sender {
+  fn from(ip: IpAddr) -> Self {
+    Self {
+      ip,
+      ticketed: false,
+    }
+  }
+}
+
 struct RequestState {
   clock: ReplayClock,
   global_rate: TokenBucket,
@@ -71,8 +89,8 @@ struct RequestState {
   prune_at: Instant,
   authors: HashMap<PublicKey, TokenBucket>,
   sources: HashMap<Origin, SourceBudget>,
-  strangers: Shares<PublicKey>,
-  stranger_keys: Shares<ConnectionKey>,
+  strangers: Shares<(PublicKey, bool)>,
+  stranger_keys: Shares<(ConnectionKey, bool)>,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -186,7 +204,7 @@ impl Inbox {
   pub(super) fn enqueue(
     &self,
     config: &RelayConfig,
-    source: IpAddr,
+    source: impl Into<Sender>,
     signer: PublicKey,
     event: &Arc<Event>,
     relay: RelayRef,
@@ -227,11 +245,15 @@ impl Inbox {
   fn try_enqueue(
     &self,
     config: &RelayConfig,
-    source: IpAddr,
+    source: impl Into<Sender>,
     signer: PublicKey,
     event: &Arc<Event>,
     relay: RelayRef,
   ) -> Result<(), &'static str> {
+    let Sender {
+      ip: source,
+      ticketed,
+    } = source.into();
     let known = self.is_known(&signer, &event.pubkey);
     let stranger = self.known_clients.is_some() && !known;
     let source = match &relay {
@@ -258,10 +280,12 @@ impl Inbox {
     let all_burst = at_once.saturating_mul(STRANGERS_REFILL);
     let one_burst = (at_once - at_once / 4).saturating_mul(STRANGER_REFILL);
     if stranger
-      && !(state.strangers.allows(&signer, all, all_burst, instant)
+      && !(state
+        .strangers
+        .allows(&(signer, ticketed), all, all_burst, instant)
         && state
           .stranger_keys
-          .allows(&connection, one, one_burst, instant))
+          .allows(&(connection, ticketed), one, one_burst, instant))
     {
       return Err(NOT_CONNECTED);
     }
@@ -291,11 +315,13 @@ impl Inbox {
     state.charge_sender(rate, &origin, event.pubkey, instant);
     if stranger {
       state.strangers.prune_full(all, all_burst, instant);
-      state.strangers.charge(signer, all, all_burst, instant);
+      state
+        .strangers
+        .charge((signer, ticketed), all, all_burst, instant);
       state.stranger_keys.prune_full(one, one_burst, instant);
       state
         .stranger_keys
-        .charge(connection, one, one_burst, instant);
+        .charge((connection, ticketed), one, one_burst, instant);
     }
 
     let slot = Arc::new(());

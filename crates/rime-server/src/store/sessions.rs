@@ -143,6 +143,18 @@ impl Store {
       .job_work(clock, move |db, now| db.change_session(key, &change, now))
       .await
   }
+
+  /// A ticket for the relay address of a bunker URI, for an active device of the signer's account.
+  pub(crate) async fn issue_ticket(&self, key: Id, clock: Arc<dyn Clock>) -> JobResult<Hex32> {
+    self
+      .job_work(clock, move |db, now| {
+        let (_, signer) = db.session_authority(key, now)?;
+        let signer = signer.ok_or(JobError::Forbidden)?;
+        db.tickets.set_key(&db.mac_secret()?)?;
+        db.tickets.issue(&signer, now).ok_or(JobError::Unavailable)
+      })
+      .await
+  }
 }
 
 impl Database {
@@ -239,6 +251,17 @@ impl Database {
     tx.commit()?;
     self.known.apply(&record);
     Ok(record)
+  }
+
+  /// Tickets made before a restart stay valid. Without the key the server still works: an app with
+  /// such a ticket then counts as one without.
+  pub(super) fn load_ticket_key(&self) {
+    let loaded = self
+      .saved_mac_secret()
+      .and_then(|secret| secret.map_or(Ok(()), |secret| self.tickets.set_key(&secret)));
+    if loaded.is_err() {
+      tracing::warn!("could not load the key of the connect tickets");
+    }
   }
 
   pub(super) fn load_session_snapshot(&self) -> anyhow::Result<()> {

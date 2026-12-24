@@ -333,3 +333,39 @@ async fn pruned_logouts_reset_the_generation_and_only_saved_successes_replay() {
     (ClientState::Known, 1)
   );
 }
+
+#[tokio::test]
+async fn only_an_active_device_of_the_signers_account_gets_a_ticket() {
+  const TICKETS: &str = "/v1/connect-tickets";
+  let f = Fixture::new().await;
+  let ask = async |device: &DeviceKey, body: &[u8]| {
+    let now = f.files.clock.now();
+    signed_at(&f.app, device, "POST", TICKETS, body.to_vec(), now).await
+  };
+  let reply: serde_json::Value = ok(&ask(&f.device, b"").await);
+  let ticket = reply["ticket"].as_str().unwrap();
+  let end = u64::from_str_radix(&ticket[..16], 16).unwrap();
+  assert_eq!(end, f.files.clock.now() + 20 * 60);
+  failure(
+    &ask(&f.device, b"{}").await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  failure(
+    &ask(&DeviceKey::generate(&mut OsRng), b"").await,
+    StatusCode::UNAUTHORIZED,
+    ErrorCode::Unauthorized,
+  );
+  let (removed, _, _) = f.second_device().await;
+  f.main()
+    .execute(
+      "UPDATE devices SET state = 'revoked' WHERE device_key = ?1",
+      [key_id(&removed).to_bytes()],
+    )
+    .unwrap();
+  failure(
+    &ask(&removed, b"").await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+}
