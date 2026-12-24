@@ -193,7 +193,7 @@ test("a healthy add is unchanged: no stall text, the kit waits for publication",
   expect(mocks.addDevice).toHaveBeenCalledTimes(1);
   expect(mocks.addDevice.mock.calls[0]?.slice(1, 4)).toEqual([
     "rime-pair:test",
-    "新しい端末",
+    "復旧キット",
     "recovery_kit",
   ]);
   expect(screen.queryByText(READ_STALLED_NOTICE)).toBeNull();

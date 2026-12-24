@@ -16,6 +16,7 @@ import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis
 import { REPAIR_REREGISTER } from "./repair-text.ts";
 import { openedAgainInVain } from "./opened-again.ts";
 import { isStorageStalled } from "../storage/index.ts";
+import { NOT_STARTED_TEXT, NotStarted } from "./not-started.ts";
 import { KIT_STORAGE_LOST, storageLost } from "./storage-lost.ts";
 import { READ_STALLED_NOTICE } from "./storage-stall.ts";
 
@@ -59,6 +60,7 @@ export const updateUnfinishedMessage =
 
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
+  if (error instanceof NotStarted) return NOT_STARTED_TEXT;
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
   if (error instanceof RepairAnchorMissing) return REPAIR_ANCHOR_MISSING;
   if (error instanceof RepairMovedDuringAdd) return REPAIR_MOVED_DURING_ADD;

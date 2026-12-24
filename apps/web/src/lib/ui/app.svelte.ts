@@ -13,6 +13,7 @@ import { observeCurrentDevice, probeMainDatabase } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { kitProgress, type KitScope } from "./devices.ts";
+import { dropKitNote } from "./kit-note.ts";
 import type { KitGiveUp } from "./qr-offer.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
@@ -88,6 +89,12 @@ export class AppState {
   account = $state.raw<Account>();
   list = $state.raw<DeviceList>();
   publishedMembers = $state.raw<ReadonlySet<string>>();
+  /** ほかの端末に追加された端末か（`PermissionNotice.svelte` が保存から確かめる）。確かめるまでは `undefined`。 */
+  addedHere = $state<boolean>();
+  /** 追加された端末に、まだ許可（最新の鍵世代の封）が届いていない。帯が言うので、ほかの画面は失敗と言わない。 */
+  readonly awaitingPermissions = $derived(
+    this.addedHere === true && this.permissionDiagnostic?.reason === "no_epoch_keys",
+  );
   boot = $state.raw<Boot>();
   /** persist() の結果。まだ分からなければ null。 */
   persistent = $state<boolean | null>(null);
@@ -206,6 +213,7 @@ export class AppState {
     this.account = undefined;
     this.list = undefined;
     this.kitWait = undefined;
+    dropKitNote();
     this.boot = { kind: "revoked" };
     this.phase = "revoked";
   }
@@ -295,6 +303,7 @@ export class AppState {
       : undefined;
     this.account = account;
     this.kitWait = undefined;
+    dropKitNote();
     this.persistent = persistent;
     this.list = await devices(account.api);
     this.phase = "ready";
@@ -333,7 +342,10 @@ export class AppState {
     globalThis.addEventListener?.("pageshow", this.onPageShow);
   }
 
-  /** BFCache から戻ったら、どのルートでも、再読み込みと同じく作成中のキットの待ちを捨てる（登録のロックはもう無い）。 */
+  /**
+   * BFCache から戻ったら、どのルートでも、再読み込みと同じく作成中のキットの待ちを捨てる（登録のロックはもう無い）。
+   * 「端末」のページは、控え（`kit-note.ts`）から待ちを作り直す。
+   */
   private readonly onPageShow = (event: PageTransitionEvent): void => {
     if (event.persisted) this.kitWait = undefined;
     this.onVisibility();
