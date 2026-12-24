@@ -2410,6 +2410,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     ["a block during the wait is obeyed, and nothing is signed", "blocked"],
     ["the other device that took it meanwhile answers it alone", "taken"],
     ["a run that had decided on a refusal is not repeated", "refused"],
+    ["nor is one whose recorded decision is a refusal", "denied"],
   ] as const)(
     "t567: device 1 loses its four claims to records of device 2: %s",
     async (_name, course) => {
@@ -2417,6 +2418,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const key = clientKey();
       const client = await bunker(key);
       await rested();
+      if (course === "denied") await restrictApp(key, "block");
       const seen = seenJobs();
       const { shares, note } = sharesByClaim();
       const lost = Promise.withResolvers<void>();
@@ -2445,7 +2447,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         if (course === "blocked") await restrictApp(key, "block");
         if (course === "taken")
           second = handle(2, required(arrivals.find(({ push }) => push.job_id === job)).push);
-        if (course === "refused") {
+        if (course === "refused" || course === "denied") {
           await rested();
           expect(claimsBy(job, 1)).toBe(4);
           await handle(1, required(arrivals.find(({ push }) => push.job_id === job)).push);
@@ -2455,10 +2457,15 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         await rested();
         expect(ms).toBeLessThan(AT_ONCE_MS);
         expect(newJobs(seen)).toEqual([job]);
-        // A block after the recorded "allow" of the first claim.
-        const denied = course === "blocked" || course === "refused";
-        expect(answer).toBe(denied ? "permission_changed" : "answered without an error");
-        expect(signSteps(job)).toBe(denied ? 0 : 1);
+        // Twice the block comes after the recorded "allow" of the first claim, once before the request.
+        const refusal = {
+          blocked: "permission_changed",
+          refused: "permission_changed",
+          denied: "blocked",
+        };
+        const expected = Object.entries(refusal).find(([at]) => at === course)?.[1];
+        expect(answer).toBe(expected ?? "answered without an error");
+        expect(signSteps(job)).toBe(expected === undefined ? 1 : 0);
         if (course === "answered" || course === "slow") expect(claimsBy(job, 1)).toBe(5);
         if (course === "taken") expect([claimsBy(job, 1), claimsBy(job, 2)]).toEqual([4, 1]);
         expect([...shares.values()].filter((sent) => sent.size !== 1)).toEqual([]);

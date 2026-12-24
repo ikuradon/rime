@@ -1241,8 +1241,9 @@ export class SharedWorker {
     const job = outcome.job_id;
     const wait = outcome.approval;
     const held = outcome.lease_expires_at !== undefined;
-    if (delivery?.overtaken === true && (outcome.state !== "open" || wait !== undefined || held))
-      return;
+    const free = outcome.state === "open" && wait === undefined && !held;
+    // Before the second run: a wait or a lease ends the pass. A request that has ended is told below.
+    if (delivery?.overtaken === true && openOutcome(outcome) && !free) return;
     if (wait === undefined || !openOutcome(outcome)) {
       if (outcome.state === "open" && start) {
         const result = await session

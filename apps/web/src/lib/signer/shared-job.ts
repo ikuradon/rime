@@ -839,7 +839,8 @@ function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Pro
 
 /**
  * Only a new claim, with new nonces and a new judgement, can go on. `ended`: the server closed the lease itself.
- * `overtaken`: it did so because the log had a newer record than the one that it authorized the effect for.
+ * `overtaken`: it did so because the log had a newer record than the one that it authorized the effect for, and the
+ * effect was not a refusal.
  */
 class ClaimSpent extends NoReply {
   constructor(
@@ -871,7 +872,7 @@ async function carryOut<T>(
 ): Promise<T> {
   /* oxlint-disable eslint/no-await-in-loop -- one authorization, then one attempt */
   for (let attempt = 1; ; attempt += 1) {
-    const before = input.authorized?.seq;
+    const before = input.authorized;
     let conflict: ApiFailure | undefined;
     // The page or another worker of this device may have verified a newer log since. That needs no word of the server.
     if (input.known !== undefined && (await stillHeld(input.options.log, input.known)))
@@ -885,10 +886,12 @@ async function carryOut<T>(
     input.known = undefined;
     await authorizeLatest(input, record).catch((failure: unknown) => {
       if (!isApiError(failure, "lease_lost")) throw failure;
-      const moved = before !== undefined && input.readTo !== undefined && input.readTo > before;
+      // What it was about to do must not have been a refusal: a refusal is not repeated in this push.
+      const allowed = before !== undefined && before.refusal === undefined;
+      const moved = allowed && input.readTo !== undefined && input.readTo > before.seq;
       throw new ClaimSpent(true, undefined, conflict !== undefined && moved && !leaseEnded(input));
     });
-    if (conflict !== undefined && input.authorized?.seq === before) throw conflict;
+    if (conflict !== undefined && input.authorized?.seq === before?.seq) throw conflict;
   }
   /* oxlint-enable eslint/no-await-in-loop */
 }

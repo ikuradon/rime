@@ -3136,7 +3136,6 @@ describe("t567: a run that lost its claims to the other device's records", () =>
 
   test.each([
     ["the other device has the request", 0, takenJob],
-    ["the request has ended", 0, finishedJob],
     ["the user is being asked", 0, () => wait],
     ["the time left does not suffice", 6500, openJob],
   ])("no second run if %s", async (_name, workMs, later) => {
@@ -3149,6 +3148,19 @@ describe("t567: a run that lost its claims to the other device's records", () =>
       });
       await p.send(job);
       expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("no second run if the request has ended meanwhile, and the notice says so", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(() => {
+        p.outcomes.set(job, finishedJob(job));
+        return Promise.resolve(lost);
+      });
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+      expect(p.texts()).toEqual([JOB_NOTICES.handled]);
     });
   });
 });
