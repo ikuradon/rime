@@ -10,7 +10,7 @@ import type { PermissionLog } from "../sync/index.ts";
 import type { Pairing, PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
-import { isRecord, SyncRulesMismatch } from "../api/error.ts";
+import { ApiFailure, isRecord, SyncRulesMismatch } from "../api/error.ts";
 import { clientUrl } from "../ui/client-link.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
@@ -177,10 +177,14 @@ function commonNotice(
   return spec;
 }
 
-/** The server refused the run because of a limit. If the user is being asked, that notice says more. */
+/**
+ * The server refused the run because of a limit that time lifts: only then it names the time. If the user is being
+ * asked, that notice says more.
+ */
 function learnRefusal(delivery: Delivery | undefined, error: unknown): void {
-  if (delivery === undefined || delivery.asked !== undefined || !isApiError(error, "rate_limited"))
-    return;
+  if (delivery === undefined || delivery.asked !== undefined) return;
+  if (!(error instanceof ApiFailure) || error.code !== "rate_limited") return;
+  if (error.retry_after_ms === undefined) return;
   delivery.known = delivery.known === "pressed" ? "pressedPostponed" : "postponed";
 }
 

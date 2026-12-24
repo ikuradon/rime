@@ -3586,6 +3586,16 @@ describe("t561: the server refuses a push for now", () => {
     });
   });
 
+  test("a limit that no waiting lifts is not called a short one", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      // The cap on known apps: the server names no time.
+      p.run.mockRejectedValueOnce(new ApiFailure("rate_limited", 429));
+      await p.send(job);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB]);
+    });
+  });
+
   test("a push that waited behind the refused one still announces the approval", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);
