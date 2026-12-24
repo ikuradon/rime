@@ -11,6 +11,7 @@
   import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import Countdown from "../../lib/ui/components/Countdown.svelte";
+  import NotReady from "../../lib/ui/components/NotReady.svelte";
   import SharedConfirmation from "../../lib/ui/components/SharedConfirmation.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import {
@@ -144,7 +145,7 @@
   {:else if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready" || app.account?.accountId !== query.accountId}
-    <p class="notice">この端末は登録されていないか、失効しています。</p>
+    <NotReady text="この端末は登録されていないか、失効しています。" />
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if view.phase === "waiting"}
     <Countdown remaining={left} />

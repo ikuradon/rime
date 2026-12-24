@@ -9,6 +9,8 @@ use crate::enrollment::sync;
 mod metrics;
 #[path = "outbound.rs"]
 mod outbound;
+#[path = "refused.rs"]
+mod refused;
 #[path = "wakes.rs"]
 mod wakes;
 

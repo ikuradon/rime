@@ -93,6 +93,7 @@
   import { reduces } from "../../lib/ui/kind-grants.ts";
   import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
+  import NotReady from "../../lib/ui/components/NotReady.svelte";
   import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
   import { OLD_BELOW, READ_STALLED_NOTICE, tellStall } from "../../lib/ui/storage-stall.ts";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
@@ -1399,7 +1400,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
   {:else}
     <p class="lead">
       あなたの署名を使えるアプリ（Nostr
@@ -1471,6 +1472,9 @@
       <p class="error" role="alert">{READ_STALLED_NOTICE}{rows.length > 0 ? OLD_BELOW : ""}</p>
     {:else if !loaded}
       <p role="status">読み込んでいます…</p>
+    {:else if rows.length === 0 && listFailed}
+      <!-- 理由は上の文。読めていないので、アプリが無いとは言わない（t568）。 -->
+      <p class="notice" role="status">アプリの一覧を読めませんでした。</p>
     {:else if rows.length === 0}
       <p class="notice">
         まだアプリはありません。ホームの「アプリをつなぐ」から、bunker URI

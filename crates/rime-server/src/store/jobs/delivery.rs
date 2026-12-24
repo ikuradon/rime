@@ -19,23 +19,51 @@ const APPROVAL_REPEATS: u32 = 5;
 /// a recorded wait to carry out a saved press, or to ask again after permissions
 /// were narrowed. Nobody else would finish either, so only that device is woken.
 /// Asking again records the wait under a new fence and starts a new count.
+/// After a restart `now` is 0: a notice that is still stored then keeps its time.
 pub(super) fn repeat_approval_push(tx: &Connection, job: Id, now: u64) -> rusqlite::Result<()> {
-  let due: Option<u64> = tx
+  let device = tx
     .query_row(
-      "UPDATE job_approval_waits SET repeats = repeats + 1
-       WHERE job_id = ?1 AND repeats < ?2
-         AND EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND state = 'leased')
-       RETURNING max(?3, coalesce(pushed_at, started_at) + ?4)",
-      params![job, APPROVAL_REPEATS, now, PUSH_INTERVAL],
+      "SELECT device_key FROM jobs WHERE id = ?1 AND state = 'leased'",
+      [job],
       |row| row.get(0),
     )
     .optional()?;
-  if let Some(due) = due {
+  device.map_or(Ok(()), |device| {
+    retry_refused_claim(tx, job, device, now, now)
+  })
+}
+
+/// Wakes a device again whose claim on a waiting approval found the ECDH budget spent.
+///
+/// Such a claim takes no lease, so no end of a lease would wake the device.
+/// `room_at` is when the budget has room again. [`repeat_approval_push`] follows
+/// the same rule. A notice that still waits for its time stays as it is, so an
+/// open page that keeps asking uses up nothing. One that is due may already be
+/// on its way: one at least 15 seconds from now takes its place, which the end
+/// of that delivery leaves alone. Nothing changes if that is too late.
+pub(super) fn retry_refused_claim(
+  tx: &Connection,
+  job: Id,
+  device: Id,
+  room_at: u64,
+  now: u64,
+) -> rusqlite::Result<()> {
+  let queued = tx.execute(
+    "INSERT OR REPLACE INTO job_approval_pushes
+     SELECT w.job_id, s.device_key, s.version,
+       max(?3, iif(p.job_id IS NULL, coalesce(w.pushed_at, w.started_at), ?4) + ?5) AS due
+     FROM job_approval_waits w JOIN jobs j ON j.id = w.job_id
+     JOIN push_subscriptions s ON s.device_key = ?2
+     LEFT JOIN job_approval_pushes p
+       ON p.job_id = w.job_id AND p.device_key = s.device_key AND p.version = s.version
+     WHERE w.job_id = ?1 AND w.repeats < ?6 AND coalesce(p.next_attempt_at, 0) <= ?4
+       AND due < j.deadline",
+    params![job, device, room_at, now, PUSH_INTERVAL, APPROVAL_REPEATS],
+  )?;
+  if queued == 1 {
     tx.execute(
-      "INSERT OR REPLACE INTO job_approval_pushes
-       SELECT j.id, s.device_key, s.version, ?2
-       FROM jobs j JOIN push_subscriptions s ON s.device_key = j.device_key WHERE j.id = ?1",
-      params![job, due],
+      "UPDATE job_approval_waits SET repeats = repeats + 1 WHERE job_id = ?1",
+      [job],
     )?;
   }
   Ok(())
@@ -58,6 +86,7 @@ pub(crate) struct ApprovalPush {
   pub device: Id,
   pub version: u64,
   pub deadline: u64,
+  due: u64,
 }
 
 impl Store {
@@ -68,7 +97,7 @@ impl Store {
           return Ok(Vec::new());
         }
         let mut statement = db.main.prepare(
-          "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline
+          "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline, p.next_attempt_at
          FROM job_approval_pushes p JOIN jobs j ON j.id = p.job_id
          WHERE p.next_attempt_at <= ?1 AND j.deadline > ?1
            AND NOT (j.state = 'leased' AND j.device_key = p.device_key)
@@ -83,6 +112,7 @@ impl Store {
                 device: row.get(2)?,
                 version: row.get(3)?,
                 deadline: row.get(4)?,
+                due: row.get(5)?,
               })
             })?
             .collect::<rusqlite::Result<_>>()?,
@@ -99,15 +129,16 @@ impl Store {
   ) -> anyhow::Result<()> {
     self.run(move |db| {
       let tx = db.main.transaction()?;
+      // A row with another time was queued while this one was on its way.
       if let Some(retry_at) = retry_at {
         tx.execute(
-          "UPDATE job_approval_pushes SET next_attempt_at = ?4 WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
-          params![work.job, work.device, work.version, retry_at],
+          "UPDATE job_approval_pushes SET next_attempt_at = ?5 WHERE job_id = ?1 AND device_key = ?2 AND version = ?3 AND next_attempt_at = ?4",
+          params![work.job, work.device, work.version, work.due, retry_at],
         )?;
       } else {
         tx.execute(
-          "DELETE FROM job_approval_pushes WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
-          params![work.job, work.device, work.version],
+          "DELETE FROM job_approval_pushes WHERE job_id = ?1 AND device_key = ?2 AND version = ?3 AND next_attempt_at = ?4",
+          params![work.job, work.device, work.version, work.due],
         )?;
         tx.execute(
           "UPDATE job_approval_waits SET pushed_at = ?2 WHERE job_id = ?1",

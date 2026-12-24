@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use super::*;
 use crate::store::jobs::{
-  ClaimPairs, JobAccess, JobError, OutboundJobInput, OutboxEntry, SignIntent, SignPurpose,
+  ApprovalPush, ClaimPairs, Completion, JobAccess, JobError, OutboundJobInput, OutboxEntry,
+  SignIntent, SignPurpose,
 };
 
 const JOB: Id = [70; 32];
@@ -315,6 +316,65 @@ async fn refuse_confirmations(store: &Store, refuse: bool) {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn a_stored_session_change_counts_although_the_local_confirmation_fails() {
+  use crate::ports::KnownClients as _;
+  use rime_api::{SessionBegin, SessionEnd, SessionUpdate};
+  for logout in [false, true] {
+    let files = Files::new();
+    let mut db = files.open();
+    waiting_for_approval(&mut db);
+    let (signer, event): (Id, Vec<u8>) = db
+      .main
+      .query_row(
+        "SELECT signer_key, event FROM jobs JOIN job_approval_waits ON job_id = id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .unwrap();
+    if logout {
+      db.main
+        .execute(
+          "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, 'known', NULL, ?3, ?4)",
+          params![signer, CLIENT, DEVICE, NOW],
+        )
+        .unwrap();
+      db.load_session_snapshot().unwrap();
+    }
+    let known = |db: &Database| {
+      db.known.is_known(
+        &nostr::prelude::PublicKey::from_byte_array(signer),
+        &nostr::prelude::PublicKey::from_byte_array(CLIENT),
+      )
+    };
+    assert_eq!(known(&db), logout);
+    db.local
+      .execute_batch(
+        "CREATE TEMP TRIGGER full BEFORE UPDATE ON ratchet
+           BEGIN SELECT RAISE(ABORT, 'full'); END;",
+      )
+      .unwrap();
+    let completion = Completion {
+      body_hash: [1; 32],
+      event: serde_json::from_slice(&event).unwrap(),
+      relays: Vec::new(),
+      session: Some(SessionUpdate {
+        relays: None,
+        begin: (!logout).then_some(SessionBegin {
+          client_generation: 0,
+        }),
+        end: logout.then_some(SessionEnd::Logout),
+      }),
+    };
+    assert!(matches!(
+      db.finish_leased_job(&access(), completion, NOW),
+      Err(JobError::Storage(_))
+    ));
+    assert_eq!(job_state(&db, JOB), "completed");
+    assert_eq!(known(&db), !logout);
+  }
 }
 
 /// Leaves an answer in the main database that `local.db` has not confirmed.
@@ -825,9 +885,8 @@ fn failed_claim_write_takes_no_lease_and_keeps_commits_durable() {
   assert_eq!(leased(&main), ("queued".into(), 1));
 }
 
-#[tokio::test]
-async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
-  let files = Files::new();
+/// A store with a request that waits for the user since `NOW`. `OTHER` asked, and both devices take pushes.
+async fn approval_store(files: &Files) -> Store {
   let store =
     Store::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
       .unwrap();
@@ -858,6 +917,13 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
     })
     .await
     .unwrap();
+  store
+}
+
+#[tokio::test]
+async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_five_times() {
+  let files = Files::new();
+  let store = approval_store(&files).await;
   let due = async |offset| {
     let pushes = store.due_approval_pushes(NOW + offset).await.unwrap();
     assert!(pushes.iter().all(|push| push.device == DEVICE));
@@ -883,15 +949,13 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
   assert_eq!(due(45).await.len(), 1);
   for offset in [50, 70, 90] {
     cut_off(offset).await;
-    assert_eq!(
-      due(offset + 1).await.len(),
-      1,
-      "one notice replaces another"
-    );
+    // The notice that was due can be on its way. A later one takes its place.
+    assert_eq!(due(offset + 15).await.len(), 0);
+    assert_eq!(due(offset + 16).await.len(), 1);
   }
-  let last = due(91).await.pop().unwrap();
+  let last = due(106).await.pop().unwrap();
   store
-    .finish_approval_push(last, None, NOW + 91)
+    .finish_approval_push(last, None, NOW + 106)
     .await
     .unwrap();
   cut_off(120).await;
@@ -926,6 +990,209 @@ async fn unfinished_approval_is_announced_again_to_its_device_only_and_at_most_f
       .await
       .unwrap();
     assert_eq!(due(130).await.len(), expected);
+  }
+}
+
+const USER: Id = [90; 32];
+const USER_PAIR: Id = [91; 32];
+/// Of the signer and of the user.
+const OTHER_PAIRS: (Id, Id) = ([92; 32], [93; 32]);
+
+/// Lets both devices of [`approval_store`] claim, and uses up the budget at `NOW`: a retry finds room at 60.
+async fn notice_on_its_way(files: &Files, devices: &[Id]) -> (Store, Vec<ApprovalPush>) {
+  let store = approval_store(files).await;
+  store
+    .run(|db| {
+      for (id, device, purpose) in [
+        (USER_PAIR, DEVICE, "user"),
+        (OTHER_PAIRS.0, OTHER, "signer"),
+        (OTHER_PAIRS.1, OTHER, "user"),
+      ] {
+        db.main.execute(
+          "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase,
+             expires_at, list_version, pair_id, ticket)
+           VALUES (?1, ?2, ?3, ?3, ?4, 'dkg', 'active', ?5, 1, ?1, X'')",
+          params![id, TARGET, device, purpose, NOW + 300],
+        )?;
+      }
+      db.main.execute(
+        "INSERT INTO account_keys (account_id, purpose, public_key) VALUES (?1, 'user', ?2)",
+        params![TARGET, USER],
+      )?;
+      let hex = |byte: u8| Hex32::from_bytes(&[byte; 32]);
+      let request = serde_json::json!({ "relays": [], "event": {
+        "id": hex(1), "pubkey": hex(2), "created_at": NOW, "kind": 24133, "tags": [], "content": "",
+        "sig": "00".repeat(64),
+      }});
+      db.main.execute(
+        "UPDATE jobs SET request = ?1",
+        [serde_json::to_vec(&request)?],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  spend_budget(&store, 0).await;
+  for device in devices {
+    let refused = press(&store, *device, 20).await;
+    assert!(matches!(refused, Err(JobError::RateLimited(_))));
+  }
+  let sending = store.due_approval_pushes(NOW + 60).await.unwrap();
+  assert_eq!(sending.len(), devices.len());
+  (store, sending)
+}
+
+async fn spend_budget(store: &Store, offset: u64) {
+  store
+    .run(move |db| {
+      db.main.execute(
+        "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+         INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
+         SELECT ?1, ?2, ?3, X'', 0, X'', ?4 FROM n",
+        params![TARGET, DEVICE, PAIR, NOW + offset],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// The claim of a device that carries out a saved press.
+async fn press(store: &Store, device: Id, offset: u64) -> Result<JobAccess, JobError> {
+  store
+    .run(move |db| {
+      let (signer, user) = if device == DEVICE {
+        (PAIR, USER_PAIR)
+      } else {
+        OTHER_PAIRS
+      };
+      let pairs = ClaimPairs {
+        signer,
+        user: Some(user),
+        seconds: 10,
+      };
+      let request = rime_api::JobClaimRequest {
+        approval_fence: Some(0),
+        ..Default::default()
+      };
+      let now = NOW + offset;
+      let claim =
+        db.commit_claim_once(|db| db.claim_job(JOB, TARGET, device, pairs, now, Some(&request)));
+      Ok(claim.map(|claim| JobAccess {
+        device,
+        lease: LeaseRef {
+          lease_id: claim.lease.lease_id,
+          fence: claim.lease.fence,
+        },
+        ..access()
+      }))
+    })
+    .await
+    .unwrap()
+}
+
+/// Queues the next notice at `offset`, through a claim that is given back or one that is refused.
+async fn queue_again(store: &Store, device: Id, refused: bool, offset: u64) {
+  if refused {
+    spend_budget(store, offset - 59).await;
+    let refused = press(store, device, offset).await;
+    assert!(matches!(refused, Err(JobError::RateLimited(_))));
+  } else {
+    let access = press(store, device, offset).await.unwrap();
+    let clock = Arc::new(At(NOW + offset));
+    store.release_job(access, clock).await.unwrap();
+  }
+}
+
+/// The notices that wait, with their devices and times, and how many are counted.
+async fn notices(store: &Store) -> (Vec<(Id, u64)>, u32) {
+  store
+    .run(|db| {
+      let rows = db
+        .main
+        .prepare("SELECT device_key, next_attempt_at FROM job_approval_pushes ORDER BY device_key")?
+        .query_map([], |row| Ok((row.get(0)?, row.get::<_, u64>(1)? - NOW)))?
+        .collect::<Result<_, _>>()?;
+      let repeats = db
+        .main
+        .query_row("SELECT repeats FROM job_approval_waits", [], |r| r.get(0))?;
+      Ok((rows, repeats))
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_notice_queued_while_another_is_on_its_way_is_kept_and_comes_15_seconds_later() {
+  for (refused, offset) in [(false, 60), (false, 61), (true, 60), (true, 61)] {
+    for retry_at in [None, Some(NOW + 67)] {
+      let files = Files::new();
+      let (store, mut sending) = notice_on_its_way(&files, &[DEVICE]).await;
+      queue_again(&store, DEVICE, refused, offset).await;
+      let next = (vec![(DEVICE, offset + 15)], 2);
+      assert_eq!(notices(&store).await, next, "{refused} {offset}");
+      // The device tries once more before the first notice is through.
+      queue_again(&store, DEVICE, false, 62).await;
+      assert_eq!(notices(&store).await, next, "{refused} {offset}");
+      store
+        .finish_approval_push(sending.pop().unwrap(), retry_at, NOW + 62)
+        .await
+        .unwrap();
+      assert_eq!(notices(&store).await, next, "{refused} {offset}");
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_notice_on_its_way_to_one_device_leaves_the_other_alone() {
+  let files = Files::new();
+  let (store, sending) = notice_on_its_way(&files, &[DEVICE, OTHER]).await;
+  queue_again(&store, DEVICE, false, 60).await;
+  for push in sending {
+    let retry_at = (push.device == OTHER).then_some(NOW + 65);
+    store
+      .finish_approval_push(push, retry_at, NOW + 60)
+      .await
+      .unwrap();
+  }
+  let expected = [(DEVICE, 75), (OTHER, 65)].into();
+  assert_eq!(notices(&store).await, (expected, 3));
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_time_of_a_notice_that_waits() {
+  let files = Files::new();
+  let (store, _) = notice_on_its_way(&files, &[DEVICE]).await;
+  queue_again(&store, DEVICE, false, 60).await;
+  press(&store, DEVICE, 62).await.unwrap();
+  store
+    .run(|db| Ok(crate::store::jobs::invalidate_leases(&db.main)?))
+    .await
+    .unwrap();
+  assert_eq!(notices(&store).await, (vec![(DEVICE, 75)], 2));
+}
+
+#[tokio::test]
+async fn a_notice_that_would_miss_the_deadline_takes_no_other_ones_place() {
+  for refused in [false, true] {
+    let files = Files::new();
+    let (store, mut sending) = notice_on_its_way(&files, &[DEVICE]).await;
+    store
+      .run(|db| {
+        db.main
+          .execute("UPDATE jobs SET deadline = ?1", [NOW + 75])?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    queue_again(&store, DEVICE, refused, 60).await;
+    assert_eq!(notices(&store).await, (vec![(DEVICE, 60)], 1));
+    // The push service was not reached. The notice still comes in time.
+    store
+      .finish_approval_push(sending.pop().unwrap(), Some(NOW + 65), NOW + 60)
+      .await
+      .unwrap();
+    assert_eq!(notices(&store).await, (vec![(DEVICE, 65)], 1));
   }
 }
 

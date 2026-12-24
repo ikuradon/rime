@@ -428,6 +428,18 @@ test("a failed list refresh keeps the rows, so the user can still block an app",
   });
 });
 
+test("t568: a list that could not be read does not say that there are no apps", async () => {
+  mocks.listClients.mockRejectedValue(new ApiFailure("network"));
+  render(Page);
+  expect((await screen.findByRole("alert")).textContent).toContain("サーバーに接続できません。");
+  expect(await screen.findByText("アプリの一覧を読めませんでした。")).toBeTruthy();
+  expect(screen.queryByText(/まだアプリはありません/u)).toBeNull();
+  await waitForListIdle();
+  mocks.listClients.mockResolvedValue([]);
+  await userEvent.click(refreshButton());
+  expect(await screen.findByText(/まだアプリはありません/u)).toBeTruthy();
+});
+
 test("t542: a list that waits for a storage without an answer says so, and that the rows are old", async () => {
   render(Page);
   await screen.findByRole("button", { name: "権限" });
@@ -627,6 +639,7 @@ test("shared (API 2): each 今後自動 crypto grant is listed with its warning 
   expect(mocks.approveClient).not.toHaveBeenCalled();
 });
 
+const manyDms = "一度に多くの DM を読むアプリでは、読めないものが出ることがあります";
 const reads = () => screen.getByRole<HTMLInputElement>("switch", { name: /DM をすべて読む/u });
 
 test("t508: DM reading is off, is given only after the warning, and is taken back with one tap", async () => {
@@ -636,6 +649,7 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
   expect(reads().checked).toBe(false);
+  expect(screen.queryByText(manyDms)).toBeNull();
   await user.click(reads());
   const warning = "DM の読み取りを許可しますか？";
   expect(screen.getByText(/これまでの古い DM も/u)).toBeTruthy();
@@ -661,6 +675,8 @@ test("t508: DM reading is off, is given only after the warning, and is taken bac
   });
   await waitForListIdle();
   expect(reads().checked).toBe(true);
+  // 許可しても読めないものがあり得ることは、スイッチが ON の間だけ言う（t561）。
+  expect(screen.getByText(manyDms)).toBeTruthy();
   await user.click(reads());
   await waitFor(() => {
     expect(mocks.setDecryptAll).toHaveBeenLastCalledWith(

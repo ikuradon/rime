@@ -8,6 +8,7 @@
   import { NO_HELD, type HeldSecurity } from "../../lib/ui/audit-view.ts";
   import SecurityEvents from "../../lib/ui/components/SecurityEvents.svelte";
   import SignHistory from "../../lib/ui/components/SignHistory.svelte";
+  import NotReady from "../../lib/ui/components/NotReady.svelte";
   import {
     checkHistory,
     HISTORY_PAGE,
@@ -185,7 +186,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
   {:else}
     <div class="seg" role="tablist" aria-label="履歴の種類">
       <button

@@ -3,6 +3,7 @@
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
+  import NotReady from "../../lib/ui/components/NotReady.svelte";
   import { pushState } from "../../lib/ui/notification-settings.ts";
   import { isAppleHomeScreenApp } from "../../lib/platform/requirements.ts";
 
@@ -27,7 +28,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
   {:else}
     <h2 class="section">通知</h2>
     <ul class="list">

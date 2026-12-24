@@ -35,7 +35,8 @@ const INVALID_EVENT_COOLDOWN: Duration = Duration::from_secs(30);
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const RETRY_MEMORY: Duration = Duration::from_secs(30);
 const INVALID_EVENT_LIMIT: u8 = 3;
-const VERIFICATION_BUDGET_MULTIPLIER: u32 = 16;
+/// For connected apps and for all other senders, each.
+const VERIFICATION_BUDGET_MULTIPLIER: u32 = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_SLOTS: usize = 64;
 const RETRY_SLOTS: usize = 65_536;
@@ -542,8 +543,10 @@ struct Connection {
   clock_skew: u32,
   next_id: u64,
   live: HashMap<usize, Subscription>,
-  event_rates: HashMap<PublicKey, TokenBucket>,
-  verification_rate: TokenBucket,
+  /// By signer and whether the author, as claimed, is connected to it. Senders that are not
+  /// connected cannot use up what the connected apps need.
+  event_rates: HashMap<(PublicKey, bool), TokenBucket>,
+  verification_rates: [TokenBucket; 2],
   invalid_events: u8,
   pending: HashMap<EventId, Vec<Publish>>,
 }
@@ -575,12 +578,14 @@ impl Connection {
       next_id: 0,
       live: HashMap::new(),
       event_rates: HashMap::new(),
-      verification_rate: TokenBucket::new(
-        Instant::now(),
-        config
-          .messages_per_second
-          .saturating_mul(VERIFICATION_BUDGET_MULTIPLIER),
-      ),
+      verification_rates: [(); 2].map(|()| {
+        TokenBucket::new(
+          Instant::now(),
+          config
+            .messages_per_second
+            .saturating_mul(VERIFICATION_BUDGET_MULTIPLIER),
+        )
+      }),
       invalid_events: 0,
       pending: HashMap::new(),
     }
@@ -682,7 +687,7 @@ impl Connection {
       let desired = desired.borrow();
       self
         .event_rates
-        .retain(|signer, _| desired.contains_key(signer));
+        .retain(|(signer, _), _| desired.contains_key(signer));
       for (&signer, demand) in desired.iter() {
         if let Some(since) = demand.since() {
           batches[demand.batch].insert(signer, (since, demand.ready.clone()));
@@ -875,15 +880,21 @@ impl Connection {
     }) {
       return;
     }
+    let Some(known) = relay
+      .inbox
+      .as_ref()
+      .and_then(|inbox| inbox.screen(&relay.config, &signer, &event))
+    else {
+      return;
+    };
     let rate = relay.config.messages_per_second;
     let now = Instant::now();
     if !self
       .event_rates
-      .entry(signer)
+      .entry((signer, known))
       .or_insert_with(|| TokenBucket::new(now, rate))
       .take(now, rate)
-      || !self
-        .verification_rate
+      || !self.verification_rates[usize::from(known)]
         .take(now, rate.saturating_mul(VERIFICATION_BUDGET_MULTIPLIER))
     {
       return;

@@ -318,12 +318,14 @@ async function mockPush(key: Buffer, cert: Buffer) {
  * and the shared suite passes `shared` with API 2. `server.signed` builds a client of the same API.
  * With `faulty` (Linux only), `slowSync` sets how long the server waits after every sync of its databases, and
  * `fullDisk` makes writes fail outside `local.db`.
+ * `manyApps` is for suites whose cases connect one new app after the other to the same signer. The limit for apps
+ * that are not connected yet (`strangers-e2e`) is out of their way.
  */
 export async function launchSignerFixture(
   loopbackRelayCa: boolean,
   protocol?: "legacy" | "shared",
   faulty = false,
-  environment: { RIME_JSON_LOGS?: "1" } = {},
+  { manyApps = false, ...environment }: { RIME_JSON_LOGS?: "1"; manyApps?: boolean } = {},
 ) {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
@@ -373,11 +375,18 @@ export async function launchSignerFixture(
     const builtin = secureOrigin(await listen(builtinTls.server));
     const push = await mockPush(key, cert);
     stops.push(() => push.close());
+    const relayConfig = join(directory, "relay.json");
+    if (manyApps)
+      await writeFile(
+        relayConfig,
+        JSON.stringify({ relay: { signer_requests_unconnected_at_once: 1000 } }),
+      );
     const storage = faulty ? faultyStorage(directory) : undefined;
     // One invite for each account. The shared C2 cases spread their use of the keys over several.
     const server = await launchDeviceServer(12, undefined, {
       ...storage?.env,
       ...environment,
+      ...(manyApps ? { RIME_RELAY_CONFIG: relayConfig } : {}),
       RIME_RELAY_URL: builtin,
       RIME_JOB_PROTOCOL: protocol,
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: caDer,

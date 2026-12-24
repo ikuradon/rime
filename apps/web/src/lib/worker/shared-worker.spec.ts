@@ -14,6 +14,7 @@ import { displayHash } from "../sync/shared-wire.ts";
 import { STORES, observeCurrentDevice, saveNotificationSetting } from "../storage/index.ts";
 import {
   rawCommit,
+  rawGet,
   rawPut,
   freshFactory,
   hex,
@@ -94,6 +95,7 @@ async function rig() {
   let afterOpen: (() => Promise<void>) | undefined;
   let narrowing = 0;
   let now = 100;
+  const signals: AbortSignal[] = [];
   const run = vi.fn<SharedSession["run"]>(() => Promise.resolve({ kind: "ignored" }));
   const show = vi.fn<(spec: NoticeSpec, instance?: string) => Promise<void>>(noOp);
   const reserve = vi.fn<NotificationCleanup["reserve"]>(noOp);
@@ -109,6 +111,8 @@ async function rig() {
     return Promise.resolve({ result: "appended", seq: 2 });
   });
   const paired = vi.fn<NonNullable<PermissionSnapshot["pairing"]>>();
+  /** What the log has decided and not settled yet. */
+  const unsettled = new Map<string, unknown>();
   const catchUp: PermissionLog["catchUp"] = () =>
     Promise.resolve({
       result: "current",
@@ -116,7 +120,7 @@ async function rig() {
         shared,
         members: [device],
         lastNarrowing: () => narrowing,
-        pending: new Map(),
+        pending: unsettled,
         pairing: paired,
       } as unknown as PermissionSnapshot,
     });
@@ -149,7 +153,8 @@ async function rig() {
           beginJobDisplay: () => Promise.resolve(true),
           finishJobDisplay: noOp,
         } as unknown as NotificationCleanup),
-      open: async () => {
+      open: async (signal) => {
+        signals.push(signal);
         // Like the product session, capture the reference when the session's log is opened.
         const opened = await observeCurrentDevice(db, approvalFixtureOrigin, { key: device });
         await afterOpen?.();
@@ -172,6 +177,7 @@ async function rig() {
     pageDb: () => tab(factory),
     mailbox,
     locks,
+    signals,
     run,
     show,
     reserve,
@@ -184,6 +190,7 @@ async function rig() {
     shared,
     current,
     paired,
+    unsettled,
     make,
     outcome(next: JobOutcome) {
       outcome = next;
@@ -3067,7 +3074,7 @@ async function phone(workMs: number, result: Partial<PushResult> = {}) {
 
 /** Run `work` on a fake clock, slowly enough for the real storage to keep up. */
 async function onFakeClock(work: () => Promise<void>): Promise<void> {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const state = { settled: false };
   const running = work().finally(() => {
     state.settled = true;
@@ -3087,6 +3094,132 @@ async function onFakeClock(work: () => Promise<void>): Promise<void> {
     vi.useRealTimers();
   }
 }
+
+describe("t567: a run that lost its claims to the other device's records", () => {
+  const lost = { kind: "released", overtaken: true } as const;
+
+  test("one more run follows after 1 to 1.5 s, and a second loss is the last one", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const starts: number[] = [];
+      p.run.mockImplementation(() => {
+        starts.push(Date.now());
+        return Promise.resolve(lost);
+      });
+      await p.send(job);
+      expect(starts).toHaveLength(2);
+      const waited = must(starts[1]) - must(starts[0]);
+      expect(waited).toBeGreaterThanOrEqual(1000);
+      expect(waited).toBeLessThan(1700);
+    });
+  });
+
+  test("the next request of the device does not wait for it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      const order: string[] = [];
+      p.run.mockImplementation(({ job_id: id }) => {
+        order.push(id);
+        return Promise.resolve(order.length === 1 ? lost : { kind: "released" });
+      });
+      await Promise.all([p.send(job), p.send(hex(11))]);
+      expect(order).toEqual([job, hex(11), job]);
+    });
+  });
+
+  test.each([
+    ["another end", () => Promise.resolve({ kind: "released" } as const)],
+    ["a limit", () => Promise.reject(new ApiFailure("rate_limited", 429))],
+    ["a lost network", () => Promise.reject(new ApiFailure("unavailable"))],
+    ["another device's lease", () => Promise.reject(new ApiFailure("conflict", 409, 8000))],
+  ])("no second run after %s", async (_name, ending) => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(ending);
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test.each([
+    ["the other device has the request", 0, takenJob],
+    ["the user is being asked", 0, () => wait],
+    ["the time left does not suffice", 6500, openJob],
+  ])("no second run if %s", async (_name, workMs, later) => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(workMs);
+        p.outcomes.set(job, later(job));
+        return lost;
+      });
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("no second run if the request has ended meanwhile, and the notice says so", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(() => {
+        p.outcomes.set(job, finishedJob(job));
+        return Promise.resolve(lost);
+      });
+      await p.send(job);
+      expect(p.run).toHaveBeenCalledOnce();
+      expect(p.texts()).toEqual([JOB_NOTICES.handled]);
+    });
+  });
+
+  /**
+   * The phone corrects its clock by `stepMs` at `stepAt`. The first run loses at `lostAt`, and another request then has
+   * the turn for `otherMs`. The second run stalls. Returned: how many runs the request got, and when the last was cut.
+   */
+  async function correctedClock(lostAt: number, otherMs: number, stepAt: number, stepMs: number) {
+    const p = await phone(0);
+    const start = performance.now();
+    const seen = { runs: 0, cutAt: 0 };
+    p.run.mockImplementation(async ({ job_id: id }) => {
+      if (id !== job) await sleep(otherMs);
+      else if ((seen.runs += 1) === 1) await sleep(lostAt);
+      else {
+        must(p.signals.at(-1)).addEventListener("abort", () => {
+          seen.cutAt = performance.now() - start;
+        });
+        await new Promise(() => {});
+      }
+      return id === job ? lost : { kind: "released" };
+    });
+    setTimeout(() => {
+      vi.setSystemTime(Date.now() + stepMs);
+    }, stepAt);
+    await Promise.all([p.send(job), ...(otherMs > 0 ? [p.send(hex(11))] : [])]);
+    return seen;
+  }
+
+  test.each([
+    ["before the wait", 6500, 0, 6400],
+    ["while the turn is waited for", 3500, 4500, 6000],
+  ])("a clock set back %s adds no time: no second run", async (_name, lostAt, otherMs, stepAt) => {
+    await onFakeClock(async () => {
+      const seen = await correctedClock(lostAt, otherMs, stepAt, -4000);
+      expect(seen.runs).toBe(1);
+    });
+  });
+
+  test.each([
+    ["back before the wait", 1000, 0, 900, -4000],
+    ["back while the turn is waited for", 1000, 3000, 3500, -4000],
+    ["forward", 1000, 0, 900, 60_000],
+  ])("a clock set %s: the second run is cut 12 s after the push", async (_name, ...course) => {
+    await onFakeClock(async () => {
+      const seen = await correctedClock(...course);
+      expect(seen.runs).toBe(2);
+      expect(seen.cutAt).toBeGreaterThan(11_900);
+      expect(seen.cutAt).toBeLessThan(12_200);
+    });
+  });
+});
 
 describe("t552: a notice that is no longer true", () => {
   test("two requests with three pushes each, all at once: no notice asks to look at a finished request", async () => {
@@ -3349,15 +3482,44 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 
+  test("a push that takes over from one that got no claim claims the request once no device has it", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(100);
+      p.outcomes.set(job, takenJob(job));
+      p.run.mockRejectedValueOnce(new ApiFailure("conflict", 409, 8000));
+      setTimeout(() => {
+        // The other device stopped, and its lease ran out.
+        p.outcomes.set(job, openJob(job));
+      }, 2000);
+      await Promise.all([p.send(job), sleep(1500).then(() => p.send(job))]);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB, JOB_NOTICES.automatic]);
+      expect(p.run).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  test("a push that takes over from one that had the claim and gave it back claims nothing", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(1000);
+        return { kind: "released" };
+      });
+      await Promise.all([p.send(job), p.send(job), p.send(job)]);
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
   test("the takeover waits for the lock, which the earlier push releases later than its result", async () => {
     await onFakeClock(async () => {
       const p = await phone(0);
       const request = p.locks.request.bind(p.locks);
       vi.spyOn(p.locks, "request").mockImplementation((name, options, use) =>
         request(name, options, async (lock) => {
-          const result = await use(lock);
-          if (lock !== null) await sleep(150);
-          return result;
+          try {
+            return await use(lock);
+          } finally {
+            if (lock !== null) await sleep(150);
+          }
         }),
       );
       p.outcomes.set(job, takenJob(job));
@@ -3405,6 +3567,175 @@ describe("t552: a notice that is no longer true", () => {
     });
   });
 });
+
+const limited = () => new ApiFailure("rate_limited", 429, 20_000);
+
+describe("t561: the server refuses a push for now", () => {
+  test("the push says so once, without sound, and a later push of the request tells its end", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(100);
+      p.run.mockRejectedValueOnce(limited());
+      await p.send(job);
+      expect(p.texts()).toEqual([JOB_NOTICES.postponed]);
+      expect(p.platform.optionsShown[0]).toMatchObject({
+        silent: true,
+        data: { url: requestUrl },
+      });
+      await p.send(job);
+      expect(p.texts()).toEqual([JOB_NOTICES.postponed, JOB_NOTICES.automatic]);
+    });
+  });
+
+  test("a limit that no waiting lifts is not called a short one", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      // The cap on known apps: the server names no time.
+      p.run.mockRejectedValueOnce(new ApiFailure("rate_limited", 429));
+      await p.send(job);
+      expect(p.texts()).toEqual([NOTICE_SHARED_JOB]);
+    });
+  });
+
+  test("a push that waited behind the refused one still announces the approval", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0);
+      p.run.mockImplementation(async () => {
+        await sleep(1000);
+        // Another device got the request meanwhile and asks the user.
+        p.outcomes.set(job, wait);
+        throw limited();
+      });
+      await Promise.all([p.send(job), p.send(job)]);
+      expect(p.platform.optionsShown).toHaveLength(2);
+      expect(p.texts()).toContain(JOB_NOTICES.postponed);
+      expect(p.platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
+      expect(p.run).toHaveBeenCalledOnce();
+    });
+  });
+
+  test("after a press it says that the decision was received, and the next push that it was applied", async () => {
+    await onFakeClock(async () => {
+      const p = await phone(0, { automatic: false, pressed: true });
+      p.outcomes.set(job, wait);
+      await p.sw.tick(account);
+      await p.mailbox.submit(
+        must(await p.mailbox.read({ account, device, job })),
+        { action: "deny" },
+        100,
+      );
+      const before = p.texts().length;
+      p.run.mockRejectedValueOnce(limited());
+      await p.send(job);
+      expect(p.texts().slice(before)).toEqual([JOB_NOTICES.pressedPostponed]);
+      expect(p.platform.optionsShown.at(-1)).toMatchObject({ silent: true });
+      await p.send(job);
+      expect(p.texts().slice(before)).toEqual([
+        JOB_NOTICES.pressedPostponed,
+        JOB_NOTICES.delivered,
+      ]);
+    });
+  });
+});
+
+describe("t557: a finished request is not asked for again", () => {
+  const entry = ["job-notification-cleanup", account, job];
+
+  /** The log lists `job` as one that waits. `pass`: what a wake does after its own push. It counts the questions. */
+  async function finishedRequest() {
+    const r = await rig();
+    const platform = notificationRig();
+    r.outcome(finishedJob(job));
+    const pass = async () => {
+      r.inspect.mockClear();
+      const sw = r.make(platform.restart());
+      await sw.tick(account);
+      await sw.cleanup();
+      return r.inspect.mock.calls.length;
+    };
+    return { ...r, platform, pass };
+  }
+
+  test.each<[string, (r: Awaited<ReturnType<typeof finishedRequest>>) => Promise<unknown>]>([
+    [
+      "one of its notices stands",
+      ({ platform }) => platform.notifier.show(jobNotice(account, job, deadline, false), "late"),
+    ],
+    [
+      "its decision is not settled",
+      ({ unsettled }) => Promise.resolve(unsettled.set(job, { record: { kind: "other" } })),
+    ],
+    [
+      "its form is stored",
+      ({ mailbox }) => mailbox.project(account, device, wait, pending, undefined, stop),
+    ],
+    [
+      "the device was registered again",
+      async ({ db }) => {
+        const old: unknown = await rawGet(db, STORES.approvalMailbox, entry);
+        await rawPut(db, STORES.approvalMailbox, entry, { ...(old as object), revision: 99 });
+      },
+    ],
+    ["the notices cannot be listed", ({ platform }) => failList(platform)],
+  ])("one look, and another one when %s", async (_reason, arrange) => {
+    const r = await finishedRequest();
+    expect([await r.pass(), await r.pass(), await r.pass()]).toEqual([1, 0, 0]);
+    await arrange(r);
+    expect(await r.pass()).toBe(1);
+  });
+
+  test.each<[string, (r: Awaited<ReturnType<typeof finishedRequest>>) => unknown]>([
+    [
+      "it still waits for the user",
+      (r) => {
+        r.outcome(wait);
+      },
+    ],
+    [
+      "the server has not ended it, although the time to answer is over",
+      (r) => {
+        r.outcome(wait);
+        r.time(deadline);
+      },
+    ],
+    [
+      "the server names a state that this version does not know",
+      (r) => {
+        r.outcome({ ...finishedJob(job), state: "paused" } as unknown as JobOutcome);
+      },
+    ],
+    [
+      "the server does not know it",
+      (r) => r.inspect.mockRejectedValue(new ApiFailure("not_found", 404)),
+    ],
+    ["its clean-up is not carried out", ({ platform }) => failList(platform)],
+  ])("it stays in the round while %s", async (_reason, arrange) => {
+    const r = await finishedRequest();
+    await arrange(r);
+    expect([await r.pass(), await r.pass(), await r.pass()]).toEqual([1, 1, 1]);
+  });
+
+  test("what is known about finished requests goes away again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const r = await finishedRequest();
+      await r.pass();
+      expect(await rawGet(r.db, STORES.approvalMailbox, entry)).toMatchObject({ done: true });
+      vi.setSystemTime(Date.now() + 3 * 60 * 60 * 1000);
+      await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+        recordCleanup(tx, { account, job: hex(11) });
+      });
+      await r.make(r.platform.restart()).cleanup();
+      expect(await rawGet(r.db, STORES.approvalMailbox, entry)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+function failList({ current }: ReturnType<typeof notificationRig>): Promise<void> {
+  current.mockRejectedValue(new Error("list unavailable"));
+  return Promise.resolve();
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {

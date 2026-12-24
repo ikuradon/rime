@@ -22,6 +22,7 @@
   import { afterStartup } from "../../../lib/ui/sheet/availability.ts";
   import { createSheetController } from "../../../lib/ui/sheet/controller.svelte.ts";
   import DiagnosticsPanel from "../../diagnostics/DiagnosticsPanel.svelte";
+  import NotReady from "../../../lib/ui/components/NotReady.svelte";
   import { JOB_NOTICES, NOTICE_SHARED_JOB, NOTICE_WORKING } from "../../../lib/worker/notice.ts";
 
   const push = $derived(pushState(app.push));
@@ -121,7 +122,7 @@
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready"}
-    <p class="notice">登録済みの端末でだけ使えます。</p>
+    <NotReady />
     <p><a href={resolve("/diagnostics")}>通知の診断</a>（この端末の記録を見ます）</p>
   {:else}
     <ul class="list">
@@ -200,6 +201,7 @@
       <p class="muted small">
         処理の結果がすぐに分からないときは、設定にかかわらず「{NOTICE_WORKING}」か「{NOTICE_SHARED_JOB}」と表示します。
         承認待ちの詳細をすぐに表示できないときは、「{JOB_NOTICES.approval}」と知らせます。
+        短い時間の上限に達して処理を後に回したときは、音を鳴らさずに「{JOB_NOTICES.postponed}」と表示します。
         自動処理の通知をオフにしていても、「{JOB_NOTICES.automatic}」のように結果だけを知らせる、音の鳴らない通知が出ます。
       </p>
 

@@ -1,4 +1,13 @@
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{
+  collections::BTreeSet,
+  future::Future,
+  net::SocketAddr,
+  sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::Duration,
+};
 
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Tag, Timestamp};
@@ -19,16 +28,21 @@ use crate::ports::{RelayHub as _, inbox};
 use super::*;
 use crate::relay::RelayPolicy;
 
-struct NoKnown;
+#[derive(Default)]
+struct Connected {
+  everyone: AtomicBool,
+  clients: Mutex<BTreeSet<PublicKey>>,
+}
 
-impl KnownClients for NoKnown {
-  fn is_known(&self, _: &PublicKey, _: &PublicKey) -> bool {
-    false
+impl KnownClients for Connected {
+  fn is_known(&self, _: &PublicKey, client: &PublicKey) -> bool {
+    self.everyone.load(Ordering::Relaxed) || self.clients.lock().unwrap().contains(client)
   }
 }
 
 struct Fixture {
   hub: RelayHub,
+  connected: Arc<Connected>,
   requests: crate::ports::Inbox,
   tls: TlsAcceptor,
   listeners: Vec<TcpListener>,
@@ -60,7 +74,8 @@ impl Fixture {
         .chain(extra),
       false,
     );
-    let mut hub = RelayHub::new(config, policy, sender, Arc::new(NoKnown)).unwrap();
+    let connected = Arc::new(Connected::default());
+    let mut hub = RelayHub::new(config, policy, sender, connected.clone()).unwrap();
     let CertifiedKey { cert, signing_key } =
       generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let cert = cert.der().clone();
@@ -77,6 +92,7 @@ impl Fixture {
         .unwrap();
     Self {
       hub,
+      connected,
       requests,
       tls: TlsAcceptor::from(Arc::new(tls_config)),
       listeners,
@@ -176,6 +192,7 @@ async fn switch_keeps_old_and_sibling_routes_until_the_answer_and_promotes_only_
   let other = fixture.external();
   let candidate = fixture.external();
   drop(down);
+  fixture.connected.everyone.store(true, Ordering::Relaxed);
   crate::nip46::tests::exercise_switch(
     Arc::new(fixture.hub),
     fixture.requests,
@@ -340,7 +357,7 @@ async fn large_forwarded_events_do_not_interrupt_other_signers_on_the_same_socke
       .hub
       .relay
       .oversized_external_events
-      .load(std::sync::atomic::Ordering::Relaxed),
+      .load(Ordering::Relaxed),
     2
   );
 }
@@ -554,6 +571,55 @@ async fn an_external_event_flood_leaves_other_signers_and_publish_replies_eligib
 }
 
 #[tokio::test]
+async fn neither_strangers_nor_replays_on_an_external_relay_take_a_connected_apps_rate() {
+  let mut fixture = Fixture::with_config(
+    64,
+    RelayConfig {
+      messages_per_second: 2,
+      ..RelayConfig::default()
+    },
+  );
+  let (url, socket) = fixture.external();
+  let signer = Keys::generate().public_key();
+  let app = Keys::generate();
+  fixture
+    .connected
+    .clients
+    .lock()
+    .unwrap()
+    .insert(app.public_key());
+  fixture.hub.watch(watch(signer, vec![url], 0));
+  let mut remote = deadline(socket).await.unwrap();
+  let req = recv(&mut remote).await;
+  send(&mut remote, json!(["EOSE", req[1]])).await;
+  let strangers: Vec<_> = (0..6).map(|_| Keys::generate()).collect();
+  let mut requests = Vec::new();
+  let old = event(&app, signer, "seen before");
+  requests.push(old.clone());
+  for index in 0..60 {
+    requests.push(event(&strangers[index % 6], signer, &index.to_string()));
+    requests.push(old.clone());
+  }
+  let new = event(&app, signer, "new");
+  requests.push(new.clone());
+  for request in &requests {
+    send(&mut remote, json!(["EVENT", req[1], &**request])).await;
+  }
+  let mut from_strangers = 0;
+  let mut from_app = Vec::new();
+  while from_app.len() < 2 {
+    let request = deadline(fixture.requests.recv()).await.unwrap();
+    if request.event.pubkey == app.public_key() {
+      from_app.push(request.event.id);
+    } else {
+      from_strangers += 1;
+    }
+  }
+  assert_eq!(from_app, [old.id, new.id]);
+  assert!((1..=4).contains(&from_strangers), "{from_strangers}");
+}
+
+#[tokio::test]
 async fn sustained_signature_failures_disconnect_the_external_relay() {
   let mut fixture = Fixture::new(64);
   let (url, socket) = fixture.external();
@@ -593,11 +659,19 @@ async fn hub_connection_budget_spans_external_and_reconnected_builtin_sockets() 
     RelayConfig {
       messages_per_second: 1_000,
       signer_requests_per_second: 256,
+      signer_requests_total_per_second: 2_048,
+      signer_replay_capacity: 1_355_776,
       ..RelayConfig::default()
     },
   );
   let signer = Keys::generate().public_key();
   let client = Keys::generate();
+  fixture
+    .connected
+    .clients
+    .lock()
+    .unwrap()
+    .insert(client.public_key());
   let (url, socket) = fixture.external();
   let (_, prepared) =
     fixture
@@ -870,7 +944,7 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
     ..RelayConfig::default()
   };
   let policy = RelayDestinationPolicy::new((1..=130).map(|ip| format!("127.0.0.{ip}")), false);
-  let hub = RelayHub::new(config, policy, sender, Arc::new(NoKnown)).unwrap();
+  let hub = RelayHub::new(config, policy, sender, Arc::new(Connected::default())).unwrap();
   let b = Keys::generate().public_key();
   let c = Keys::generate().public_key();
   let urls: Vec<_> = (1..20)
@@ -909,7 +983,13 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
 async fn external_socket_cap_applies_across_paths_and_queries_on_one_host() {
   let (sender, _receiver) = inbox(64);
   let policy = RelayDestinationPolicy::new(["127.0.0.1", "127.0.0.2"], false);
-  let hub = RelayHub::new(RelayConfig::default(), policy, sender, Arc::new(NoKnown)).unwrap();
+  let hub = RelayHub::new(
+    RelayConfig::default(),
+    policy,
+    sender,
+    Arc::new(Connected::default()),
+  )
+  .unwrap();
   let mut state = hub.lock();
   let accounts: Vec<_> = (0..8).map(|_| Keys::generate().public_key()).collect();
   let mut leases = Vec::new();
@@ -932,7 +1012,13 @@ async fn external_socket_cap_applies_across_paths_and_queries_on_one_host() {
 async fn first_routes_stay_available_after_nine_or_more_accounts_request_their_full_quota() {
   let (sender, _receiver) = inbox(64);
   let policy = RelayDestinationPolicy::new((1..=196).map(|ip| format!("127.0.0.{ip}")), false);
-  let hub = RelayHub::new(RelayConfig::default(), policy, sender, Arc::new(NoKnown)).unwrap();
+  let hub = RelayHub::new(
+    RelayConfig::default(),
+    policy,
+    sender,
+    Arc::new(Connected::default()),
+  )
+  .unwrap();
   let mut state = hub.lock();
   let accounts: Vec<_> = (0..12).map(|_| Keys::generate().public_key()).collect();
   let mut leases = Vec::new();
