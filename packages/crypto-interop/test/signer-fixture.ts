@@ -1,6 +1,6 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- process, TLS and Web Push fixtures share a lifecycle
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, createDecipheriv, createECDH, hkdfSync } from "node:crypto";
+import { randomBytes, createDecipheriv, createECDH, createHash, hkdfSync } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -32,6 +32,11 @@ if (
   ![serverBinary, clientBinary, new URL("rime_wasm.js", pkg)].every((path) => existsSync(path))
 ) {
   throw new Error("Build rime-server, rime-e2e and rime-wasm before running C2");
+}
+
+/** The job that the server makes of the request `event` for `account`. */
+export function jobOf(account: string, event: string): string {
+  return createHash("sha256").update(account, "hex").update(event, "hex").digest("hex");
 }
 
 type ReceivePush = (message: unknown) => void | Promise<void>;

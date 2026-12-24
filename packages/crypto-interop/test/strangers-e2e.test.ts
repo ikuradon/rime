@@ -3,7 +3,7 @@
  * Senders that are not connected to a signer share one small allowance, on the relay of the server and on an
  * outside relay. They cannot stop the connected apps, and ordinary connecting fits into the allowance.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { BunkerSigner, createNostrConnectURI, parseBunkerInput } from "nostr-tools/nip46";
@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vite
 import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { connectPhone } from "./phone.ts";
-import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
+import { e2eEnabled, jobOf, launchSignerFixture } from "./signer-fixture.ts";
 
 const REFUSED = "rate-limited: too many requests from apps that are not connected to this signer";
 const APP_WAIT = 30_000;
@@ -155,11 +155,8 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
     const pushes: string[] = [];
     let account = "";
     /** The jobs of the new app, in the order in which it sent them. */
-    const jobs = () =>
-      published.mock.calls.map(([, event]) =>
-        createHash("sha256").update(account, "hex").update(event.id, "hex").digest("hex"),
-      );
-    const phone = await phoneOf(2, connectLast(jobs, pushes));
+    const jobs = () => published.mock.calls.map(([, event]) => jobOf(account, event.id));
+    const phone = await phoneOf(3, connectLast(jobs, pushes));
     ({ account } = phone.device);
     const user = await phone.app.getPublicKey();
     const bunker = await phone.pointer();

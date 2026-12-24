@@ -925,12 +925,10 @@ async fn a_sender_that_is_not_connected_gets_its_pushes_one_request_at_a_time() 
   // The connected app gets both at once, every other sender only its oldest.
   assert_eq!(take(0).await, [4, 5, 6, 9]);
   assert_eq!(take(1).await, [0; 0]);
-  // One that waits for the user still holds back the later ones of its own sender, and only those.
-  set(9, "awaiting_approval").await;
+  // When one ends or waits for the user, the next goes out, and the one after that still waits.
   set(6, "cancelled").await;
   assert_eq!(take(2).await, [3]);
-  // When it ends, the next goes out, and the one after that still waits.
-  set(9, "cancelled").await;
+  set(9, "awaiting_approval").await;
   assert_eq!(take(3).await, [8]);
   // An unanswered one is pushed again after 15 seconds and holds the next no longer than it lives.
   assert_eq!(take(18).await, [4, 5, 3, 8]);

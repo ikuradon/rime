@@ -318,7 +318,8 @@ impl Database {
     }
     let candidates = {
       // Pushes can overtake each other. A sender that is not connected gets them one request at a
-      // time, so a device never judges what an app sent right after its `connect` before that.
+      // time, so a device never judges what an app sent right after its `connect` before that. One
+      // that waits for the user has been judged and holds back nothing.
       let mut statement = self.main.prepare(concat!(
         "SELECT j.id, j.account_id, j.deadline, d.device_key, ",
         lane!(),
@@ -340,7 +341,7 @@ impl Database {
              SELECT 1 FROM jobs o
              WHERE o.signer_key = j.signer_key AND o.client_key = j.client_key AND o.rowid < j.rowid
                AND o.outbound_device IS NULL AND o.deadline > ?1
-               AND o.state IN ('queued', 'leased', 'awaiting_approval')
+               AND o.state IN ('queued', 'leased')
            ))
          ORDER BY coalesce(j.next_push_at, j.deadline), p.sent_at, j.id, d.device_key",
       ))?;
