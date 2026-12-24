@@ -335,36 +335,58 @@ async fn pruned_logouts_reset_the_generation_and_only_saved_successes_replay() {
 }
 
 #[tokio::test]
-async fn only_an_active_device_of_the_signers_account_gets_a_ticket() {
-  const TICKETS: &str = "/v1/connect-tickets";
+async fn a_device_gets_a_ticket_for_its_own_signer_only() {
   let f = Fixture::new().await;
-  let ask = async |device: &DeviceKey, body: &[u8]| {
+  let ask = async |device: &DeviceKey| {
     let now = f.files.clock.now();
-    signed_at(&f.app, device, "POST", TICKETS, body.to_vec(), now).await
+    signed_at(
+      &f.app,
+      device,
+      "POST",
+      "/v1/connect-tickets",
+      Vec::new(),
+      now,
+    )
+    .await
   };
-  let reply: serde_json::Value = ok(&ask(&f.device, b"").await);
-  let ticket = reply["ticket"].as_str().unwrap();
-  let end = u64::from_str_radix(&ticket[..16], 16).unwrap();
-  assert_eq!(end, f.files.clock.now() + 20 * 60);
-  failure(
-    &ask(&f.device, b"{}").await,
-    StatusCode::BAD_REQUEST,
-    ErrorCode::BadRequest,
+  let ticket = async |device: &DeviceKey| {
+    let reply: serde_json::Value = ok(&ask(device).await);
+    reply["ticket"].as_str().unwrap().to_owned()
+  };
+  let (second, _, _) = f.second_device().await;
+  let other = DeviceKey::generate(&mut OsRng);
+  create(&f.app, &other).await;
+  for purpose in [KeyPurpose::User, KeyPurpose::Signer] {
+    let (enrollment, key) = dkg(&f.app, &other, purpose).await;
+    activate(&f.app, &other, &enrollment, &key).await;
+  }
+
+  // The end, then a MAC over the signer and the end.
+  let own = ticket(&f.device).await;
+  let (end, mac) = own.split_at(16);
+  assert_eq!(
+    u64::from_str_radix(end, 16).unwrap(),
+    f.files.clock.now() + 20 * 60
   );
+  assert_eq!(ticket(&second).await, own);
+  let foreign = ticket(&other).await;
+  assert_eq!(&foreign[..16], end);
+  assert_ne!(&foreign[16..], mac);
+
+  let unknown = DeviceKey::generate(&mut OsRng);
   failure(
-    &ask(&DeviceKey::generate(&mut OsRng), b"").await,
+    &ask(&unknown).await,
     StatusCode::UNAUTHORIZED,
     ErrorCode::Unauthorized,
   );
-  let (removed, _, _) = f.second_device().await;
   f.main()
     .execute(
       "UPDATE devices SET state = 'revoked' WHERE device_key = ?1",
-      [key_id(&removed).to_bytes()],
+      [key_id(&second).to_bytes()],
     )
     .unwrap();
   failure(
-    &ask(&removed, b"").await,
+    &ask(&second).await,
     StatusCode::FORBIDDEN,
     ErrorCode::Forbidden,
   );

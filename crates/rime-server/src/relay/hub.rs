@@ -16,7 +16,7 @@ use url::Url;
 use crate::ports::{KnownClients, PublishOutcome, RelayRef, Watch, WatchId, WatchOutcome};
 
 use super::{
-  ConnectTickets, Relay, RelayConfig, RelayDestinationPolicy, RelayRequest, SignerKeys,
+  Relay, RelayConfig, RelayDestinationPolicy, RelayRequest, SignerKeys,
   destination::{normalize, normalize_url},
   external::{OPERATION_TIMEOUT, Peer, Pool, Readiness},
 };
@@ -134,7 +134,6 @@ impl RelayHub {
     destinations: RelayDestinationPolicy,
     requests: mpsc::Sender<RelayRequest>,
     known: Arc<dyn KnownClients>,
-    tickets: Arc<ConnectTickets>,
   ) -> anyhow::Result<Self> {
     config.validate()?;
     anyhow::ensure!(
@@ -143,8 +142,7 @@ impl RelayHub {
     );
     let runtime = Handle::try_current()?;
     let signers = Arc::new(SignerSnapshot::default());
-    let relay = Relay::with_hub(config, signers.clone(), requests, known, tickets);
-    let relay = Arc::new(relay);
+    let relay = Arc::new(Relay::with_hub(config, signers.clone(), requests, known));
     let pool = Pool::new(relay.clone(), destinations)?;
     Ok(Self {
       relay,

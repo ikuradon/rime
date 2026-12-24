@@ -56,7 +56,6 @@ pub async fn start(
     policy.clone(),
     incoming,
     store.known_clients(),
-    store.connect_tickets(),
   )?);
   let router = crate::health_routes().merge(hub.router());
   let relays = Arc::new(JobRelays::new(hub.clone(), policy));

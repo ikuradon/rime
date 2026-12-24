@@ -75,7 +75,7 @@ impl Fixture {
       false,
     );
     let connected = Arc::new(Connected::default());
-    let mut hub = RelayHub::new(config, policy, sender, connected.clone(), Arc::default()).unwrap();
+    let mut hub = RelayHub::new(config, policy, sender, connected.clone()).unwrap();
     let CertifiedKey { cert, signing_key } =
       generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let cert = cert.der().clone();
@@ -100,10 +100,6 @@ impl Fixture {
   }
 
   async fn built_in(&self) -> (WebSocketStream<TcpStream>, JoinHandle<()>) {
-    self.built_in_at("").await
-  }
-
-  async fn built_in_at(&self, query: &str) -> (WebSocketStream<TcpStream>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let service = self
@@ -112,7 +108,7 @@ impl Fixture {
       .into_make_service_with_connect_info::<SocketAddr>();
     let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let (client, _) = client_async(format!("ws://{addr}/relay{query}"), tcp)
+    let (client, _) = client_async(format!("ws://{addr}/relay"), tcp)
       .await
       .unwrap();
     (client, server)
@@ -574,85 +570,6 @@ async fn an_external_event_flood_leaves_other_signers_and_publish_replies_eligib
   assert!(fixture.requests.try_recv().is_err());
 }
 
-/// An app can keep the address of its bunker URI for years. Then the ticket in it is old, and the app
-/// must fare as with the plain address, whether it is connected or not.
-#[tokio::test]
-async fn an_old_or_broken_ticket_changes_nothing_and_a_valid_one_gives_only_a_new_app_its_own_places()
- {
-  let config = RelayConfig {
-    new_connections_per_source_per_second: 16,
-    signer_requests_per_second: 16,
-    ..RelayConfig::default()
-  };
-  let mut fixture = Fixture::with_config(64, config);
-  let tickets = &fixture.hub.relay.tickets;
-  tickets.set_key(&[7; 32]).unwrap();
-  let signer = Keys::generate().public_key();
-  let now = Timestamp::now().as_secs();
-  fixture.hub.watch(watch(signer, Vec::new(), now - 60));
-  let ticket = |signer: PublicKey, now| {
-    let ticket = tickets.issue(signer.as_bytes(), now).unwrap();
-    format!("?t={}", ticket.as_str())
-  };
-  let valid = ticket(signer, now);
-  let plain = String::new();
-  let without_effect = [
-    ticket(signer, now - 3600),
-    ticket(Keys::generate().public_key(), now),
-    format!("{valid}0"),
-    "?t=".to_owned(),
-  ];
-  let connected = Keys::generate();
-  fixture
-    .connected
-    .clients
-    .lock()
-    .unwrap()
-    .insert(connected.public_key());
-  let mut sockets = Vec::new();
-  for query in [&plain, &valid].into_iter().chain(&without_effect) {
-    sockets.push(fixture.built_in_at(query).await);
-  }
-  let mut submit = async |socket: usize, app: &Keys, content: &str| {
-    let content = format!("{socket}/{content}");
-    let request = event(app, signer, &content);
-    let (socket, _) = &mut sockets[socket];
-    send(socket, json!(["EVENT", &*request])).await;
-    let reply = recv(socket).await;
-    // As after a job is stored: the request leaves the queue.
-    let _ = fixture.requests.try_recv();
-    (reply[2] == true, reply[3].clone())
-  };
-
-  let (without, with, no_effect) = (0, 1, 2..6);
-  for socket in 0..no_effect.end {
-    for number in ["one", "two", "three"] {
-      let reply = submit(socket, &connected, number).await;
-      assert_eq!(reply, (true, json!("")), "address {socket}");
-    }
-  }
-  let app = Keys::generate();
-  for number in ["one", "two", "three"] {
-    assert!(submit(without, &app, number).await.0);
-  }
-  let refused = submit(without, &app, "four").await;
-  assert!(!refused.0);
-  for socket in no_effect {
-    assert_eq!(
-      submit(socket, &app, "four").await,
-      refused,
-      "address {socket}"
-    );
-  }
-  for number in ["one", "two", "three"] {
-    assert!(submit(with, &app, number).await.0);
-  }
-  assert_eq!(submit(with, &app, "four").await, refused);
-  for (_, server) in sockets {
-    server.abort();
-  }
-}
-
 #[tokio::test]
 async fn neither_strangers_nor_replays_on_an_external_relay_take_a_connected_apps_rate() {
   let mut fixture = Fixture::with_config(
@@ -1027,14 +944,7 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
     ..RelayConfig::default()
   };
   let policy = RelayDestinationPolicy::new((1..=130).map(|ip| format!("127.0.0.{ip}")), false);
-  let hub = RelayHub::new(
-    config,
-    policy,
-    sender,
-    Arc::new(Connected::default()),
-    Arc::default(),
-  )
-  .unwrap();
+  let hub = RelayHub::new(config, policy, sender, Arc::new(Connected::default())).unwrap();
   let b = Keys::generate().public_key();
   let c = Keys::generate().public_key();
   let urls: Vec<_> = (1..20)
@@ -1078,7 +988,6 @@ async fn external_socket_cap_applies_across_paths_and_queries_on_one_host() {
     policy,
     sender,
     Arc::new(Connected::default()),
-    Arc::default(),
   )
   .unwrap();
   let mut state = hub.lock();
@@ -1108,7 +1017,6 @@ async fn first_routes_stay_available_after_nine_or_more_accounts_request_their_f
     policy,
     sender,
     Arc::new(Connected::default()),
-    Arc::default(),
   )
   .unwrap();
   let mut state = hub.lock();

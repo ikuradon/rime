@@ -12,9 +12,8 @@ import { current } from "./ledger.ts";
 const minimumLife = 60;
 
 /**
- * The ticket for the relay address of a new URI (docs/relay.md). With it the server keeps places for the app that
- * strangers cannot take. It proves nothing else, and is not derived from the secret. `undefined` from a server that
- * does not know tickets yet: it needs none.
+ * The ticket for the relay address of a new URI (docs/relay.md). A later server lets a new app in by it. It proves
+ * nothing else, and is not derived from the secret. `undefined` from a server that does not know tickets yet.
  */
 async function connectTicket(api: ApiClient): Promise<string | undefined> {
   let reply: unknown;

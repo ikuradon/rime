@@ -287,39 +287,31 @@ impl Database {
 
   /// The secret of every MAC that this server alone makes and checks. Each use has its own label.
   pub(super) fn mac_secret(&self) -> Result<Zeroizing<Vec<u8>>> {
-    if let Some(secret) = self.saved_mac_secret()? {
-      return Ok(secret);
-    }
-    let secret = Zeroizing::new(random::<32>()?);
-    let envelope = self.keys.seal(mac_binding(&self.id), &*secret)?;
-    self.local.execute(
-      "INSERT INTO audit_cursor_keys VALUES (?1, ?2, ?3)",
-      params![self.id, CURSOR_PURPOSE, envelope],
-    )?;
-    Ok(Zeroizing::new(secret.to_vec()))
-  }
-
-  /// `None` as long as no MAC was made.
-  pub(super) fn saved_mac_secret(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let id = self.id;
+    let binding = Binding {
+      table: CURSOR_KEYS,
+      id: &id,
+      purpose: CURSOR_PURPOSE,
+    };
     let envelope: Option<Vec<u8>> = self
       .local
       .query_row(
         "SELECT envelope FROM audit_cursor_keys WHERE id = ?1 AND purpose = ?2",
-        params![self.id, CURSOR_PURPOSE],
+        params![id, CURSOR_PURPOSE],
         |row| row.get(0),
       )
       .optional()?;
-    envelope
-      .map(|envelope| self.keys.open(mac_binding(&self.id), &envelope))
-      .transpose()
-  }
-}
-
-fn mac_binding(id: &Id) -> Binding<'_> {
-  Binding {
-    table: CURSOR_KEYS,
-    id,
-    purpose: CURSOR_PURPOSE,
+    Ok(if let Some(envelope) = envelope {
+      self.keys.open(binding, &envelope)?
+    } else {
+      let secret = Zeroizing::new(random::<32>()?);
+      let envelope = self.keys.seal(binding, &*secret)?;
+      self.local.execute(
+        "INSERT INTO audit_cursor_keys VALUES (?1, ?2, ?3)",
+        params![id, CURSOR_PURPOSE, envelope],
+      )?;
+      Zeroizing::new(secret.to_vec())
+    })
   }
 }
 

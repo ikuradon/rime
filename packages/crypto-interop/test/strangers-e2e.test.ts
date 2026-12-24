@@ -2,7 +2,6 @@
 /*
  * Senders that are not connected to a signer share one small allowance, on the relay of the server and on an
  * outside relay. They cannot stop the connected apps, and ordinary connecting fits into the allowance.
- * A bunker URI carries a ticket in its relay address. It keeps places for its app that strangers cannot take.
  */
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -99,9 +98,7 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
       if (parsed === null) throw new Error("Unreadable bunker URI");
       return parsed;
     };
-    /** As a Rime page makes it that does not know tickets yet, or an app that shortens the address. */
-    const withoutTicket = async () => ({ ...(await pointer()), relays: [fixture.builtin] });
-    return { ...phone, pointer, withoutTicket };
+    return { ...phone, pointer };
   }
 
   test("a new app that sends its connect three times, and a second new app in the same minute", async () => {
@@ -131,7 +128,7 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
 
   test("an app that logged out comes back, and a flood on both relays does not touch it", async () => {
     const jobs = new Set<string>();
-    const { app, appKey, pointer, withoutTicket, page, signerKey } = await phoneOf(
+    const { app, appKey, pointer, page, signerKey } = await phoneOf(
       1,
       (job) => {
         jobs.add(job);
@@ -158,11 +155,11 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
       own += 1;
     }
     expect(new Set(refusals)).toEqual(new Set([`Error: ${REFUSED}`]));
-    // The connects of the app itself came with tickets and took none of these places.
-    expect(jobs.size - known - own).toBeLessThanOrEqual(allowed(began));
+    // The logout above and this app's connect came before the flood.
+    expect(jobs.size - known - own).toBeLessThanOrEqual(allowed(began) - 1);
 
-    // A new app without a ticket is refused in clear words, and connects when the user starts it from Rime.
-    const late = BunkerSigner.fromBunker(generateSecretKey(), await withoutTicket(), {
+    // A new app is refused in clear words, and connects when the user starts it from Rime.
+    const late = BunkerSigner.fromBunker(generateSecretKey(), await pointer(), {
       timeout: APP_WAIT,
     });
     cleanups.push(() => late.close());
@@ -194,25 +191,19 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
     expect(verifyEvent(await late.signEvent(note("late")))).toBe(true);
   }, 240_000);
 
-  test("a flood does not keep out the app that got the URI, and no log shows the ticket", async () => {
-    const { pointer, signerKey } = await phoneOf(2, () => {});
+  test("an app connects by the address with the ticket, and no log shows it", async () => {
+    const { pointer } = await phoneOf(2, () => {});
     const bunker = await pointer();
-    // The server knows its tickets again after a restart.
-    await fixture.server.restart();
-    const { refusals, stop } = startFlood(signerKey, [fixture.builtin, fixture.external]);
-    cleanups.push(stop);
-    await expect.poll(() => refusals.length, { timeout: 20_000 }).toBeGreaterThan(20);
-
+    const ticket = String(new URL(String(bunker.relays[0])).searchParams.get("t"));
+    expect(ticket).toMatch(/^[0-9a-f]{64}$/u);
     const app = BunkerSigner.fromBunker(generateSecretKey(), bunker, { timeout: APP_WAIT });
     cleanups.push(() => app.close());
     await app.connect();
-    expect(verifyEvent(await app.signEvent(note("invited by URI")))).toBe(true);
+    expect(verifyEvent(await app.signEvent(note("by the ticket's address")))).toBe(true);
 
-    const ticket = String(new URL(String(bunker.relays[0])).searchParams.get("t"));
-    expect(ticket).toMatch(/^[0-9a-f]{64}$/u);
     const log = fixture.server.log();
     expect(log).toContain("DEBUG");
     expect(log).not.toContain(ticket);
     expect(log).not.toContain("?t=");
-  }, 120_000);
+  }, 60_000);
 });
