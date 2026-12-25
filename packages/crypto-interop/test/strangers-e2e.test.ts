@@ -1,7 +1,8 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- phones, apps and strangers against one real server
 /*
- * Senders that are not connected to a signer share one small allowance, on the relay of the server and on an
- * outside relay. They cannot stop the connected apps, and ordinary connecting fits into the allowance.
+ * Senders that are not connected to a signer ring no phone, on the relay of the server or on an outside relay.
+ * Those with the ticket of a bunker URI do, and share one small allowance. They cannot stop the connected apps, and
+ * ordinary connecting fits into the allowance.
  */
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,6 +19,8 @@ import { connectPhone } from "./phone.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
 const REFUSED = "rate-limited: too many requests from apps that are not connected to this signer";
+const UNINVITED =
+  "restricted: this app is not connected to the signer; connect it again with a new link from Rime";
 const APP_WAIT = 30_000;
 /** All strangers of one signer: 4 requests at once, then one every 20 seconds. */
 const allowed = (since: number) => 4 + Math.floor((Date.now() - since) / 20_000);
@@ -144,7 +147,9 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
     expect(await returning.switchRelays()).toBe(true);
 
     const known = jobs.size;
-    const { refusals, stop } = startFlood(signerKey, [fixture.builtin, fixture.external]);
+    // The flood comes from somebody who got hold of a bunker URI.
+    const [invitation] = (await pointer()).relays;
+    const { refusals, stop } = startFlood(signerKey, [String(invitation), fixture.external]);
     cleanups.push(stop);
     await expect.poll(() => refusals.length, { timeout: 20_000 }).toBeGreaterThan(20);
 
@@ -190,6 +195,32 @@ describe.skipIf(!e2eEnabled)("senders that are not connected", () => {
       .toBe("connected");
     expect(verifyEvent(await late.signEvent(note("late")))).toBe(true);
   }, 240_000);
+
+  test("a flood without a ticket rings no phone and keeps no new app out", async () => {
+    const jobs = new Set<string>();
+    const { app, pointer, signerKey } = await phoneOf(
+      4,
+      (job) => {
+        jobs.add(job);
+      },
+      fixture.external,
+    );
+    expect(verifyEvent(await app.signEvent(note("first")))).toBe(true);
+    const before = jobs.size;
+    const { refusals, stop } = startFlood(signerKey, [fixture.builtin, fixture.external]);
+    cleanups.push(stop);
+    await expect.poll(() => refusals.length, { timeout: 20_000 }).toBeGreaterThan(40);
+    expect(new Set(refusals)).toEqual(new Set([`Error: ${UNINVITED}`]));
+    expect(jobs.size).toBe(before);
+
+    const invited = BunkerSigner.fromBunker(generateSecretKey(), await pointer(), {
+      timeout: APP_WAIT,
+    });
+    cleanups.push(() => invited.close());
+    await invited.connect();
+    expect(verifyEvent(await invited.signEvent(note("invited")))).toBe(true);
+    expect(jobs.size).toBe(before + 2);
+  }, 90_000);
 
   test("an app connects by the address with the ticket, and no log shows it", async () => {
     const { pointer } = await phoneOf(2, () => {});

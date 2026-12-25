@@ -412,6 +412,11 @@ export async function launchSignerFixture(
       wasm,
       push,
       builtin,
+      /** The address of the relay in a bunker URI of this device's signer: a new app may ring by it for 20 minutes. */
+      async invitation(device: ApiClient): Promise<string> {
+        const reply = await device.request<{ ticket: string }>("POST", "/v1/connect-tickets");
+        return `${builtin}?t=${reply.ticket}`;
+      },
       external: external.url,
       externalRelay: external,
       outbound,

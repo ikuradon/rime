@@ -721,11 +721,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return client;
   }
 
-  async function sendNip46(
-    key: Uint8Array,
-    message: object,
-    relay = fixture.builtin,
-  ): Promise<void> {
+  async function sendNip46(key: Uint8Array, message: object, relay = invitation): Promise<void> {
     const content = nip44.encrypt(
       JSON.stringify(message),
       nip44.utils.getConversationKey(key, signerKey),
@@ -786,12 +782,16 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     return owner(fixture.server, accounts - 1);
   }
 
+  /** Where a new app of this account finds the relay. */
+  let invitation = "";
+
   /** The account that the cases use from here on, with its first device. */
   async function startAccount(): Promise<void> {
     accountStart = posts.length;
     d1 = await newOwner();
     accountId = d1.account;
     ({ user_key: userKey, signer_key: signerKey } = await devices(fixture.server.signed(d1.key)));
+    invitation = await fixture.invitation(fixture.server.signed(d1.key));
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
     const ref = await observeCurrentDevice(d1.db, fixture.server.publicOrigin, {
       key: d1.key.publicKey,
@@ -1579,7 +1579,11 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     const first = await bunker(key, uri);
     const second = BunkerSigner.fromBunker(
       key,
-      { ...required(await parseBunkerInput(uri)), pubkey: otherB },
+      {
+        ...required(await parseBunkerInput(uri)),
+        pubkey: otherB,
+        relays: [await fixture.invitation(otherApi)],
+      },
       { pool, timeout: 8000 },
     );
     try {
@@ -2030,7 +2034,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         "rust connect for raw requests",
         "request",
         [
-          fixture.builtin,
+          invitation,
           userKey,
           signerKey,
           opId(),

@@ -978,6 +978,7 @@ test.skipIf(!e2eEnabled)(
       await delay(1100);
       const target = new URL(await signer.createBunkerUri({ signKinds: [], crypto: [] }));
       const secret = target.searchParams.get("secret");
+      const relay = String(target.searchParams.get("relay"));
       assert(secret !== null, "bunker setup returned its one-use code");
       const caller = generateSecretKey();
       const pool = new SimplePool({ enablePing: false });
@@ -998,7 +999,7 @@ test.skipIf(!e2eEnabled)(
             },
             caller,
           );
-          await Promise.any(pool.publish([fixture.builtin], event));
+          await Promise.any(pool.publish([relay], event));
           // The inbound job ID is the hash of the account and the Relay event.
           const id = createHash("sha256")
             .update(accountId + event.id, "hex")

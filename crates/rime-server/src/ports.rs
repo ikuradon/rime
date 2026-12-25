@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use nostr::prelude::{Event, PublicKey};
-use rime_api::{Hex32, PushMessage, WebPushSubscription};
+use rime_api::{ClientState, Hex32, PushMessage, WebPushSubscription};
 use tokio::sync::{mpsc, oneshot};
 
 pub use crate::relay::{RelayRequest, SignerKeys};
@@ -56,18 +56,24 @@ pub fn inbox(capacity: usize) -> (InboxSender, Inbox) {
   mpsc::channel(capacity)
 }
 
-/// Which clients have an established session with a B key: the NIP-46
-/// side's knowledge, for the relay's reserved intake for known clients
-/// (Issue #6). Like [`SignerKeys`], lookups run synchronously on the relay's
-/// tasks, so serve them from an in-memory snapshot that the NIP-46 side
-/// refreshes when sessions start or end. Sessions start and end only on
-/// the device's word (the server cannot read `connect`): an approved
-/// `connect` answer carrying `SessionUpdate::begin`, or `POST /v1/sessions`
+/// Which clients have, or ended, a session with a B key: the NIP-46 side's
+/// knowledge. The relay goes by it when it decides whom it lets in, and for
+/// its reserved intake for known clients (Issue #6). Like [`SignerKeys`],
+/// lookups run synchronously on the relay's tasks, so serve them from an
+/// in-memory snapshot that the NIP-46 side refreshes when sessions start or
+/// end. Sessions start and end only on the device's word (the server cannot
+/// read `connect`): an approved `connect` answer carrying `SessionUpdate::begin`, or `POST /v1/sessions`
 /// and `/v1/sessions/end` (`docs/architecture.md` 4.4.7). The snapshot is
 /// updated after those commit and rebuilt from the stored rows at startup.
 pub trait KnownClients: Send + Sync {
+  /// What the server has on record about the session of `client` with `signer`. The record of a client
+  /// that logged out goes after 30 days.
+  fn state(&self, signer: &PublicKey, client: &PublicKey) -> Option<ClientState>;
+
   /// Whether `client` has an established session with `signer`.
-  fn is_known(&self, signer: &PublicKey, client: &PublicKey) -> bool;
+  fn is_known(&self, signer: &PublicKey, client: &PublicKey) -> bool {
+    self.state(signer, client) == Some(ClientState::Known)
+  }
 }
 
 /// One watch on a B key: a set of relays held for one purpose (a client

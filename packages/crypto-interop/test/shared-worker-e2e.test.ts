@@ -292,6 +292,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     await delay(1100);
     const secret = generateSecretKey();
     const who = getPublicKey(secret);
+    const invitation = await fixture.invitation(server.signed(d1.key));
     const inbound = async (id: string, method: string, params: string[], sender = secret) => {
       const seen = new Set(arrivals.keys());
       const content = nip44.encrypt(
@@ -300,7 +301,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       );
       await Promise.any(
         pool.publish(
-          [fixture.builtin],
+          [invitation],
           finalizeEvent(
             {
               kind: 24133,
@@ -865,7 +866,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       }
 
       const rustUri = new URL(`bunker://${signerKey}`);
-      rustUri.searchParams.append("relay", fixture.builtin);
+      rustUri.searchParams.append("relay", invitation);
       rustUri.searchParams.set("secret", await issueSecret());
       const rust = rustClient("reconnect", rustUri.href, userKey, fixture.caFile);
       try {
@@ -1202,6 +1203,7 @@ async function productionShared(
     await delay(1100);
     const client = generateSecretKey();
     const conversation = nip44.utils.getConversationKey(client, signerKey);
+    const invitation = await fixture.invitation(api);
     const request = async (
       id: string,
       method: string,
@@ -1215,7 +1217,7 @@ async function productionShared(
       );
       await Promise.any(
         pool.publish(
-          [fixture.builtin],
+          [invitation],
           finalizeEvent(
             { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
             key,
@@ -1531,6 +1533,7 @@ test.skipIf(!e2eEnabled)(
       );
       await delay(1100);
       const app = generateSecretKey();
+      const invitation = await fixture.invitation(api);
       const request = async (id: string, method: string, params: string[]) => {
         const before = deliveries.length;
         const content = nip44.encrypt(
@@ -1538,7 +1541,7 @@ test.skipIf(!e2eEnabled)(
           nip44.utils.getConversationKey(app, signerKey),
         );
         const event = { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content };
-        await Promise.any(pool.publish([fixture.builtin], finalizeEvent(event, app)));
+        await Promise.any(pool.publish([invitation], finalizeEvent(event, app)));
         await expect.poll(() => deliveries.length, { timeout: 8000 }).toBe(before + 2);
         const [job] = await Promise.all(deliveries.slice(before));
         if (job === undefined) throw new Error("No delivery");
@@ -1611,6 +1614,7 @@ test.skipIf(!e2eEnabled)(
         arrivals.push(push.job_id);
       });
       await delay(1100);
+      const invitation = await fixture.invitation(api);
       const request = async (app: Uint8Array, id: string, method: string, params: string[]) => {
         const before = arrivals.length;
         const content = nip44.encrypt(
@@ -1618,7 +1622,7 @@ test.skipIf(!e2eEnabled)(
           nip44.utils.getConversationKey(app, signerKey),
         );
         const event = { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content };
-        await Promise.any(pool.publish([fixture.builtin], finalizeEvent(event, app)));
+        await Promise.any(pool.publish([invitation], finalizeEvent(event, app)));
         await expect.poll(() => arrivals.length, { timeout: 20_000 }).toBe(before + 1);
         return must(arrivals.at(-1));
       };

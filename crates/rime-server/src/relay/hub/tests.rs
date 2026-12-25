@@ -1,5 +1,5 @@
 use std::{
-  collections::BTreeSet,
+  collections::{BTreeMap, BTreeSet},
   future::Future,
   net::SocketAddr,
   sync::{
@@ -12,6 +12,7 @@ use std::{
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Tag, Timestamp};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rime_api::ClientState;
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::{
@@ -26,17 +27,25 @@ use tokio_tungstenite::{WebSocketStream, accept_async, client_async, tungstenite
 use crate::ports::{RelayHub as _, inbox};
 
 use super::*;
-use crate::relay::RelayPolicy;
+use crate::relay::{RelayPolicy, ticket::TICKET_SECONDS};
 
 #[derive(Default)]
 struct Connected {
   everyone: AtomicBool,
   clients: Mutex<BTreeSet<PublicKey>>,
+  /// The records of all others. Without it they count as logged out, so that they are let in.
+  others: Mutex<Option<BTreeMap<PublicKey, ClientState>>>,
 }
 
 impl KnownClients for Connected {
-  fn is_known(&self, _: &PublicKey, client: &PublicKey) -> bool {
-    self.everyone.load(Ordering::Relaxed) || self.clients.lock().unwrap().contains(client)
+  fn state(&self, _: &PublicKey, client: &PublicKey) -> Option<ClientState> {
+    if self.everyone.load(Ordering::Relaxed) || self.clients.lock().unwrap().contains(client) {
+      return Some(ClientState::Known);
+    }
+    match &*self.others.lock().unwrap() {
+      Some(records) => records.get(client).copied(),
+      None => Some(ClientState::LoggedOut),
+    }
   }
 }
 
@@ -75,7 +84,7 @@ impl Fixture {
       false,
     );
     let connected = Arc::new(Connected::default());
-    let mut hub = RelayHub::new(config, policy, sender, connected.clone()).unwrap();
+    let mut hub = RelayHub::new(config, policy, sender, connected.clone(), Arc::default()).unwrap();
     let CertifiedKey { cert, signing_key } =
       generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let cert = cert.der().clone();
@@ -100,6 +109,10 @@ impl Fixture {
   }
 
   async fn built_in(&self) -> (WebSocketStream<TcpStream>, JoinHandle<()>) {
+    self.built_in_at("").await
+  }
+
+  async fn built_in_at(&self, query: &str) -> (WebSocketStream<TcpStream>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let service = self
@@ -108,7 +121,7 @@ impl Fixture {
       .into_make_service_with_connect_info::<SocketAddr>();
     let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let (client, _) = client_async(format!("ws://{addr}/relay"), tcp)
+    let (client, _) = client_async(format!("ws://{addr}/relay{query}"), tcp)
       .await
       .unwrap();
     (client, server)
@@ -570,6 +583,177 @@ async fn an_external_event_flood_leaves_other_signers_and_publish_replies_eligib
   assert!(fixture.requests.try_recv().is_err());
 }
 
+/// The apps of one signer, and the addresses they can have.
+struct Door {
+  fixture: Fixture,
+  signer: PublicKey,
+  connected: Keys,
+  logged_out: Keys,
+  blocked: Keys,
+  valid: String,
+  /// The plain address, and those with a ticket that is old, for another signer, changed or broken.
+  others: Vec<String>,
+}
+
+impl Door {
+  fn new(at_once: u32) -> Self {
+    let config = RelayConfig {
+      new_connections_per_source_per_second: 32,
+      signer_requests_per_second: 64,
+      signer_requests_unconnected_at_once: at_once,
+      ..RelayConfig::default()
+    };
+    let fixture = Fixture::with_config(64, config);
+    let tickets = &fixture.hub.relay.tickets;
+    tickets.set_key(&[7; 32]).unwrap();
+    let signer = Keys::generate().public_key();
+    let now = Timestamp::now().as_secs();
+    let ticket = |signer: PublicKey, now| {
+      let ticket = tickets.issue(signer.as_bytes(), now).unwrap();
+      format!("?t={}", ticket.as_str())
+    };
+    let valid = ticket(signer, now);
+    let others = vec![
+      String::new(),
+      ticket(signer, now - TICKET_SECONDS),
+      ticket(Keys::generate().public_key(), now),
+      // Its end is much later than the server ever wrote.
+      valid.replacen("?t=00", "?t=0f", 1),
+      format!("{valid}0"),
+      "?t=".to_owned(),
+    ];
+    let [connected, logged_out, blocked] = std::array::from_fn(|_| Keys::generate());
+    let state = &fixture.connected;
+    state.clients.lock().unwrap().insert(connected.public_key());
+    *state.others.lock().unwrap() = Some(BTreeMap::from([
+      (logged_out.public_key(), ClientState::LoggedOut),
+      (blocked.public_key(), ClientState::Blocked),
+    ]));
+    Self {
+      fixture,
+      signer,
+      connected,
+      logged_out,
+      blocked,
+      valid,
+      others,
+    }
+  }
+
+  /// The answer of the relay. Checks that only an accepted request goes on to the devices.
+  async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
+    &mut self,
+    socket: &mut WebSocketStream<S>,
+    app: &Keys,
+    content: &str,
+  ) -> Result<(), String> {
+    let request = event(app, self.signer, content);
+    send(socket, json!(["EVENT", &*request])).await;
+    let reply = recv(socket).await;
+    let passed = self
+      .fixture
+      .requests
+      .try_recv()
+      .map(|passed| passed.event.id);
+    if reply[2] == true {
+      assert_eq!(passed.unwrap(), request.id);
+      return Ok(());
+    }
+    assert!(passed.is_err());
+    Err(reply[3].as_str().unwrap().to_owned())
+  }
+}
+
+const REFUSED: &str =
+  "restricted: this app is not connected to the signer; connect it again with a new link from Rime";
+const TOO_MANY: &str =
+  "rate-limited: too many requests from apps that are not connected to this signer";
+
+/// An app can keep the address of its bunker URI for years. Then the ticket in it is old, and the app
+/// must fare as with the plain address.
+#[tokio::test]
+async fn only_a_valid_ticket_lets_a_stranger_ring_and_it_changes_nothing_for_anybody_else() {
+  let mut door = Door::new(1_000);
+  door.fixture.hub.watch(watch(
+    door.signer,
+    Vec::new(),
+    Timestamp::now().as_secs() - 60,
+  ));
+  let apps = [&door.connected, &door.logged_out, &door.blocked].map(Clone::clone);
+  let refused = Err(REFUSED.to_owned());
+  let addresses = [vec![door.valid.clone()], door.others.clone()].concat();
+  for (index, address) in addresses.iter().enumerate() {
+    let (mut socket, server) = door.fixture.built_in_at(address).await;
+    let [connected, logged_out, blocked] = &apps;
+    for app in [connected, logged_out] {
+      let reply = door.ask(&mut socket, app, &index.to_string()).await;
+      assert_eq!(reply, Ok(()), "address {index}");
+    }
+    let reply = door.ask(&mut socket, blocked, &index.to_string()).await;
+    assert_eq!(reply, refused, "address {index}");
+    let stranger = door.ask(&mut socket, &Keys::generate(), "new").await;
+    let expected = if index == 0 { Ok(()) } else { refused.clone() };
+    assert_eq!(stranger, expected, "address {index}");
+    server.abort();
+  }
+}
+
+#[tokio::test]
+async fn ticket_holders_and_logged_out_apps_share_one_allowance_that_strangers_cannot_use_up() {
+  let mut door = Door::new(4);
+  door.fixture.hub.watch(watch(
+    door.signer,
+    Vec::new(),
+    Timestamp::now().as_secs() - 60,
+  ));
+  let (mut plain, first) = door.fixture.built_in().await;
+  let valid = door.valid.clone();
+  let (mut invited, second) = door.fixture.built_in_at(&valid).await;
+  for number in 0..8 {
+    let reply = door
+      .ask(&mut plain, &Keys::generate(), &number.to_string())
+      .await;
+    assert_eq!(reply, Err(REFUSED.to_owned()));
+  }
+  let app = Keys::generate();
+  let logged_out = door.logged_out.clone();
+  for number in ["one", "two", "three"] {
+    assert_eq!(door.ask(&mut invited, &app, number).await, Ok(()));
+  }
+  assert_eq!(door.ask(&mut plain, &logged_out, "one").await, Ok(()));
+  let used_up = Err(TOO_MANY.to_owned());
+  assert_eq!(door.ask(&mut plain, &logged_out, "two").await, used_up);
+  assert_eq!(
+    door.ask(&mut invited, &Keys::generate(), "one").await,
+    used_up
+  );
+  let connected = door.connected.clone();
+  assert_eq!(door.ask(&mut plain, &connected, "one").await, Ok(()));
+  first.abort();
+  second.abort();
+}
+
+/// Nobody can show a ticket on an outside relay.
+#[tokio::test]
+async fn from_an_outside_relay_only_apps_with_a_record_are_heard() {
+  let mut door = Door::new(1_000);
+  let (url, socket) = door.fixture.external();
+  door.fixture.hub.watch(watch(door.signer, vec![url], 0));
+  let mut remote = deadline(socket).await.unwrap();
+  let req = recv(&mut remote).await;
+  send(&mut remote, json!(["EOSE", req[1]])).await;
+  let request = |app: &Keys| event(app, door.signer, "outside");
+  let heard = [request(&door.logged_out), request(&door.connected)];
+  let refused = [request(&Keys::generate()), request(&door.blocked)];
+  for request in refused.iter().chain(&heard) {
+    send(&mut remote, json!(["EVENT", req[1], &**request])).await;
+  }
+  for expected in &heard {
+    let passed = deadline(door.fixture.requests.recv()).await.unwrap();
+    assert_eq!(passed.event.id, expected.id);
+  }
+}
+
 #[tokio::test]
 async fn neither_strangers_nor_replays_on_an_external_relay_take_a_connected_apps_rate() {
   let mut fixture = Fixture::with_config(
@@ -944,7 +1128,14 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
     ..RelayConfig::default()
   };
   let policy = RelayDestinationPolicy::new((1..=130).map(|ip| format!("127.0.0.{ip}")), false);
-  let hub = RelayHub::new(config, policy, sender, Arc::new(Connected::default())).unwrap();
+  let hub = RelayHub::new(
+    config,
+    policy,
+    sender,
+    Arc::new(Connected::default()),
+    Arc::default(),
+  )
+  .unwrap();
   let b = Keys::generate().public_key();
   let c = Keys::generate().public_key();
   let urls: Vec<_> = (1..20)
@@ -988,6 +1179,7 @@ async fn external_socket_cap_applies_across_paths_and_queries_on_one_host() {
     policy,
     sender,
     Arc::new(Connected::default()),
+    Arc::default(),
   )
   .unwrap();
   let mut state = hub.lock();
@@ -1017,6 +1209,7 @@ async fn first_routes_stay_available_after_nine_or_more_accounts_request_their_f
     policy,
     sender,
     Arc::new(Connected::default()),
+    Arc::default(),
   )
   .unwrap();
   let mut state = hub.lock();
