@@ -18,7 +18,7 @@ export type ClientStatusId =
   | "blocked"
   | "logging_out"
   | "logged_out"
-  | "syncing"
+  | "unlinked"
   | "reauthorize"
   | "none";
 
@@ -51,10 +51,11 @@ const STATUSES: Readonly<Record<ClientStatusId, Omit<ClientStatus, "id">>> = {
     ended: true,
   },
   connected: { label: "接続中", tone: "ok", detail: "", ended: false },
-  syncing: {
-    label: "同期中",
-    tone: "plain",
-    detail: "サーバの記録がそろうまで、少しお待ちください。",
+  unlinked: {
+    label: "つなぎ直しが必要",
+    tone: "warn",
+    detail:
+      "サーバにこの接続の記録がなく、このアプリからの依頼は届きません。使うには、アプリ側でつなぎ直してください。",
     ended: false,
   },
   reauthorize: {
@@ -72,7 +73,7 @@ function statusId(row: ClientRow, ending: boolean): ClientStatusId {
   if (row.blocked) return "blocked";
   if (ending || row.logoutPending) return "logging_out";
   if (row.session?.state === "logged_out") return "logged_out";
-  if (row.connected) return row.session?.state === "known" ? "connected" : "syncing";
+  if (row.connected) return row.session?.state === "known" ? "connected" : "unlinked";
   return row.session?.state === "known" ? "reauthorize" : "none";
 }
 

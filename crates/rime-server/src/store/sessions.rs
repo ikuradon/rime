@@ -150,11 +150,8 @@ impl Store {
       .job_work(clock, move |db, now| {
         let (_, signer) = db.session_authority(key, now)?;
         let signer = signer.ok_or(JobError::Forbidden)?;
-        Ok(crate::relay::ticket::issue(
-          &db.mac_secret()?,
-          &signer,
-          now,
-        )?)
+        db.tickets.set_key(&db.mac_secret()?)?;
+        db.tickets.issue(&signer, now).ok_or(JobError::Unavailable)
       })
       .await
   }
@@ -254,6 +251,17 @@ impl Database {
     tx.commit()?;
     self.known.apply(&record);
     Ok(record)
+  }
+
+  /// Tickets made before a restart stay valid. Without the key the server still works: an app with
+  /// such a ticket then counts as one without.
+  pub(super) fn load_ticket_key(&self) {
+    let loaded = self
+      .saved_mac_secret()
+      .and_then(|secret| secret.map_or(Ok(()), |secret| self.tickets.set_key(&secret)));
+    if loaded.is_err() {
+      tracing::warn!("could not load the key of the connect tickets");
+    }
   }
 
   pub(super) fn load_session_snapshot(&self) -> anyhow::Result<()> {

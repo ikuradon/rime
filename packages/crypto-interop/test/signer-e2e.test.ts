@@ -300,7 +300,7 @@ test.skipIf(!e2eEnabled)(
         return processed;
       });
       await delay(1100);
-      await sendNip46(pool, fixture.builtin, generateSecretKey(), signerKey, {
+      await sendNip46(pool, await fixture.invitation(api), generateSecretKey(), signerKey, {
         id: "production-legacy-connect",
         method: "connect",
         params: [signerKey, issued.secret],
@@ -371,6 +371,8 @@ class ReadyPool extends SimplePool {
 
 describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () => {
   let fixture: Awaited<ReturnType<typeof launchSignerFixture>>;
+  /** Where a new app finds the relay. */
+  let invitation: string;
   let d1: Awaited<ReturnType<typeof owner>>;
   let d2: Awaited<ReturnType<typeof pair>>;
   let primary: Signer;
@@ -423,6 +425,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     signerKey = signer_key;
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
     ({ signer: primary } = await addDevice(d1, 1));
+    invitation = await fixture.invitation(fixture.server.signed(d1.key));
     // The real server refreshes its local signer watch on its one-second tick.
     await delay(1100);
   }, 30_000);
@@ -457,7 +460,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     request: object,
     existing = new Set(arrivals.map((message) => message.job_id)),
   ): Promise<JobPush> {
-    await sendNip46(pool, fixture.builtin, key, signerKey, request);
+    await sendNip46(pool, invitation, key, signerKey, request);
     const nextJob = () => arrivals.find((message) => !existing.has(message.job_id));
     await expect.poll(nextJob, { timeout: 6_000 }).toBeDefined();
     return required(nextJob());
@@ -551,7 +554,11 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       const disconnect = await push.subscribe(api, pushTo(signer));
       const second = BunkerSigner.fromBunker(
         key,
-        { ...(await bunkerPointer(uri)), pubkey: otherB },
+        {
+          ...(await bunkerPointer(uri)),
+          pubkey: otherB,
+          relays: [await fixture.invitation(api)],
+        },
         { pool, timeout: 8000 },
       );
       try {

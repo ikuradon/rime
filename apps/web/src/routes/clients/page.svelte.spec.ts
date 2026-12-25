@@ -809,11 +809,14 @@ test("each state is named in words, and ended connections are kept apart", async
   expect(label(1)).toBe("接続中");
   expect(label(2)).toBe("ブロック中");
   expect(label(3)).toBe("ログアウト済み");
-  expect(label(4)).toBe("同期中");
+  expect(label(4)).toBe("つなぎ直しが必要");
   expect(label(5)).toBe("再承認が必要");
   expect(label(6)).toBe("ログアウト中");
   expect(clientCard(key(2)).getByText(/新しい依頼も届きません/u)).toBeTruthy();
   expect(clientCard(key(3)).getByText(/アプリ側でつなぎ直してください/u)).toBeTruthy();
+  expect(
+    clientCard(key(4)).getByText(/依頼は届きません。.*アプリ側でつなぎ直してください/u),
+  ).toBeTruthy();
   // ログアウト済みは「終了した接続」に分け、署名の操作を出さない。
   const endedList = screen.getByRole("list", { name: "終了した接続の一覧" });
   expect(within(endedList).getAllByRole("listitem")).toHaveLength(1);

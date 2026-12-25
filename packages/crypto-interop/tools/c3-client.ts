@@ -106,11 +106,13 @@ function withoutTicket(relay: string): string {
 // oxlint-disable-next-line eslint/max-lines-per-function -- The request and response subscription share a NIP-44 session.
 export async function c3Client(uri: string, relayUrl: string) {
   const pointer = await parseBunkerInput(uri);
+  // The app keeps the address as the URI has it: without the ticket the relay refuses a new app.
+  const address = pointer?.relays.find((relay) => withoutTicket(relay) === relayUrl);
   if (
     pointer === null ||
     pointer.secret === null ||
     pointer.secret === "" ||
-    !pointer.relays.some((relay) => withoutTicket(relay) === relayUrl)
+    address === undefined
   ) {
     throw new Error("The product did not issue a bunker invite for the local Relay");
   }
@@ -119,7 +121,7 @@ export async function c3Client(uri: string, relayUrl: string) {
   const key = getPublicKey(secret);
   const conversation = nip44.utils.getConversationKey(secret, signer);
   const replies = new Map<string, Map<string, string>>();
-  let transport = await subscribeReplies(relayUrl, signer, key, conversation, replies);
+  let transport = await subscribeReplies(address, signer, key, conversation, replies);
 
   async function send(method: string, params: string[], id: string = randomUUID()) {
     const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
@@ -143,7 +145,7 @@ export async function c3Client(uri: string, relayUrl: string) {
     ready: transport.ready,
     async reconnect() {
       transport.close();
-      transport = await subscribeReplies(relayUrl, signer, key, conversation, replies);
+      transport = await subscribeReplies(address, signer, key, conversation, replies);
       await transport.ready;
     },
     /** `perms`: what the app asks for; null leaves it out. `from`: a URI other than the first one. */

@@ -27,6 +27,17 @@ impl PushSender for HeldPush {
   }
 }
 
+/// Lets the app ring, which is not connected. The relay goes by the time of the machine.
+async fn ticket(f: &Fixture) -> String {
+  let clock = &f.files.clock;
+  let (still, now) = (clock.now(), Timestamp::now().as_secs());
+  clock.set(now);
+  let path = "/v1/connect-tickets";
+  let reply: Value = ok(&signed_at(&f.app, &f.device, "POST", path, Vec::new(), now).await);
+  clock.set(still);
+  reply["ticket"].as_str().unwrap().to_owned()
+}
+
 struct Client {
   socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
   keys: Keys,
@@ -46,7 +57,8 @@ impl Client {
       .await
       .unwrap();
     });
-    let (socket, _) = connect_async(format!("ws://{address}/relay"))
+    let ticket = ticket(f).await;
+    let (socket, _) = connect_async(format!("ws://{address}/relay?t={ticket}"))
       .await
       .unwrap();
     let mut client = Self {

@@ -13,6 +13,10 @@ pub(crate) struct SessionSnapshot(RwLock<HashMap<(Id, Id), (u64, ClientState)>>)
 
 impl SessionSnapshot {
   pub(crate) fn apply(&self, session: &ClientSession) {
+    // The answer about a client without a row: there was no session to end.
+    if session.generation == 0 {
+      return;
+    }
     let mut rows = self.0.write().unwrap_or_else(PoisonError::into_inner);
     let key = (session.signer_key.to_bytes(), session.client_key.to_bytes());
     let current = rows.entry(key).or_insert((0, ClientState::LoggedOut));
@@ -31,12 +35,12 @@ impl SessionSnapshot {
 }
 
 impl KnownClients for SessionSnapshot {
-  fn is_known(&self, signer: &PublicKey, client: &PublicKey) -> bool {
+  fn state(&self, signer: &PublicKey, client: &PublicKey) -> Option<ClientState> {
     self
       .0
       .read()
       .unwrap_or_else(PoisonError::into_inner)
       .get(&(*signer.as_bytes(), *client.as_bytes()))
-      .is_some_and(|(_, state)| *state == ClientState::Known)
+      .map(|(_, state)| *state)
   }
 }

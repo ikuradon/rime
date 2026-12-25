@@ -98,11 +98,11 @@
     <span class={`badge ${status.tone}`} data-testid="sheet-status">
       {#if status.id === "blocked"}<Icon name="x" size="s" />
       {:else if status.id === "connected"}<Icon name="check" size="s" />
-      {:else if status.id === "reauthorize"}<Icon name="warn" size="s" />
-      {:else if status.id === "syncing" || status.id === "logging_out"}<Icon
-          name="refresh"
+      {:else if status.id === "unlinked" || status.id === "reauthorize"}<Icon
+          name="warn"
           size="s"
         />
+      {:else if status.id === "logging_out"}<Icon name="refresh" size="s" />
       {/if}
       {status.label}
     </span>

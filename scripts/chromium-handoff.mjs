@@ -391,6 +391,8 @@ try {
     if (scenario === "restore") await page.send("Page.setWebLifecycleState", { state: "frozen" });
   }
   await browserCDP.send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
+  // Without the ticket of the URI the relay refuses an app that is not connected yet.
+  const { search: ticket } = new URL(new URL(bunker).searchParams.get("relay"));
   const probe = launch(
     process.execPath,
     [
@@ -399,7 +401,7 @@ try {
       "--state",
       join(run, "client.json"),
       "--relay",
-      relay,
+      relay + ticket,
     ],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
