@@ -164,9 +164,14 @@ fn watch(signer_key: PublicKey, external_relays: Vec<String>, since: u64) -> Wat
 }
 
 fn event(author: &Keys, recipient: PublicKey, content: &str) -> Arc<Event> {
+  event_of(author, recipient, content, Timestamp::now().as_secs())
+}
+
+fn event_of(author: &Keys, recipient: PublicKey, content: &str, created_at: u64) -> Arc<Event> {
   Arc::new(
     EventBuilder::new(Kind::NostrConnect, content)
       .tag(Tag::public_key(recipient))
+      .custom_created_at(Timestamp::from_secs(created_at))
       .finalize(author)
       .unwrap(),
   )
@@ -648,6 +653,15 @@ impl Door {
     content: &str,
   ) -> Result<(), String> {
     let request = event(app, self.signer, content);
+    self.show(socket, request).await
+  }
+
+  /// Like `ask`, for a request that is already signed.
+  async fn show<S: AsyncRead + AsyncWrite + Unpin>(
+    &mut self,
+    socket: &mut WebSocketStream<S>,
+    request: Arc<Event>,
+  ) -> Result<(), String> {
     send(socket, json!(["EVENT", &*request])).await;
     let reply = recv(socket).await;
     let passed = self
@@ -696,6 +710,24 @@ async fn only_a_valid_ticket_lets_a_stranger_ring_and_it_changes_nothing_for_any
     assert_eq!(stranger, expected, "address {index}");
     server.abort();
   }
+}
+
+/// Whoever has seen a signed request can send it again later. The answer must not tell how the app stands.
+#[tokio::test]
+async fn an_old_request_gets_the_same_answer_whatever_the_server_has_on_record_about_the_app() {
+  let mut door = Door::new(4);
+  door.fixture.hub.watch(watch(door.signer, Vec::new(), 0));
+  let old = Timestamp::now().as_secs() - 3_600;
+  let (mut socket, server) = door.fixture.built_in().await;
+  let apps = [&door.connected, &door.logged_out, &door.blocked].map(Clone::clone);
+  let mut answers = BTreeSet::new();
+  for app in apps.iter().chain([&Keys::generate()]) {
+    let request = event_of(app, door.signer, "seen before", old);
+    answers.insert(door.show(&mut socket, request).await.unwrap_err());
+  }
+  let expected = "invalid: signer request timestamp outside the allowed window";
+  assert_eq!(answers, BTreeSet::from([expected.to_owned()]));
+  server.abort();
 }
 
 #[tokio::test]

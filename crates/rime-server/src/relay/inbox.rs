@@ -270,9 +270,6 @@ impl Inbox {
       Some(None) => ticketed,
       Some(Some(ClientState::Known | ClientState::LoggedOut)) | None => true,
     };
-    if !rings {
-      return Err(REFUSED);
-    }
     let source = match &relay {
       RelayRef::External(url) if !known => Source::External {
         url: Arc::from(url.as_str()),
@@ -287,7 +284,11 @@ impl Inbox {
       .get_key_value(&origin)
       .map_or(origin, |(active, _)| active.clone());
     let instant = Instant::now();
+    // First, so that whoever sends somebody else's old request again gets the same answer about every app.
     let expiration = state.check_new(config, event, instant)?;
+    if !rings {
+      return Err(REFUSED);
+    }
     let connection = (signer, event.pubkey);
     let at_once = config.signer_requests_unconnected_at_once;
     let (all, one) = (
