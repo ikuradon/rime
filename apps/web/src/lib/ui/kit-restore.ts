@@ -1,8 +1,10 @@
 /** Goes on with the kit attempt of this tab after a reload (t549). */
+import { devices } from "../account/index.ts";
 import { isRecord } from "../api/error.ts";
 import { listOps, qrStartWindow } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import type { KitJob } from "./app.svelte.ts";
+import { kitProgress } from "./devices.ts";
 import { dropKitNote, readKitNote, type KitNote } from "./kit-note.ts";
 import { closeAttempt } from "./kit-offer.ts";
 import { within } from "./storage-stall.ts";
@@ -68,10 +70,17 @@ export async function restoreKit(account: Account): Promise<KitJob | undefined> 
   if (!(await within(offeredHere(account, note), RECORDS_MS, false))) return job;
   return {
     ...job,
+    /**
+     * The ids come from the note and may belong to another attempt, so the server's answers count only when the list
+     * shows the same end for this kit. Otherwise it is not known what happened to it, and the wait goes on.
+     */
     async giveUp(closed) {
-      if (!(await closeAttempt(account.api, enrollments))) return "active";
-      closed?.();
-      return "given-up";
+      const outcome = await closeAttempt(account.api, enrollments);
+      const progress = kitProgress(await devices(account.api), job, account.api.now());
+      if (progress !== (outcome === "active" ? "member" : "ended"))
+        throw new Error("the answers are not about the kit on show");
+      if (outcome !== "active") closed?.(outcome);
+      return outcome;
     },
   };
 }

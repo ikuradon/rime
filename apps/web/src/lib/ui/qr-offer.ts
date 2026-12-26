@@ -42,15 +42,18 @@ function validateRetained(list: DeviceList, peer: string, retained: string): voi
     throw new QrChecking("saved");
 }
 
-/** `active`: the kit became active first, so nothing was cancelled. */
-export type KitGiveUp = "given-up" | "active";
+/**
+ * `given-up`: the server confirmed a cancel. `ended`: the enrollments were closed or gone already, by an earlier cancel or
+ * by themselves. `active`: the kit became active first, so nothing was cancelled.
+ */
+export type KitGiveUp = "given-up" | "ended" | "active";
 
 export interface BrowserOffer {
   finish(): Promise<void>;
   completed(): Promise<boolean>;
   retryingSigner?: true;
   /** Recovery kits only: ends exactly this attempt (`addKit`). */
-  giveUp?: (closed?: () => void) => Promise<KitGiveUp>;
+  giveUp?: (closed?: (outcome: KitGiveUp) => void) => Promise<KitGiveUp>;
   /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for telling it from another attempt. */
   readonly pairs?: { readonly user: string; readonly signer: string };
   /** Recovery kits only: what `giveUp` cancels, for the note that survives a reload (`kit-note.ts`). */

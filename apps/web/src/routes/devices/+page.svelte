@@ -47,6 +47,7 @@
     KIT_ENDED_NOTICE,
     KIT_GIVE_UP_UNCONFIRMED,
     KIT_GIVEN_UP_NOTICE,
+    KIT_GIVE_UP_LATE,
     KIT_HALF_NOTE,
     KIT_LOST_NOTE,
     KIT_WAIT_LIMIT_NOTE,
@@ -132,6 +133,8 @@
   const waitingForKit = $derived(kitJob !== undefined && kitWaiting?.job === kitJob);
   /** やめる操作を送っている試み。 */
   let kitClosing = $state.raw<KitJob>();
+  /** 取り消しをサーバが確かめた試み。「やめました」と言うのは、この試みだけ。 */
+  let kitCancelled: KitJob | undefined;
   /** 追加の文（`KIT_WAITING_NOTICE`・`KIT_ACTIVE_NOTICE`）が指すキットの試み。 */
   let noticeKit = $state.raw<KitJob>();
   // D1 の照合の試行（docs/ui-s5-plan.md 2.1・2.7）。`shown` は追加のシートの照合の欄に出している試行（ガードの元）、
@@ -807,7 +810,7 @@
     try {
       const result = await acrossBackground(() => app.settleKit(job, signal), signal);
       if (result === "closed" || signal.aborted) return;
-      const givenUp = kitClosing === job;
+      const givenUp = kitCancelled === job;
       forgetKit(job);
       if (result === "published") {
         // やめる操作に間に合わなかったことを伝えた文は、残す。
@@ -873,21 +876,32 @@
     messages.add.error = "";
     try {
       // 片付けの間に別の画面へ移って戻っても、やめたキットの待ちを続けない（t542）。
-      const result = await job.giveUp(() => {
+      const result = await job.giveUp((outcome) => {
+        if (outcome === "given-up") kitCancelled = job;
         releaseWait(job);
       });
-      // 登録の待ちが先に終わりを知って、文も出し終えた（または、次の追加を始めた）。
-      if (life !== pageLifetime || (kitJob !== job && (result === "given-up" || addLive()))) return;
+      if (life !== pageLifetime) return;
+      if (kitJob !== job && (result !== "active" || addLive())) {
+        // 登録の待ちが先に終わりを知って、文も出し終えた（または、次の追加を始めた）。取り消しは、今確かめた。
+        if (result === "given-up" && messages.add.error === KIT_ENDED_NOTICE) {
+          messages.add.error = "";
+          messages.add.notice = KIT_GIVEN_UP_NOTICE;
+        }
+        return;
+      }
       if (result === "active") {
         messages.add.notice = KIT_TOO_LATE_NOTICE;
         return;
       }
       if (kitWaiting?.job === job) kitWaiting.stop.abort();
       forgetKit(job);
-      messages.add.notice = KIT_GIVEN_UP_NOTICE;
+      messages.add.notice = result === "given-up" ? KIT_GIVEN_UP_NOTICE : "";
+      if (result === "ended") messages.add.error = KIT_ENDED_NOTICE;
       void app.refresh();
     } catch {
-      if (life === pageLifetime && kitJob === job) messages.add.error = KIT_GIVE_UP_UNCONFIRMED;
+      if (life !== pageLifetime) return;
+      messages.add.error =
+        kitJob === job ? KIT_GIVE_UP_UNCONFIRMED : messages.add.error + KIT_GIVE_UP_LATE;
     } finally {
       if (kitClosing === job) kitClosing = undefined;
     }

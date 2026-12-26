@@ -63,6 +63,10 @@ export const KIT_TOO_LATE_NOTICE =
 export const KIT_GIVE_UP_UNCONFIRMED =
   "このキットをやめられたか、確かめられませんでした。通信を確かめて、もう一度「このキットをやめる」を押してください。";
 
+/** やめる操作の失敗が、待ちの終わった後に届いた。終わったことの文に続けて出す。 */
+export const KIT_GIVE_UP_LATE =
+  "先ほどの「このキットをやめる」は、サーバーの答えを確かめられませんでした。そのキットの今の状態は、「端末」の一覧で確かめてください。";
+
 /** 登録が閉じた（時間切れ、サーバの再起動、別の画面でやめた）。 */
 export const KIT_ENDED_NOTICE = `この画面で始めたキットの登録は、有効にならないまま終わりました。${KIT_FILE_RULE}${KIT_AGAIN}`;
 

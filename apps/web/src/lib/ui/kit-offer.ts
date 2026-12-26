@@ -19,15 +19,15 @@ import { within } from "./storage-stall.ts";
 /** Deleting this attempt's rows never holds the page longer: a main database can stop answering. */
 const CLEANUP_MS = 3000;
 
-/** False when the enrollment is active: the server does not cancel it. A failure without an answer is thrown. */
-async function closeEnrollment(api: ApiClient, id: string): Promise<boolean> {
+/** `active`: the server does not cancel an active enrollment. A failure without an answer is thrown. */
+async function closeEnrollment(api: ApiClient, id: string): Promise<KitGiveUp> {
   try {
     await cancelEnrollment(api, id);
-    return true;
+    return "given-up";
   } catch (error) {
     if (error instanceof ApiFailure) {
-      if (error.code === "enrollment_closed" || error.code === "not_found") return true;
-      if (error.code === "conflict") return false;
+      if (error.code === "enrollment_closed" || error.code === "not_found") return "ended";
+      if (error.code === "conflict") return "active";
     }
     throw error;
   }
@@ -36,16 +36,17 @@ async function closeEnrollment(api: ApiClient, id: string): Promise<boolean> {
 /**
  * Closes the two enrollments of one attempt by their ids, never by the kit's key: a cancel cannot reach another attempt,
  * and the server refuses it for an active enrollment. A kit needs both, so it can no longer become active once either is
- * closed. False when the kit became active first.
+ * closed. Only the server's own confirmation of a cancel is `given-up`.
  */
 export async function closeAttempt(
   client: ApiClient,
   enrollments: NonNullable<BrowserOffer["enrollments"]>,
-): Promise<boolean> {
+): Promise<KitGiveUp> {
   const request = client.withRequestTimeout(10_000).interruptOnAbort();
   const user = await closeEnrollment(request, enrollments.user);
   const signer = await closeEnrollment(request, enrollments.signer);
-  return user || signer;
+  if (user === "given-up" || signer === "given-up") return "given-up";
+  return user === "ended" || signer === "ended" ? "ended" : "active";
 }
 
 /** The kit keeps its pending enrollment when the donor's page or lease ends. */
@@ -127,14 +128,15 @@ export async function addKit(
       pairs: pairIds,
       enrollments,
       /**
-       * Safe to repeat after a lost answer, and after the lease has ended. `closed` runs as soon as the server has
-       * answered both cancels, before the local clean-up, which can take seconds.
+       * Safe to repeat after a lost answer, and after the lease has ended. `closed` runs as soon as the server's answers
+       * show that the attempt is over, before the local clean-up, which can take seconds.
        */
-      async giveUp(closed?: () => void): Promise<KitGiveUp> {
-        if (!(await closeAttempt(client, enrollments))) return "active";
-        closed?.();
+      async giveUp(closed?: (outcome: KitGiveUp) => void): Promise<KitGiveUp> {
+        const outcome = await closeAttempt(client, enrollments);
+        if (outcome === "active") return outcome;
+        closed?.(outcome);
         await release(true);
-        return "given-up";
+        return outcome;
       },
       async finish() {
         // The publication is already confirmed by the caller. Preserve unmatched rows.

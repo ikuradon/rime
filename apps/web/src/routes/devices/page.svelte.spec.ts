@@ -11,9 +11,10 @@ import { NOT_STARTED_TEXT, NotStarted } from "../../lib/ui/not-started.ts";
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const now = 2_000_000;
+type KitGiveUp = Awaited<ReturnType<NonNullable<KitJob["giveUp"]>>>;
 type Offer = {
   finish: () => Promise<void>;
-  giveUp?: (closed?: () => void) => Promise<string>;
+  giveUp?: (closed?: (outcome: KitGiveUp) => void) => Promise<KitGiveUp>;
   completed?: () => Promise<boolean>;
   pairs?: { user: string; signer: string };
   enrollments?: { user: string; signer: string };
@@ -231,12 +232,12 @@ test("a kit's publication failure remains retryable without offering the kit aga
 test.each([
   {
     name: "the kit became active first",
-    outcome: () => Promise.resolve("active"),
+    outcome: () => Promise.resolve<KitGiveUp>("active"),
     text: /このキットは有効で、取り消していません/u,
   },
   {
     name: "the answer is lost",
-    outcome: () => Promise.reject(new Error("offline")),
+    outcome: () => Promise.reject<KitGiveUp>(new Error("offline")),
     text: /やめられたか、確かめられませんでした/u,
   },
 ])("giving up a kit when $name keeps the attempt and says so", async ({ outcome, text }) => {
@@ -245,7 +246,7 @@ test.each([
     devices: [{ ...kit("active", 0), state: "enrolling" }],
   };
   mocks.settle.mockReturnValueOnce(new Promise(() => {}));
-  const giveUp = vi.fn<() => Promise<string>>(outcome);
+  const giveUp = vi.fn<() => Promise<KitGiveUp>>(outcome);
   mocks.addDevice.mockResolvedValue({ finish: mocks.finish, giveUp });
   render(Page);
   await openAdd();
@@ -290,6 +291,51 @@ async function giveUpInSheet(): Promise<void> {
   await pressGiveUp();
   await screen.findByText(/この画面で始めた、このキットの作成をやめました。/u);
 }
+
+const GIVEN_UP = /このキットの作成をやめました。/u;
+const ENDED = /この画面で始めたキットの登録は、有効にならないまま終わりました。/u;
+
+/** The list shows the end of the attempt while the cancel is still on its way. */
+async function endsBeforeTheAnswer(): Promise<PromiseWithResolvers<KitGiveUp>> {
+  mocks.list = makingKit();
+  const settled = Promise.withResolvers<string>();
+  const answer = Promise.withResolvers<KitGiveUp>();
+  mocks.settle.mockReturnValueOnce(settled.promise);
+  keepWaiting(undefined, () => answer.promise);
+  render(Page);
+  await pressGiveUp();
+  settled.resolve("ended");
+  expect(await screen.findByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+  return answer;
+}
+
+// t549 (gate): an attempt can also end by itself. Only the server's confirmation makes it "given up".
+test("a wait that ends during the cancel is not called given up, and the cancel's failure is shown", async () => {
+  const answer = await endsBeforeTheAnswer();
+  answer.reject(new Error("503"));
+  expect(await screen.findByText(/サーバーの答えを確かめられませんでした/u)).toBeTruthy();
+  expect(screen.getByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+});
+
+test("a cancel that the server confirms after the wait has ended is called given up", async () => {
+  const answer = await endsBeforeTheAnswer();
+  answer.resolve("given-up");
+  expect(await screen.findByText(GIVEN_UP)).toBeTruthy();
+  expect(screen.queryByText(ENDED)).toBeNull();
+});
+
+test("a cancel that only finds the attempt closed says that it has ended", async () => {
+  mocks.list = makingKit();
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  keepWaiting(undefined, () => Promise.resolve("ended"));
+  render(Page);
+  await pressGiveUp();
+  expect(await screen.findByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+  expect(app.kitWait).toBeUndefined();
+});
 
 // Both offers of this page had closed, and the same code was pasted in a second registered page: the row is that page's
 // attempt, and the file the user has just saved can be its working kit.
@@ -436,7 +482,7 @@ test("t542: a kit given up on a page that was left during the clean-up is not sh
   mocks.settle.mockReturnValue(new Promise(() => {}));
   // The server has closed the attempt, and the clean-up in this browser goes on.
   keepWaiting(undefined, (closed) => {
-    closed?.();
+    closed?.("given-up");
     return new Promise(() => {});
   });
   try {

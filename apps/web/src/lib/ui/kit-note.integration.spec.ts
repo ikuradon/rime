@@ -26,7 +26,7 @@ vi.hoisted(() => {
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(4);
+  if (available) server = await launchDeviceServer(5);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -106,9 +106,30 @@ test.skipIf(!available)(
     expect(await job?.giveUp?.(closed)).toBe("given-up");
     expect(closed).toHaveBeenCalledOnce();
     expect(await stateOf(owner, kit.key)).toBeUndefined();
-    expect(await job?.giveUp?.()).toBe("given-up");
+    // The same ids again are only closed: that is not a cancel.
+    expect(await job?.giveUp?.()).toBe("ended");
     expect(await stateOf(owner, owner.key.publicKey)).toBe("active");
     await kit.close();
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "ids of an older attempt say nothing about the kit on show, which still waits",
+  async () => {
+    const owner = await registerOwner(server, 4);
+    const old = await offer(owner, "recovery_kit");
+    const { enrollments } = old.note();
+    const kit = await offer(owner, "recovery_kit");
+    const closed = vi.fn<() => void>();
+    const job = await restored(owner, { ...kit.note(), enrollments });
+    // First the server cancels the old attempt, then it answers that the ids are closed.
+    await expect(job?.giveUp?.(closed)).rejects.toThrow("not about the kit on show");
+    await expect(job?.giveUp?.(closed)).rejects.toThrow("not about the kit on show");
+    expect(closed).not.toHaveBeenCalled();
+    expect(await stateOf(owner, kit.key)).toBe("enrolling");
+    await kit.close();
+    await old.close();
   },
   30_000,
 );
