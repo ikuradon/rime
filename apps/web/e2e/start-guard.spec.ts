@@ -118,15 +118,18 @@ for (const [name, file, broken] of [
     site,
   }) => {
     site.instead.set(file, broken);
+    await page.clock.install();
     await page.goto(site.origin + ADDRESS);
     await expect(box(page).getByRole("heading")).toHaveText("Rime につながりません");
     // ボタンも、先に尋ねる。
     await box(page).getByRole("button", { name: "もう一度読み込む" }).click();
-    await expect(box(page).getByText("まだつながりません。")).toBeVisible();
+    await expect(box(page).getByText("画面のファイルがまだ届きません。")).toBeVisible();
     expect(documents(site)).toBe(1);
     expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
     site.instead.clear();
-    await expect(rime(page)).toBeAttached({ timeout: 25_000 });
+    // 次に確かめるのは、長くて 60 秒後。
+    await page.clock.fastForward(61_000);
+    await expect(rime(page)).toBeAttached();
     await expect(page).toHaveURL(site.origin + ADDRESS);
     await expect(box(page)).toHaveCount(0);
     expect(documents(site)).toBe(2);
@@ -176,4 +179,24 @@ test("遅い回線: 20 秒でそう言うだけで、続いている読み込み
   for (const response of pages) answer(200, "text/html", html)(response);
   await page.waitForTimeout(1500);
   expect(documents(site)).toBe(1);
+});
+
+test("一つのファイルの最初の要求だけに応答が無いとき、ボタンで開き直せる", async ({
+  page,
+  site,
+}) => {
+  // 確かめる最初の要求は、応答の無い要求の後ろで 20 秒待ってあきらめる。そこから取り直す。
+  test.setTimeout(60_000);
+  const file = named("/entry/app.");
+  site.instead.set(file, () => void site.instead.delete(file));
+  await page.clock.install();
+  await page.goto(site.origin + ADDRESS, { waitUntil: "commit" });
+  await expect.poll(() => site.instead.size).toBe(0);
+  await expect(page.locator(".app-root")).toBeAttached();
+  await page.clock.fastForward(21_000);
+  await box(page).getByRole("button", { name: "もう一度読み込む" }).click();
+  await expect(rime(page)).toBeAttached({ timeout: 35_000 });
+  await expect(page).toHaveURL(site.origin + ADDRESS);
+  await expect(box(page)).toHaveCount(0);
+  expect(documents(site)).toBe(2);
 });

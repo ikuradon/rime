@@ -66,7 +66,8 @@
           const files = [...new Set((await get("/", "no-store", "html")).match(FILES))];
           const found = files.map(
             async (file) =>
-              (await get(file, "default", "javascript")) || get(file, "reload", "javascript"),
+              (await get(file, "default", "javascript").catch(() => "")) ||
+              get(file, "reload", "javascript"),
           );
           return files.length > 0 && (await Promise.all(found)).every(Boolean);
         };
@@ -83,7 +84,7 @@
           }
           show(
             failure ? (there ? failure : "away") : "slow",
-            pressed ? "まだつながりません。" : "",
+            pressed ? "画面のファイルがまだ届きません。" : "",
           );
           clearTimeout(timer);
           timer = setTimeout(check, WAITS[Math.min(step++, rested() ? 5 : 3)] * 1000);
