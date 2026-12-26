@@ -71,15 +71,24 @@ export function otherBrowsers(list: DeviceList, self: string): DeviceInfo[] {
   );
 }
 
+/** 有効な端末とキットの鍵。確かめた結果が、今の一覧についてのものかを比べる。 */
+export function activeKeys(list: DeviceList): string {
+  return list.devices
+    .filter((device) => device.state === "active")
+    .map((device) => device.device_key)
+    .toSorted()
+    .join();
+}
+
 /**
  * この端末より後に加わった、有効なブラウザ。この復旧の後に利用者が開いて加えたので、手元にある。前からあるブラウザは、
- * 失くしたものや壊れたものでありうる（t549）。
+ * 失くしたものや壊れたものでありうる（t549）。時刻は秒までなので、同じ秒に加わったものは、後とは言えない。
  */
 export function addedAfter(list: DeviceList, self: string): DeviceInfo[] {
   const since = list.devices.find((device) => device.device_key === self)?.created_at;
   return since === undefined
     ? []
-    : otherBrowsers(list, self).filter((device) => device.created_at >= since);
+    : otherBrowsers(list, self).filter((device) => device.created_at > since);
 }
 
 /**

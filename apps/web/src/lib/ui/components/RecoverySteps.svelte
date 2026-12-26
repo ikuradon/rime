@@ -20,6 +20,7 @@
   import { deviceFacts, kitGraceMessage } from "../devices.ts";
   import { describeError } from "../messages.ts";
   import {
+    activeKeys,
     addedAfter,
     handedOver,
     hasKit,
@@ -82,8 +83,10 @@
   const added = $derived(list === undefined ? [] : addedAfter(list, self));
   /** 最後の段で、このタブの後にブラウザが加わった。許可が渡っていれば、残るのはこのタブの端末の失効だけ。 */
   const joined = $derived(tab && current === 3 && added.length > 0 ? list : undefined);
-  /** 今の一覧の端末に許可が渡ったことを、権限ログを読んで確かめた。読めなければ偽に戻す。 */
-  let handed = $state(false);
+  /** 許可が渡ったことを、権限ログを読んで確かめた、有効な端末とキットの組。読めなければ捨てる。 */
+  let verified = $state<string>();
+  /** 確かめた組が、今の一覧の組と同じ。違えば、確かめ直すまで失効を勧めず、名前も出さない。 */
+  const handed = $derived(joined !== undefined && !stale && activeKeys(joined) === verified);
 
   function progress(step: number): StepState {
     return step < current ? "done" : step === current ? "now" : "todo";
@@ -133,7 +136,7 @@
   $effect(() => {
     const roster = stale ? undefined : joined;
     if (roster === undefined) {
-      handed = false;
+      verified = undefined;
       return;
     }
     const watch = new AbortController();
@@ -151,8 +154,8 @@
         .then((members) => members !== undefined && handedOver(roster, self, members));
       const confirmed = await within(check, HANDOVER_WAIT_MS, false);
       if (signal.aborted) return;
-      handed = confirmed;
-      if (handed) return;
+      verified = confirmed ? activeKeys(roster) : undefined;
+      if (confirmed) return;
       await sleep(HANDOVER_RETRY_MS, signal);
     }
     /* oxlint-enable eslint/no-await-in-loop */
@@ -402,7 +405,7 @@
           {added
             .map(({ name }) => `「${name}」`)
             .join("")}が読めるように、アプリの許可を渡しました。ホーム画面の Rime
-          がこの中にあれば、それを開き、「アプリの許可が届くのを待っています」と出ていなければ、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+          がこの中にあれば、それを開き、「アプリの許可が届くのを待っています」と出ていなければ、「端末」でこのタブの端末（このタブの「端末」で「この端末」と出る端末）を失効させると、復旧は終わりです。
         </p>
         <p>
           ホーム画面の Rime がこの中に無ければ、失効させる前に、このタブから<a
@@ -429,7 +432,7 @@
           <!-- 前からあるブラウザが今も動くかは分からないので、このタブからは失効を勧めない。開けることが証拠になる。 -->
           <p>
             ホーム画面の Rime がもう端末の一覧にあって署名もできるなら、追加は要りません。その Rime
-            の「端末」で、このタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。許可が届くのを待っているなら、届くまでこのタブを開いたままにしてください。
+            の「端末」で、このタブの端末（このタブの「端末」で「この端末」と出る端末）を失効させると、復旧は終わりです。許可が届くのを待っているなら、届くまでこのタブを開いたままにしてください。
           </p>
           <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
         {/if}

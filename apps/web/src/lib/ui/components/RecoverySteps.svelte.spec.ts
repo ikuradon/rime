@@ -542,3 +542,84 @@ test("a kit that is not in the log keeps the tab too: it could not take over", a
   expect(await screen.findByRole("heading", { name: KEEP_TAB })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
 });
+
+// t549 (gate): a confirmation is about the devices that were read, not about the ones that came after.
+const newer = device("77", "Newer", { created_at: 1_960_000 });
+const goneApp = { ...homeApp, state: "revoked" as const, revocation_at: 1_970_000 };
+
+/** The step asks for the revocation; then the list changes, and the next read stays open until the test ends it. */
+async function changedAfterTheHandover(
+  ...devices: DeviceInfo[]
+): Promise<PromiseWithResolvers<ReadonlySet<string>>> {
+  const read = Promise.withResolvers<ReadonlySet<string>>();
+  const known = new Set([self, kit.device_key, homeApp.device_key]);
+  app.refreshMembership.mockReset().mockResolvedValue(known);
+  lastStep();
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  app.refreshMembership.mockReturnValueOnce(read.promise);
+  app.list = listOf(me, kit, ...devices);
+  await waitFor(() => {
+    expect(app.refreshMembership).toHaveBeenCalledTimes(2);
+  });
+  return read;
+}
+
+function expectKept(): void {
+  expect(screen.getByRole("heading", { name: KEEP_TAB })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+  expect(screen.queryByText(/アプリの許可を渡しました/u)).toBeNull();
+}
+
+test.each([
+  { change: "a replacement in one update", devices: [goneApp, newer], names: "「Newer」" },
+  { change: "an addition", devices: [homeApp, newer], names: "「Home screen app」「Newer」" },
+])("$change takes the revocation back until the new devices are read", async (row) => {
+  const read = await changedAfterTheHandover(...row.devices);
+  expectKept();
+  read.resolve(new Set([self, kit.device_key, homeApp.device_key, newer.device_key]));
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+  expect(screen.getByText(/アプリの許可を渡しました/u).textContent).toContain(
+    `${row.names}が読めるように`,
+  );
+});
+
+test.each([
+  {
+    end: "fails",
+    finish: (read: PromiseWithResolvers<ReadonlySet<string>>) => {
+      read.reject(new Error("offline"));
+    },
+  },
+  {
+    end: "does not show the new device",
+    finish: (read: PromiseWithResolvers<ReadonlySet<string>>) => {
+      read.resolve(new Set([self, kit.device_key]));
+    },
+  },
+])("after a replacement, a read that $end keeps the tab until one succeeds", async ({ finish }) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const read = await changedAfterTheHandover(goneApp, newer);
+  app.refreshMembership.mockResolvedValue(new Set([self, kit.device_key, newer.device_key]));
+  finish(read);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expectKept();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await screen.findByRole("heading", { name: REVOKE_TAB })).toBeTruthy();
+});
+
+test("a browser from the same second as this tab is not taken for a newer one", async () => {
+  mocks.answered = true;
+  mocks.reason = "install";
+  const same = { ...homeApp, created_at: me.created_at };
+  app.list = listOf(me, kit, same);
+  app.refreshMembership
+    .mockReset()
+    .mockResolvedValue(new Set([self, kit.device_key, same.device_key]));
+  render(RecoverySteps);
+  expect(await screen.findByRole("heading", { name: ADD_HOME })).toBeTruthy();
+  // Not a dead end: the app that is already there can still revoke the tab.
+  expect(
+    screen.getByText(/もう端末の一覧にあって署名もできるなら、追加は要りません/u),
+  ).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: REVOKE_TAB })).toBeNull();
+});
