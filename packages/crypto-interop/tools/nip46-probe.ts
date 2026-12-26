@@ -8,6 +8,8 @@
 //   node tools/nip46-probe.ts sign [--kind 1] [--content TEXT] [--delay SEC] [--timeout SEC]
 //        [--expect-pubkey HEX] [--relay ws://…] [--state FILE]
 //
+// connect で --relay を使うときは、URI の Relay のアドレスにある券（`?t=…`）も付ける。券がないと Relay に断られる。
+//
 // bunker:// の URI には一回限りの secret が入る。コマンドの引数やシェルの履歴に残さないよう、
 // 標準入力から読む（`read -rs BUNKER` で画面に出さずに受け取れる）。出力には URI・secret・相手由来の
 // 文言をそのまま出さない（固定の文言か既知のコードだけ）。
