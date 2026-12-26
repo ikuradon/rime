@@ -19,10 +19,12 @@
   import DeviceRevoked from "../../lib/ui/components/DeviceRevoked.svelte";
   import RecoveryReminder from "../../lib/ui/components/RecoveryReminder.svelte";
   import DeviceDetailSheet from "../../lib/ui/components/DeviceDetailSheet.svelte";
+  import DiagnosticsLink from "../../lib/ui/components/DiagnosticsLink.svelte";
   import Sheet from "../../lib/ui/components/Sheet.svelte";
   import { DeviceRevocation } from "../../lib/ui/device-revocation.svelte.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import RepairStatus from "../../lib/ui/components/RepairStatus.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
   import {
     createSheetController,
@@ -984,12 +986,13 @@
 
   {#if app.phase === "loading"}
     <!-- 起動を待つ間は、登録済みでないとは言わない（3.3。レビュー t279 の F5）。 -->
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase === "revoked"}
     <DeviceRevoked />
   {:else if app.phase === "failed"}
     <!-- サーバーに届かないまま開いた: 登録済みでないとは言わない。 -->
     <p class="error" role="alert">端末の一覧を読めませんでした。{app.failure}</p>
+    <DiagnosticsLink />
     <div class="actions">
       <button type="button" onclick={() => location.reload()}>もう一度読む</button>
     </div>

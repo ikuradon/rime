@@ -15,6 +15,7 @@
   import NotReady from "../lib/ui/components/NotReady.svelte";
   import RecoveryReminder from "../lib/ui/components/RecoveryReminder.svelte";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
+  import Starting from "../lib/ui/components/Starting.svelte";
   import { countKits, kitInProgress, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
   import { SERVER_TROUBLE } from "../lib/ui/server-status.svelte.ts";
@@ -66,7 +67,7 @@
   {/if}
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase === "failed"}
     <NotReady />
   {:else if app.phase === "none"}

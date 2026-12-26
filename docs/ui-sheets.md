@@ -478,6 +478,11 @@ L95・L97 のとおり、**再読み込みでシートを開き直す**。ただ
   - `/diagnostics` を直接開く・試験の通知から着地する・アカウントが `ready` でない（起動中・未登録・起動の失敗）:
     今のページ。今の診断は、アカウントが使えない端末でも SW と診断の記録を読める
     （`apps/web/src/routes/diagnostics/+page.svelte:48-76`・`:88-118`）ので、この権限を保つ。
+    - 起動に失敗した画面と、起動が 4 秒（`PAGE_READ_MS`）を超えて続く画面には、ここへのリンクを出す（t580、
+      `DiagnosticsLink.svelte`・`Starting.svelte`）。ホーム画面のアプリにはアドレスバーが無い。アプリの中の移動で開く:
+      起動を待たず、読んである画面ならつながらなくても開ける。文書を読み込み直すと、つながらないときに Rime の画面ごと
+      失う。Safari のタブではこのページを開けないので、リンクも出さない。
+    - 「更新」で読めなかったときは、前に読めた記録を残し、いつ読んだものかを言う。「コピー」にも同じ文が入る（t580）。
   - 試験の通知の `tap`・`variant`・`probe` は、今のとおり `/diagnostics` のページだけが `page.url` から読み、記録の
     後に `variant` と `probe` を消して `/diagnostics` に置き換える
     （`apps/web/src/routes/diagnostics/NotificationProbe.svelte:29`・`:134-173`）。シートの形では読まない・消さない

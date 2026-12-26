@@ -4,6 +4,7 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import NotReady from "../../lib/ui/components/NotReady.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import { pushState } from "../../lib/ui/notification-settings.ts";
   import { isAppleHomeScreenApp } from "../../lib/platform/requirements.ts";
 
@@ -26,7 +27,7 @@
 <main>
   <h1>設定</h1>
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase !== "ready"}
     <NotReady />
   {:else}

@@ -68,9 +68,13 @@ test("the start page and the approval page say that the storage does not answer"
   void app.init();
   await pass(3000);
   expect(screen.getAllByText(LOADING)).toHaveLength(pages.length);
+  // 確認ページは、いつも下に出している。
+  expect(screen.getAllByRole("link", { name: "通知の診断" })).toHaveLength(1);
 
   await pass(4000);
   expect(app.phase).toBe("loading");
+  // t580: 起動が続く間は、この端末の記録への道を出す。
+  expect(screen.getAllByRole("link", { name: "通知の診断" })).toHaveLength(pages.length);
   expect(screen.getAllByText(READ_STALLED_NOTICE)).toHaveLength(pages.length);
   expect(screen.queryByText(LOADING)).toBeNull();
   // 起動していないだけの端末を、登録されていないとは言わない。
