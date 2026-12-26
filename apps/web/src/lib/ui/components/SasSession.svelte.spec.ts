@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { shownEmoji } from "../../pairing/emoji.ts";
 import { SasStartRejected } from "../../storage/index.ts";
+import { NOT_STARTED_TEXT, NotStarted } from "../not-started.ts";
 import { SasEnded, type SasUi } from "../sas-flow.ts";
 import SasSession from "./SasSession.svelte";
 
@@ -147,4 +148,14 @@ test("D2 shows its eight digits in the boxes, reads them one by one and copies t
     page.abort();
     vi.unstubAllGlobals();
   }
+});
+
+test("a wait that the browser ended at its start says that nothing was added", async () => {
+  render(SasSession, {
+    role: "d2",
+    page: new AbortController().signal,
+    run: () => Promise.reject(new NotStarted()),
+    close: vi.fn<() => void>(),
+  });
+  expect((await screen.findByRole("alert")).textContent).toContain(NOT_STARTED_TEXT);
 });

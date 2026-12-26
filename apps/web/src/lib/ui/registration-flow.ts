@@ -21,7 +21,6 @@ import {
 import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
 import {
   accountOfDeviceKey,
-  acquireRegistration,
   completeRegistration,
   discardRejectedAccountOp,
   listOps,
@@ -32,6 +31,7 @@ import {
   savePairingIdentity,
   type PairingIdentity,
 } from "../storage/index.ts";
+import { startRegistration } from "./not-started.ts";
 import {
   LEGACY_REGISTRATION,
   openAccount,
@@ -94,7 +94,7 @@ export class Registration {
     input: RegistrationInput,
     signal?: AbortSignal,
   ): Promise<Registration> {
-    const lease = await acquireRegistration(rt.db, {
+    const lease = await startRegistration(rt.db, {
       kind: "account",
       origin: rt.origin,
       expected: null,
@@ -137,7 +137,7 @@ export class Registration {
       this.resetAttempts();
       await this.leave();
     }
-    this.lease ??= await acquireRegistration(this.rt.db, {
+    this.lease ??= await startRegistration(this.rt.db, {
       kind: "account",
       origin: this.rt.origin,
       expected: this.key.publicKey,

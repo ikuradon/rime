@@ -213,7 +213,11 @@ async function saveKit(page, path) {
 
 export async function createKit(page, kit, path, name = "Original kit") {
   await offerKit(page, kit, name);
-  // The WebApp must publish the pairing offer before the kit reads it.
+  await finishKit(kit, path);
+}
+
+/** On the kit page, after `offerKit`: the WebApp must publish the pairing offer before the kit reads it. */
+export async function finishKit(kit, path) {
   await button(kit, "ファイルの作成へ進む").click();
   await saveKit(kit, path);
 }

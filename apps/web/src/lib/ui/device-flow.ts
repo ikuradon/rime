@@ -23,6 +23,7 @@ import {
   type RecipientReservation,
   type RegistrationLease,
 } from "../storage/index.ts";
+import { startRegistration } from "./not-started.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 import { checkSavedDeviceRevocation, SelfRevoked } from "./self-revocation.ts";
@@ -101,7 +102,7 @@ export async function startBrowserJoining(
   const resumed = mode === "sas" ? null : await checkResumedRevocation(rt, key, signal);
   let receiving = false;
   let checking = false;
-  const lease = await acquireRegistration(rt.db, {
+  const lease = await startRegistration(rt.db, {
     kind: "join",
     origin: rt.origin,
     ...(key === undefined ? { resumeReserved: true } : { expected: key.publicKey }),
