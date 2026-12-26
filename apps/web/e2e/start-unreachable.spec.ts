@@ -22,6 +22,8 @@ interface Site {
   origin: string;
   /** 配る SW。書き換えると、ブラウザは新しい版として入れる。 */
   worker: string;
+  /** `/other/` の下だけを持つ、もう一つの SW。 */
+  other: string;
   /** 届いた要求。`document` は文書の読み込み。 */
   asked: { path: string | undefined; document: boolean; headers: IncomingHttpHeaders }[];
   /** 文書の読み込みへの応答。無ければ製品のファイル。 */
@@ -53,6 +55,7 @@ const test = base.extend<{ before: string; site: Site }>({
     const site: Site = {
       origin: `http://localhost:${port}`,
       worker: before + worker,
+      other: "",
       asked: [],
       documents: undefined,
       async cut() {
@@ -70,10 +73,10 @@ const test = base.extend<{ before: string; site: Site }>({
       const document = request.headers["sec-fetch-mode"] === "navigate";
       site.asked.push({ path: request.url, document, headers: request.headers });
       if (document && site.documents !== undefined) site.documents(request, response);
-      else if (request.url === "/service-worker.js")
+      else if (request.url === "/service-worker.js" || request.url === "/other/worker.js")
         response
           .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-cache" })
-          .end(site.worker);
+          .end(request.url === "/other/worker.js" ? site.other : site.worker);
       else files?.call(server, request, response);
     });
     const page = await context.newPage();
@@ -257,6 +260,136 @@ test("HTML だけが届かない間、時間による読み込み直しは、お
     expect(rest).toBeGreaterThanOrEqual(295);
     expect(rest).toBeLessThanOrEqual(375);
   }
+});
+
+const request = (job: string, deadline = "4102444800") =>
+  `/confirm?account=${"a".repeat(64)}&job=${job.repeat(64)}&deadline=${deadline}`;
+
+const send = (page: Page, message: unknown) =>
+  page.evaluate((data) => {
+    navigator.serviceWorker.controller?.postMessage({ send: data });
+  }, message);
+const tapped = (page: Page, url: unknown) =>
+  send(page, { type: "rime.navigate", url, attempt: "1" });
+/** 通知が送る形と、アプリが受け取らないアドレス（`confirmationTarget`）と、SW の書き方と違うアドレス。 */
+const GOOD = request("2");
+const BAD = [
+  `https://example.com${GOOD}`,
+  `//example.com${GOOD}`,
+  `http://localhost${GOOD}`,
+  GOOD.replace("/confirm", "/settings"),
+  GOOD.replace("/confirm", "/confirm/"),
+  `${GOOD}#approve`,
+  `${GOOD}&next=1`,
+  `${GOOD}\n`,
+  ` ${GOOD}`,
+  GOOD.replace("a".repeat(64), "a".repeat(63)),
+  GOOD.replace("a".repeat(64), "A".repeat(64)),
+  request("2", "0"),
+  request("2", "-1"),
+  request("2", "9007199254740992"),
+  request("2", ""),
+  "/confirm",
+  "/",
+  "javascript:alert(1)",
+  [GOOD],
+  null,
+];
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- 三つの試験が、頼まれたとおりに送る SW を共に使う
+test.describe("内蔵の画面の間の通知", () => {
+  // ページから頼まれたとおりに SW が送る。押した通知を届ける SW の側は、実サーバーの試験（e2e-i6/unreachable.spec.mjs）が通す。
+  test.use({
+    before: `self.addEventListener("message", ({ data, source }) => {
+  if (data?.send !== undefined) source.postMessage(data.send);
+});\n`,
+  });
+  test("押した通知の依頼へ移る。最後の一つが勝ち、読み込み直しの間隔に待たされない", async ({
+    page,
+    site,
+  }) => {
+    test.setTimeout(60_000);
+    // HTML だけが届かず、一度開き直した。次は 5 分後になる。
+    site.documents = (asked) => {
+      asked.socket.destroy();
+    };
+    await page.goto(site.origin + request("1"));
+    await expect(page.getByText("まだつながりません。")).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => page.evaluate(() => sessionStorage.length)).toBe(1);
+    await site.cut();
+    await tapped(page, request("2"));
+    await tapped(page, request("3"));
+    await expect(page).toHaveURL(site.origin + request("3"));
+    await expect(builtIn(page)).toBeVisible();
+    site.documents = undefined;
+    await page.waitForTimeout(4000);
+    await site.back();
+    await expect(rime(page)).toBeAttached({ timeout: 25_000 });
+    await expect(page).toHaveURL(site.origin + request("3"));
+  });
+
+  test("前の依頼を開き直している途中でも、押した通知の依頼を開く", async ({ page, site }) => {
+    await site.cut();
+    await page.goto(site.origin + request("1"));
+    await expect(builtIn(page)).toBeVisible();
+    // 前の依頼の文書だけ、いつまでも届かない。
+    const held: string[] = [];
+    const html = await readFile(join(root, "index.html"));
+    site.documents = (asked, response) => {
+      if (asked.url === request("1")) held.push(asked.url);
+      else response.writeHead(200, { "content-type": "text/html" }).end(html);
+    };
+    await site.back();
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await tapped(page, request("2"));
+    await expect(rime(page)).toBeAttached({ timeout: 5000 });
+    await expect(page).toHaveURL(site.origin + request("2"));
+  });
+
+  test("いまの SW からの、確認の画面のアドレスのほかは受け取らない", async ({ page, site }) => {
+    // もう一つの SW。このページを動かしていない。
+    site.other = site.worker;
+    await page.goto(site.origin);
+    await page.evaluate(async () => {
+      const other = await navigator.serviceWorker.register("/other/worker.js", { type: "module" });
+      await new Promise<void>((done) => {
+        const { installing } = other;
+        installing?.addEventListener("statechange", () => {
+          if (installing.state === "activated") done();
+        });
+      });
+    });
+    await site.cut();
+    await page.goto(site.origin + ADDRESS);
+    await expect(builtIn(page)).toBeVisible();
+    await page.evaluate(() => {
+      let seen = 0;
+      navigator.serviceWorker.addEventListener("message", () => {
+        document.title = String((seen += 1));
+      });
+    });
+    for (const url of BAD)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 一つずつ順に送る
+      await tapped(page, url);
+    for (const message of [{ type: "rime.other", url: GOOD }, { url: GOOD }, GOOD, null])
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 同上
+      await send(page, message);
+    const message = { type: "rime.navigate", url: GOOD, attempt: "1" };
+    await page.evaluate(async (data) => {
+      const { serviceWorker } = navigator;
+      // 同じページのスクリプトが作った知らせと、ほかの SW からの知らせ。
+      const { controller: source } = serviceWorker;
+      serviceWorker.dispatchEvent(new MessageEvent("message", { data, source }));
+      window.postMessage(data, "*");
+      const other = await serviceWorker.getRegistration("/other/");
+      other?.active?.postMessage({ send: data });
+    }, message);
+    await expect(page).toHaveTitle(String(BAD.length + 6));
+    await expect(page).toHaveURL(site.origin + ADDRESS);
+    // 正しい形なら、同じ道で届く。
+    await tapped(page, GOOD);
+    await expect(page).toHaveURL(site.origin + GOOD);
+  });
 });
 
 for (const [name, before] of [
