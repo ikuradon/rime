@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- the page shell, its two input fields and the texts of each failure
   import { onDestroy, onMount, untrack } from "svelte";
   import { resolve } from "$app/paths";
   import { beforeNavigate, goto } from "$app/navigation";
@@ -8,6 +9,7 @@
   import InviteCodeField from "../../lib/ui/components/InviteCodeField.svelte";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
   import { RegistrationInviteNeeded, SelfRevoked } from "../../lib/ui/registration-errors.ts";
+  import { NotStarted } from "../../lib/ui/not-started.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
 
   type Stage = "form" | "working" | "takeover" | "done";
@@ -60,6 +62,7 @@
     error = "";
     // 入力欄の値は、使う前に取り出して欄から消す（失敗しても画面の状態に残さない）。
     const secret = nsec.trim();
+    const code = invite.trim();
     nsec = "";
     try {
       if (registration === undefined) {
@@ -77,10 +80,29 @@
       stage = "working";
       await proceed(secret, resumeInvite ? takeInvite() : undefined);
     } catch (cause) {
-      fail(cause);
+      fail(cause, clearedInputs(secret, code));
     } finally {
       busy = false;
     }
+  }
+
+  /**
+   * 保存が止まって、登録（または続き）を始められなかった。欄から消した入力だけを、もう一度求める。続きのときは、前に
+   * 済んだ分がサーバにあり得るので、何も登録していないとは言わない。
+   */
+  function notStarted(cleared: string[]): string {
+    const state =
+      registration === undefined
+        ? "登録を始められませんでした。まだ何も登録していません。"
+        : "登録の続きを始められませんでした。前に済んだところは変わっていません。";
+    return cleared.length === 0
+      ? `${state}もう一度お試しください。`
+      : `${state}入力した ${cleared.join("と")}は消したので、もう一度入れてください。`;
+  }
+
+  /** この送信で欄から消した入力の名前。 */
+  function clearedInputs(secret: string, code: string): string[] {
+    return [...(secret === "" ? [] : ["nsec"]), ...(code === invite.trim() ? [] : ["招待コード"])];
   }
 
   function takeInvite(): string {
@@ -105,7 +127,7 @@
     }
   }
 
-  function fail(cause: unknown): void {
+  function fail(cause: unknown, cleared: string[] = []): void {
     if (cause instanceof SelfRevoked) {
       app.markRevoked();
       return;
@@ -115,7 +137,7 @@
       error = "招待コードをもう一度入れてください。";
       return;
     }
-    error = describeError(cause);
+    error = cause instanceof NotStarted ? notStarted(cleared) : describeError(cause);
     step = registration?.step ?? step;
     if (failureCode(cause) === "key_in_use" && savedKind() === "import") {
       stage = "takeover";
@@ -130,11 +152,12 @@
     error = "";
     stage = "working";
     const secret = nsec.trim();
+    const code = invite.trim();
     nsec = "";
     try {
       await proceed(secret, resumeInvite ? takeInvite() : undefined);
     } catch (cause) {
-      fail(cause);
+      fail(cause, clearedInputs(secret, code));
     } finally {
       busy = false;
     }
@@ -182,7 +205,7 @@
       stage = "working";
       await proceed(secret);
     } catch (cause) {
-      fail(cause);
+      fail(cause, clearedInputs(secret, invite.trim()));
     } finally {
       nsec = "";
       busy = false;
@@ -208,7 +231,10 @@
         error = "登録の状態を確認中です。確認のため「続ける」を押してください。";
       }
     } catch (cause) {
-      error = describeError(cause);
+      error =
+        cause instanceof NotStarted
+          ? "この端末の保存が止まったため、登録の状態を確かめられませんでした。もう一度お試しください。"
+          : describeError(cause);
     } finally {
       busy = false;
     }

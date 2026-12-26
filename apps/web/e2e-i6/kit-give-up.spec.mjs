@@ -2,7 +2,7 @@
 // The kit page is gone after Rime accepted its code (on an iPhone, Safari can drop the tab). The user finds the waiting
 // attempt again, ends it in Rime, and makes a kit with a new code at once.
 import { expect } from "@playwright/test";
-import { button, createKit, offerKit, register } from "./browser.mjs";
+import { button, createKit, finishKit, offerKit, register } from "./browser.mjs";
 import { stage, test } from "./flow.mjs";
 
 const MAKING = "復旧キットを作成中です。";
@@ -15,6 +15,14 @@ async function giveUp(page) {
   await expect(
     add.getByRole("status").filter({ hasText: "このキットの作成をやめました。" }),
   ).toBeVisible();
+}
+
+async function reloadedSheet(page) {
+  await page.reload();
+  const add = page.getByRole("dialog", { name: "端末を追加" });
+  await expect(add.getByRole("status").filter({ hasText: MAKING })).toBeVisible();
+  await expect(button(add, "このキットをやめる")).toBeEnabled();
+  await expect(button(add, "追加する")).toBeDisabled();
 }
 
 test("a kit whose page was lost is given up in Rime, and a new code makes an active kit at once", async ({
@@ -48,6 +56,8 @@ test("a kit whose page was lost is given up in Rime, and a new code makes an act
     await button(page, "作成中のキットを開く").click();
   });
 
+  await stage("the open sheet still has the attempt after a reload", () => reloadedSheet(page));
+
   await stage("giving up ends that attempt only", async () => {
     await giveUp(page);
     await expect(page.getByText("Lost kit")).toHaveCount(0);
@@ -61,5 +71,28 @@ test("a kit whose page was lost is given up in Rime, and a new code makes an act
       "Lost kit": "enrolling",
       "Second kit": "active",
     });
+  });
+});
+
+// t549: iOS ends a page in the background, and the user comes back to a page that was loaded again.
+test("a kit that is being made ends as an active kit although Rime was loaded again", async ({
+  world,
+}) => {
+  const { page } = await world.newDevice();
+  const { server } = world;
+  await stage("register", () => register(page));
+  const kit = await world.kitPage();
+  await stage("Rime is loaded again after it accepted the code", async () => {
+    await offerKit(page, kit, "Only kit");
+    await page.reload();
+    await expect(page.getByRole("status").filter({ hasText: MAKING })).toBeVisible();
+  });
+  await stage("the kit page finishes, and Rime says that the kit is active", async () => {
+    await finishKit(kit, server.kitPath("only.rime"));
+    await expect(page.getByRole("status").filter({ hasText: "有効になりました" })).toBeVisible();
+    expect(server.membership().map(({ name, state }) => [name, state])).toContainEqual([
+      "Only kit",
+      "active",
+    ]);
   });
 });
