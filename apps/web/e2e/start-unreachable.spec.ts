@@ -174,11 +174,11 @@ test("サーバーの応答は、4xx も転送もそのまま届き、一度だ�
   await expect(page.locator("body")).toHaveText("moved");
 });
 
-test("手前のものが 5xx を返す間は内蔵の画面が出て、終わると同じアドレスで開き直す", async ({
+test("文書だけが 5xx の間は内蔵の画面が出て、自分では一度だけ読み込み直し、ボタンで開く", async ({
   page,
   site,
 }) => {
-  // 文書だけが 5xx で、version.json は答える。5 分に一度しか読み込み直さず、ボタンは効く。
+  // version.json は答える。
   for (const [status, address] of [
     [500, ADDRESS],
     [502, OTHER],
@@ -195,20 +195,21 @@ test("手前のものが 5xx を返す間は内蔵の画面が出て、終わる
   }
   await expect(page.getByText("まだつながりません。")).toBeVisible({ timeout: 10_000 });
   await page.waitForTimeout(12_000);
-  // 開いた 3 回と、自分で読み込み直した 1 回。
+  // 開いた 3 回と、自分で読み込み直した 1 回。使わない応答を取り消さないと、WebKit は一度多く尋ねる。
   expect(documents(site)).toHaveLength(4);
   site.documents = undefined;
   await again(page).click();
   await expect(rime(page)).toBeAttached();
   await expect(page).toHaveURL(site.origin + ADDRESS);
+});
 
-  // 何もかも 5xx（トンネルの先が切れたとき）。終わると、触らなくても開く。
+test("トンネルの先が切れて何もかも 502 の間も内蔵の画面が出て、終わると触らなくても開く", async ({
+  page,
+  site,
+}) => {
   site.edge = 502;
   await page.goto(site.origin + OTHER);
   await expect(builtIn(page)).toBeVisible();
-  await page.evaluate(() => {
-    sessionStorage.clear();
-  });
   await page.waitForTimeout(4000);
   site.edge = undefined;
   await expect(rime(page)).toBeAttached({ timeout: 15_000 });

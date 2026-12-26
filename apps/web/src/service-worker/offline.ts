@@ -129,6 +129,8 @@ async function answer(
       limit,
     ]);
     if (response === instead || response.status < 500) return response;
+    // Without this WebKit asks for the document once more. Nobody waits for it.
+    void response.body?.cancel().catch(() => {});
     // With the status of that answer, for whoever looks for the cause.
     return new Response(instead.body, { status: response.status, headers: instead.headers });
   } catch {
