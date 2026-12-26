@@ -162,8 +162,16 @@ test("遅い回線: 20 秒でそう言うだけで、続いている読み込み
   await page.clock.fastForward(301_000);
   await page.waitForTimeout(1000);
   expect(site.asked.slice(asked).filter(({ path }) => path === "/" || path === file)).toEqual([]);
+  // ボタンが確かめている間に Rime が始まったら、確かめ終わっても読み込み直さない。
+  const pages: ServerResponse[] = [];
+  site.instead.set("/", (response) => void pages.push(response));
+  await box(page).getByRole("button", { name: "もう一度読み込む" }).click();
+  await expect.poll(() => pages.length).toBe(1);
+  site.instead.delete(file);
   for (const response of held) answer(200, "text/javascript", body)(response);
   await expect(rime(page)).toBeAttached();
   await expect(box(page)).toHaveCount(0);
+  for (const response of pages) answer(200, "text/html", html)(response);
+  await page.waitForTimeout(1500);
   expect(documents(site)).toBe(1);
 });
