@@ -1073,17 +1073,11 @@ async function verifyUnsignedHandoff({
   await deliver(worker, failedRead);
   expect(await jobs.outcome(failedRead)).toMatchObject({ state: "completed" });
 
-  // Ten entries of a later clock count as used, not as free.
   const rollback = await openUnsigned("rolled-back-window");
   const ahead = jobs.api.now() + 60;
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
     lastSeen: ahead,
-    entries: Array.from({ length: 10 }, (_, i) => ({
-      client,
-      eventKind,
-      reservedAt: ahead,
-      job: hex(i + 1),
-    })),
+    entries: [{ client, eventKind, reservedAt: ahead, job: hex(1) }],
   });
   await verifyRetry(worker, rollback);
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {

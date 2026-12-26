@@ -129,23 +129,52 @@ test("a device revoked during the job reserves nothing", async () => {
   expect(await rawGet(db, STORES.permissionLog, table)).toBeUndefined();
 });
 
+/** Ten are noted at 500, one after the other. `ask` is for one more job, or for the one with the given number. */
+async function tenNoted() {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, device, account);
+  let last = 0;
+  const ask = (now: number, number = (last += 1)) =>
+    scopedReserve(db, partition, 1, hex(20 + number), now);
+  for (let count = 0; count < 10; count += 1)
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other
+    expect(await ask(500)).toBe("reserved");
+  return ask;
+}
+
 test.each([
-  ["far behind", 500, 10],
-  ["far ahead, and is right again", 90_000, 100],
+  ["15 seconds", 560, 545],
+  ["a minute", 560, 501],
+  ["ten minutes", 1100, 514],
 ])(
-  "a clock that was %s opens no second ten, and the limit ends a minute after the newest entry",
-  async (_name, now, later) => {
-    const db = tab(freshFactory());
-    await seedCurrentAccount(db, device, account);
-    let number = 20;
-    const ask = (at: number) => scopedReserve(db, partition, 1, hex((number += 1)), at);
-    /* oxlint-disable eslint/no-await-in-loop -- one after the other */
-    expect(await ask(now)).toBe("reserved");
-    for (let count = 1; count < 10; count += 1) expect(await ask(later + count)).toBe("reserved");
-    /* oxlint-enable eslint/no-await-in-loop */
-    expect(await ask(later + 10)).toBe("limit");
-    expect(await ask(now)).toBe("limit");
-    expect(await ask(now + 59)).toBe("limit");
-    expect(await ask(now + 60)).toBe("reserved");
+  "a worker whose clock is ahead by %s gives the others no second ten",
+  async (_name, ahead, now) => {
+    const ask = await tenNoted();
+    expect(await ask(ahead)).toBe("reserved");
+    const others = await Promise.all(Array.from({ length: 9 }, () => ask(now)));
+    expect(others).toEqual(others.map(() => "limit"));
+    // The job of the wrong clock keeps its place when another worker with the right time takes it.
+    expect(await ask(now, 11)).toBe("reserved");
   },
 );
+
+test.each([
+  [15, "reserved"],
+  [16, "limit"],
+])("a request %i seconds behind the newest entry: %s", async (behind, expected) => {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, device, account);
+  expect(await scopedReserve(db, partition, 1, hex(20), 500)).toBe("reserved");
+  expect(await scopedReserve(db, partition, 1, hex(21), 500 - behind)).toBe(expected);
+  // The wrong clock may be the one behind: it holds back nobody else.
+  expect(await scopedReserve(db, partition, 1, hex(22), 501)).toBe("reserved");
+});
+
+test("after a clock that was far ahead the limit holds until the time has almost caught up", async () => {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, device, account);
+  expect(await scopedReserve(db, partition, 1, hex(20), 1100)).toBe("reserved");
+  expect(await scopedReserve(db, partition, 1, hex(21), 500)).toBe("limit");
+  expect(await scopedReserve(db, partition, 1, hex(21), 1084)).toBe("limit");
+  expect(await scopedReserve(db, partition, 1, hex(21), 1085)).toBe("reserved");
+});
