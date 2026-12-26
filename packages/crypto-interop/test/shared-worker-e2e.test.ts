@@ -892,6 +892,15 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         state: "logged_out",
         generation: before.generation + 1,
       });
+      // The server wakes the device for the next request of this app when the unfinished one has ended. The harness takes
+      // each push only once, so the repeated one is handed over here.
+      const repeated = arrivals.get(racing);
+      if (repeated === undefined) throw new Error("Missing racing job");
+      await worker.push(repeated.push);
+      expect(await jobs.outcome(racing)).toMatchObject({
+        state: "completed",
+        session_applied: false,
+      });
       await expect(reload(initialSecret)).rejects.toThrow("secret_invalid");
       await expect(reload(null)).rejects.toThrow("secret_required");
       /* oxlint-enable vitest/no-conditional-expect */

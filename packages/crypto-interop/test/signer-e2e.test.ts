@@ -51,7 +51,7 @@ import {
   device as rosterDevice,
   recover,
 } from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
-import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+import { e2eEnabled, jobOf, launchSignerFixture, rustClient } from "./signer-fixture.ts";
 import { ServerClock } from "../../../apps/web/src/lib/worker/clock.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
@@ -964,8 +964,19 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       const connected = client.connect();
       void connected.catch(() => {});
       await connecting.paused;
-      route = backupOnly;
-      await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
+      // The server wakes no device for the next request yet. One that works on it all the same refuses it.
+      const published = vi.spyOn(pool, "publish");
+      const early = client.signEvent(draft());
+      void early.catch(() => {});
+      const job = jobOf(d1.account, required(published.mock.lastCall)[1].id);
+      published.mockRestore();
+      const outcome = () =>
+        fixture.server.signed(d1.key).request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`);
+      await expect.poll(async () => (await outcome()).state).toBe("open");
+      const deadline = fixture.server.signed().now() + 60;
+      await backup.handlePush({ type: "job", job_id: job, account_id: d1.account, deadline });
+      await expect(early).rejects.toThrow("not_connected");
+      expect(arrivals.map((push) => push.job_id)).not.toContain(job);
       connecting.resume();
       await connected;
       await signedMessage(client, userKey);
