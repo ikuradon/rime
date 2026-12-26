@@ -24,6 +24,10 @@ const LIMIT_MS = 20_000;
  * for `version.json` first, so that a server that answers errors causes no load. When HTML fails although that file
  * arrives, the timers load anew only once in five minutes, and meanwhile their steps stay at 60 s at most, so that the next load
  * is not late. The time of the last one is the one value the page stores.
+ *
+ * A tap on a notice reaches the open window as a message of the worker (`lib/worker/click.ts`), and the worker counts it as
+ * delivered. So the page takes the address of that request as its own: every later load, also of the user, opens it, and
+ * the last tap wins. `REQUEST` is the form that `confirmUrl` writes.
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- the text of one document
 const page = (nonce: string): string => `<!doctype html>
@@ -39,10 +43,15 @@ button{font:inherit;font-weight:700;min-height:2.9rem;margin-top:.1rem;padding:.
 <button type="button">もう一度読み込む</button><p role="status"></p></main>
 <script nonce="${nonce}">
 const MARK = "rime.offline-reload", WAITS = [3, 10, 30, 60, 120, 300];
+const REQUEST = /^[/]confirm[?]account=[0-9a-f]{64}&job=[0-9a-f]{64}&deadline=([0-9]+)$/;
 const status = document.querySelector("[role=status]");
-let step = 0, last = -Infinity, asking = false, timer;
+let step = 0, last = -Infinity, asking = false, leaving = false, timer;
 const rested = () => {
   try { return Math.abs(Date.now() - Number(sessionStorage.getItem(MARK))) > 300000; } catch { return false; }
+};
+const load = () => {
+  leaving = true;
+  location.reload();
 };
 const attempt = async (timed) => {
   if (asking || document.hidden || performance.now() - last < 3000 || (timed && !rested())) return;
@@ -52,7 +61,7 @@ const attempt = async (timed) => {
     const answer = await fetch("/_app/version.json", { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10000) });
     if (answer.ok) {
       try { sessionStorage.setItem(MARK, String(Date.now())); } catch {}
-      location.reload();
+      load();
     }
   } catch {}
   asking = false;
@@ -72,10 +81,21 @@ addEventListener("online", again);
 document.addEventListener("visibilitychange", again);
 document.querySelector("button").addEventListener("click", () => {
   status.textContent = "確かめています…";
-  location.reload();
+  load();
 });
 if (performance.getEntriesByType("navigation")[0]?.type === "reload") status.textContent = "まだつながりません。";
 wait();
+const { serviceWorker } = navigator;
+serviceWorker.addEventListener("message", ({ isTrusted, source, data }) => {
+  if (!isTrusted || source === null || source !== serviceWorker.controller) return;
+  if (data?.type !== "rime.navigate" || typeof data.url !== "string") return;
+  const deadline = Number(REQUEST.exec(data.url)?.[1]);
+  if (!Number.isSafeInteger(deadline) || deadline <= 0) return;
+  history.replaceState(null, "", data.url);
+  try { sessionStorage.removeItem(MARK); } catch {}
+  // A load that is under way still goes to the address before.
+  if (leaving) load(); else again();
+});
 </script></body></html>`;
 
 function builtIn(): Response {

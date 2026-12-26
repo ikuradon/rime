@@ -332,16 +332,24 @@ test.describe("内蔵の画面の間の通知", () => {
     await site.cut();
     await page.goto(site.origin + request("1"));
     await expect(builtIn(page)).toBeVisible();
-    // 前の依頼の文書だけ、いつまでも届かない。
-    const held: string[] = [];
+    // 前の依頼の文書だけ、いつまでも届かない。その開き直しが始まってから押す。
+    const held: (string | undefined)[] = [];
     const html = await readFile(join(root, "index.html"));
     site.documents = (asked, response) => {
-      if (asked.url === request("1")) held.push(asked.url);
-      else response.writeHead(200, { "content-type": "text/html" }).end(html);
+      held.push(asked.url);
+      if (asked.url !== request("1"))
+        response.writeHead(200, { "content-type": "text/html" }).end(html);
     };
+    await page.evaluate((url) => {
+      addEventListener("beforeunload", () => {
+        setTimeout(() => {
+          const message = { type: "rime.navigate", url, attempt: "1" };
+          navigator.serviceWorker.controller?.postMessage({ send: message });
+        }, 1000);
+      });
+    }, request("2"));
     await site.back();
-    await expect.poll(() => held.length, { timeout: 15_000 }).toBeGreaterThan(0);
-    await tapped(page, request("2"));
+    await expect.poll(() => held[0], { timeout: 15_000 }).toBe(request("1"));
     await expect(rime(page)).toBeAttached({ timeout: 5000 });
     await expect(page).toHaveURL(site.origin + request("2"));
   });
