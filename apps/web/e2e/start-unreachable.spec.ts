@@ -28,6 +28,8 @@ interface Site {
   asked: { path: string | undefined; document: boolean; headers: IncomingHttpHeaders }[];
   /** 文書の読み込みへの応答。無ければ製品のファイル。 */
   documents: Answer | undefined;
+  /** すべての要求への状態。手前のものが、製品の代わりに答える。 */
+  edge: number | undefined;
   /** 接続を拒否する。 */
   cut: () => Promise<void>;
   back: () => Promise<void>;
@@ -58,6 +60,7 @@ const test = base.extend<{ before: string; site: Site }>({
       other: "",
       asked: [],
       documents: undefined,
+      edge: undefined,
       async cut() {
         server.close();
         server.closeAllConnections();
@@ -72,7 +75,8 @@ const test = base.extend<{ before: string; site: Site }>({
     server.on("request", (request: IncomingMessage, response: ServerResponse) => {
       const document = request.headers["sec-fetch-mode"] === "navigate";
       site.asked.push({ path: request.url, document, headers: request.headers });
-      if (document && site.documents !== undefined) site.documents(request, response);
+      if (site.edge !== undefined) response.writeHead(site.edge).end("edge");
+      else if (document && site.documents !== undefined) site.documents(request, response);
       else if (request.url === "/service-worker.js" || request.url === "/other/worker.js")
         response
           .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-cache" })
@@ -134,7 +138,7 @@ test("つながらないまま開くと内蔵の画面が出て、つながる�
   expect(kept.filter((type) => type?.includes("html") === true)).toEqual([]);
 });
 
-test("サーバーの応答は、誤りも転送もそのまま届き、一度だけ尋ねる", async ({ page, site }) => {
+test("サーバーの応答は、4xx も転送もそのまま届き、一度だけ尋ねる", async ({ page, site }) => {
   const html = await readFile(join(root, "index.html"), "utf8");
   const own = await page.goto(site.origin + ADDRESS);
   expect(own?.status()).toBe(200);
@@ -146,7 +150,7 @@ test("サーバーの応答は、誤りも転送もそのまま届き、一度�
 
   for (const [status, address] of [
     [404, OTHER],
-    [502, ADDRESS],
+    [403, ADDRESS],
   ] as const) {
     site.documents = (_request, response) => {
       response.writeHead(status, { "content-type": "text/html", "x-from": "proxy" });
@@ -168,6 +172,47 @@ test("サーバーの応答は、誤りも転送もそのまま届き、一度�
   await page.goto(site.origin + OTHER);
   await expect(page).toHaveURL(site.origin + "/moved#job=abc");
   await expect(page.locator("body")).toHaveText("moved");
+});
+
+test("手前のものが 5xx を返す間は内蔵の画面が出て、終わると同じアドレスで開き直す", async ({
+  page,
+  site,
+}) => {
+  // 文書だけが 5xx で、version.json は答える。5 分に一度しか読み込み直さず、ボタンは効く。
+  for (const [status, address] of [
+    [500, ADDRESS],
+    [502, OTHER],
+    [530, ADDRESS],
+  ] as const) {
+    site.documents = (_request, response) => {
+      response.writeHead(status, { "content-type": "text/html" }).end("<h1>edge</h1>");
+    };
+    // oxlint-disable-next-line eslint/no-await-in-loop -- 一つのページで順に開く
+    const answer = await page.goto(site.origin + address);
+    expect(answer?.status()).toBe(status);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- 同上
+    await expect(builtIn(page)).toBeVisible();
+  }
+  await expect(page.getByText("まだつながりません。")).toBeVisible({ timeout: 10_000 });
+  await page.waitForTimeout(12_000);
+  // 開いた 3 回と、自分で読み込み直した 1 回。
+  expect(documents(site)).toHaveLength(4);
+  site.documents = undefined;
+  await again(page).click();
+  await expect(rime(page)).toBeAttached();
+  await expect(page).toHaveURL(site.origin + ADDRESS);
+
+  // 何もかも 5xx（トンネルの先が切れたとき）。終わると、触らなくても開く。
+  site.edge = 502;
+  await page.goto(site.origin + OTHER);
+  await expect(builtIn(page)).toBeVisible();
+  await page.evaluate(() => {
+    sessionStorage.clear();
+  });
+  await page.waitForTimeout(4000);
+  site.edge = undefined;
+  await expect(rime(page)).toBeAttached({ timeout: 15_000 });
+  await expect(page).toHaveURL(site.origin + OTHER);
 });
 
 test("応答が無ければ 20 秒で内蔵の画面を出し、前面に戻るとすぐに開き直す", async ({
