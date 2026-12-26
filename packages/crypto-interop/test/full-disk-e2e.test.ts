@@ -45,9 +45,12 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
   let fixture: Fixture;
   let phone: Awaited<ReturnType<typeof connectPhone>>;
   const trusted = getCACertificates("default");
-  /** The write that finds the disk full, and the job it belongs to. */
+  /** The write that finds the disk full. */
   let next: (typeof writes)[number] | undefined;
+  /** The job of the call that found the disk full. The phone also asks about earlier jobs, to close their notices. */
   let job = "";
+  /** The job that the phone took up last. A call that writes the log does not name its job. */
+  let claimed = "";
   /** The next answer is stored, but the disk is full before `local.db` can confirm it. */
   let unconfirmed = false;
   /** The jobs whose write found the disk full. */
@@ -63,13 +66,16 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
       transport(input, init) {
         const path = new URL(input instanceof Request ? input.url : input).pathname;
         const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
-        job = /^\/v1\/jobs\/([0-9a-f]{64})\//u.exec(path)?.[1] ?? job;
+        const id = /^\/v1\/jobs\/([0-9a-f]{64})\//u.exec(path)?.[1];
         const call = /"step":"([a-z_]+)"/u.exec(body)?.[1] ?? path.split("/").at(-1);
+        if (id !== undefined && call === "claim") claimed = id;
         if (next !== undefined && call === next.call) {
+          job = id ?? claimed;
           fixture.fullDisk(true, next.after);
           next = undefined;
         }
         if (unconfirmed && call === "complete") {
+          job = id ?? claimed;
           fixture.fullDiskAfterResponse(/"content":"([^"]+)"/u.exec(body)?.[1] ?? "no response");
           unconfirmed = false;
         }
@@ -120,7 +126,6 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
       return event;
     });
     await expect.poll(() => fixture.server.unconfirmed(), SETTLED).toBe(true);
-    const id = job;
     await expect.poll(ready, SETTLED).toBe("failing");
     // The server publishes every second, and checks its disk every five seconds.
     await setTimeout(7000);
@@ -130,7 +135,7 @@ describe.skipIf(!e2eEnabled || process.platform !== "linux")("a server whose dis
     await freeSpace(false);
     expect(verifyEvent(await answer)).toBe(true);
     expect(fixture.server.unconfirmed()).toBe(false);
-    await expect(jobs().outcome(id)).resolves.toMatchObject({ state: "completed" });
+    await expect(jobs().outcome(job)).resolves.toMatchObject({ state: "completed" });
   }, 60_000);
 
   describe.each([{ restart: false }, { restart: true }])("restart: $restart", ({ restart }) => {

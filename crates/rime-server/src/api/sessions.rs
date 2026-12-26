@@ -3,7 +3,7 @@ use axum::{
   http::Method,
   response::{IntoResponse as _, Response},
 };
-use rime_api::{ClientState, EndSessionRequest, ErrorCode, SessionEnd, StartSessionRequest};
+use rime_api::{ClientState, EndSessionRequest, ErrorCode, Hex32, SessionEnd, StartSessionRequest};
 
 use crate::store::{Id, Operation, hash, sessions::SessionChange};
 
@@ -12,6 +12,14 @@ use super::{Api, Failure, jobs::job_failure};
 pub(super) enum Route {
   List,
   Change(SessionChange),
+  Ticket,
+}
+
+/// Not in `rime-api`: a change there makes new sync rules, and every device then stops signing until
+/// the user opens Rime on it.
+#[derive(serde::Serialize)]
+struct ConnectTicket {
+  ticket: Hex32,
 }
 
 pub(super) fn route(method: &Method, target: &str, body: &[u8]) -> Result<Option<Route>, Failure> {
@@ -20,6 +28,12 @@ pub(super) fn route(method: &Method, target: &str, body: &[u8]) -> Result<Option
   }
   if method != Method::POST {
     return Ok(None);
+  }
+  if target == "/v1/connect-tickets" {
+    if !body.is_empty() {
+      return Err(ErrorCode::BadRequest.into());
+    }
+    return Ok(Some(Route::Ticket));
   }
   let (account, client, op_id, expected, state) = match target {
     "/v1/sessions" => {
@@ -77,6 +91,11 @@ pub(super) async fn handle(api: &Api, key: Id, route: Route) -> Result<Response,
       .change_session(key, change, clock)
       .await
       .map(|reply| Json(reply).into_response()),
+    Route::Ticket => api
+      .store
+      .issue_ticket(key, clock)
+      .await
+      .map(|ticket| Json(ConnectTicket { ticket }).into_response()),
   }
   .map_err(|error| job_failure(error, api.clock.now()))
 }

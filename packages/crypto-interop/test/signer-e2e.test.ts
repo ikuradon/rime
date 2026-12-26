@@ -51,7 +51,7 @@ import {
   device as rosterDevice,
   recover,
 } from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
-import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+import { e2eEnabled, jobOf, launchSignerFixture, rustClient } from "./signer-fixture.ts";
 import { ServerClock } from "../../../apps/web/src/lib/worker/clock.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
@@ -384,6 +384,8 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   let intercept = forwardJob;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
+  // Each ticket makes an address, and so a connection, of its own. An unused one must not count for the next tests.
+  pool.idleTimeout = 500;
   const notify: { device: number; message: PushMessage; result: PushResult }[] = [];
   const arrivals: JobPush[] = [];
 
@@ -688,12 +690,13 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
 
   test("js_switch_relays_success and js_switch_relays_failure", async () => {
     const client = await bunker();
+    const issued = [...client.bp.relays];
     try {
       candidates = [`${fixture.external}-unavailable`];
       expect(await client.sendRequest("switch_relays", [])).toBe("null");
       expect(await client.switchRelays()).toBe(false);
       await client.ping();
-      expect(client.bp.relays).toEqual([fixture.builtin]);
+      expect(client.bp.relays).toEqual(issued);
       candidates = [fixture.external, "ws://127.0.0.1:1/relay"];
       expect(await client.switchRelays()).toBe(true);
       expect(client.bp.relays).toEqual([fixture.external]);
@@ -961,8 +964,19 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       const connected = client.connect();
       void connected.catch(() => {});
       await connecting.paused;
-      route = backupOnly;
-      await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
+      // The server wakes no device for the next request yet. One that works on it all the same refuses it.
+      const published = vi.spyOn(pool, "publish");
+      const early = client.signEvent(draft());
+      void early.catch(() => {});
+      const job = jobOf(d1.account, required(published.mock.lastCall)[1].id);
+      published.mockRestore();
+      const outcome = () =>
+        fixture.server.signed(d1.key).request<JobOutcome>("GET", `/v1/jobs/${job}/outcome`);
+      await expect.poll(async () => (await outcome()).state).toBe("open");
+      const deadline = fixture.server.signed().now() + 60;
+      await backup.handlePush({ type: "job", job_id: job, account_id: d1.account, deadline });
+      await expect(early).rejects.toThrow("not_connected");
+      expect(arrivals.map((push) => push.job_id)).not.toContain(job);
       connecting.resume();
       await connected;
       await signedMessage(client, userKey);

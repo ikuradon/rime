@@ -333,3 +333,61 @@ async fn pruned_logouts_reset_the_generation_and_only_saved_successes_replay() {
     (ClientState::Known, 1)
   );
 }
+
+#[tokio::test]
+async fn a_device_gets_a_ticket_for_its_own_signer_only() {
+  let f = Fixture::new().await;
+  let ask = async |device: &DeviceKey| {
+    let now = f.files.clock.now();
+    signed_at(
+      &f.app,
+      device,
+      "POST",
+      "/v1/connect-tickets",
+      Vec::new(),
+      now,
+    )
+    .await
+  };
+  let ticket = async |device: &DeviceKey| {
+    let reply: serde_json::Value = ok(&ask(device).await);
+    reply["ticket"].as_str().unwrap().to_owned()
+  };
+  let (second, _, _) = f.second_device().await;
+  let other = DeviceKey::generate(&mut OsRng);
+  create(&f.app, &other).await;
+  for purpose in [KeyPurpose::User, KeyPurpose::Signer] {
+    let (enrollment, key) = dkg(&f.app, &other, purpose).await;
+    activate(&f.app, &other, &enrollment, &key).await;
+  }
+
+  // The end, then a MAC over the signer and the end.
+  let own = ticket(&f.device).await;
+  let (end, mac) = own.split_at(16);
+  assert_eq!(
+    u64::from_str_radix(end, 16).unwrap(),
+    f.files.clock.now() + 20 * 60
+  );
+  assert_eq!(ticket(&second).await, own);
+  let foreign = ticket(&other).await;
+  assert_eq!(&foreign[..16], end);
+  assert_ne!(&foreign[16..], mac);
+
+  let unknown = DeviceKey::generate(&mut OsRng);
+  failure(
+    &ask(&unknown).await,
+    StatusCode::UNAUTHORIZED,
+    ErrorCode::Unauthorized,
+  );
+  f.main()
+    .execute(
+      "UPDATE devices SET state = 'revoked' WHERE device_key = ?1",
+      [key_id(&second).to_bytes()],
+    )
+    .unwrap();
+  failure(
+    &ask(&second).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+}

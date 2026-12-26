@@ -282,6 +282,11 @@ impl Database {
   }
 
   fn cursor_signer(&self, account: Id) -> Result<CursorSigner> {
+    CursorSigner::new(&self.mac_secret()?, account)
+  }
+
+  /// The secret of every MAC that this server alone makes and checks. Each use has its own label.
+  pub(super) fn mac_secret(&self) -> Result<Zeroizing<Vec<u8>>> {
     let id = self.id;
     let binding = Binding {
       table: CURSOR_KEYS,
@@ -296,7 +301,7 @@ impl Database {
         |row| row.get(0),
       )
       .optional()?;
-    let secret = if let Some(envelope) = envelope {
+    Ok(if let Some(envelope) = envelope {
       self.keys.open(binding, &envelope)?
     } else {
       let secret = Zeroizing::new(random::<32>()?);
@@ -306,8 +311,7 @@ impl Database {
         params![id, CURSOR_PURPOSE, envelope],
       )?;
       Zeroizing::new(secret.to_vec())
-    };
-    CursorSigner::new(&secret, account)
+    })
   }
 }
 

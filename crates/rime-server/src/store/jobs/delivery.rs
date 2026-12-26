@@ -13,13 +13,20 @@ pub(super) const JOB_LIFETIME: u64 = 120;
 /// How often one wait (one fence) can be announced again because an attempt on it ended unfinished.
 const APPROVAL_REPEATS: u32 = 5;
 
+/// SQL for whether the sender of job `j` is connected to its signer.
+macro_rules! connected {
+  () => {
+    "EXISTS (SELECT 1 FROM job_client_sessions c WHERE c.signer_key = j.signer_key
+       AND c.client_key = j.client_key AND c.state = 'known')"
+  };
+}
+
 /// SQL for the line in which the device lets job `j` wait: its app, or zeros for
 /// every sender that is not connected. Otherwise a stranger with many keys would
 /// get as many turns as many apps.
 macro_rules! lane {
   () => {
-    "iif(EXISTS (SELECT 1 FROM job_client_sessions c WHERE c.signer_key = j.signer_key
-       AND c.client_key = j.client_key AND c.state = 'known'), j.client_key, zeroblob(32))"
+    concat!("iif(", connected!(), ", j.client_key, zeroblob(32))")
   };
 }
 
@@ -310,6 +317,11 @@ impl Database {
       return Err(JobError::Unavailable);
     }
     let candidates = {
+      // Pushes can overtake each other. A sender that is not connected gets them one request at a
+      // time, so a device never judges what an app sent right after its `connect` before that. One
+      // that waits for the user has been judged and holds back nothing.
+      // The search for an older request must read the open jobs only, not two days of closed ones, so
+      // it names the partial index. That one applies only if all three of its states are listed.
       let mut statement = self.main.prepare(concat!(
         "SELECT j.id, j.account_id, j.deadline, d.device_key, ",
         lane!(),
@@ -325,6 +337,14 @@ impl Database {
              OR (j.state = 'queued' AND j.next_push_at <= ?1
                AND (p.sent_at IS NULL OR p.sent_at + ?2 <= ?1))
            )
+           AND (",
+        connected!(),
+        " OR NOT EXISTS (
+             SELECT 1 FROM jobs o INDEXED BY jobs_deadline
+             WHERE o.signer_key = j.signer_key AND o.client_key = j.client_key AND o.rowid < j.rowid
+               AND o.outbound_device IS NULL AND o.deadline > ?1
+               AND o.state IN ('queued', 'leased', 'awaiting_approval') AND o.state <> 'awaiting_approval'
+           ))
          ORDER BY coalesce(j.next_push_at, j.deadline), p.sent_at, j.id, d.device_key",
       ))?;
       let mut rows = statement.query(params![now, PUSH_INTERVAL, PUSH])?;
