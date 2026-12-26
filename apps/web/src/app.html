@@ -27,6 +27,8 @@
         const MARK = "rime.offline-reload";
         const WAITS = [3, 10, 30, 60, 120, 300];
         const FILES = /(?<=")\/_app\/immutable\/(entry|nodes|chunks)\/[\w.-]+\.js(?=")/g;
+        const JS = /^(text|application)\/(x-)?(java|ecma)script/i;
+        const REQUEST = /^\/confirm\?account=[\da-f]{64}&job=[\da-f]{64}&deadline=[1-9]\d{0,14}$/;
         const LOST =
           /^(Failed to fetch dynam|Importing a module|error loading dynam)|JavaScript MIME type/;
         const TEXTS = {
@@ -40,14 +42,21 @@
         const box = document.getElementById("start-failed").content.firstElementChild;
         const [title, text, button, status] = box.children;
         let step = 0;
-        let failure, asking, timer;
+        let failure, asking, leaving, tapped, timer;
         const started = () => document.querySelector(".app-root > :not(script)") !== null;
         const rested = () => {
           try {
-            return Math.abs(Date.now() - Number(sessionStorage.getItem(MARK))) > 300000;
+            return tapped || Math.abs(Date.now() - Number(sessionStorage.getItem(MARK))) > 300000;
           } catch {
             return false;
           }
+        };
+        // The worker counts a tap on a notice as delivered, so every later load opens the request of the last one.
+        const move = () => {
+          if (!tapped || !box.isConnected || started()) return;
+          history.replaceState(null, "", tapped);
+          step = 0;
+          leaving ? location.reload() : void check();
         };
         const show = (kind, note = "") => {
           [title.textContent, text.textContent] = TEXTS[kind].split("|");
@@ -56,18 +65,17 @@
           document.body.append(box);
           const hide = () => started() && box.remove();
           new MutationObserver(hide).observe(document.body, { childList: true, subtree: true });
+          move();
         };
         const get = async (file, cache, type) => {
           const answer = await fetch(file, { cache, signal: AbortSignal.timeout(20000) });
-          const good = answer.ok && answer.headers.get("content-type")?.includes(type);
-          return good ? answer.text() : "";
+          return answer.ok && type.test(answer.headers.get("content-type")) ? answer.text() : "";
         };
         const arrived = async () => {
-          const files = [...new Set((await get("/", "no-store", "html")).match(FILES))];
+          const files = [...new Set((await get("/", "no-store", /^text\/html\b/i)).match(FILES))];
           const found = files.map(
             async (file) =>
-              (await get(file, "default", "javascript").catch(() => "")) ||
-              get(file, "reload", "javascript"),
+              (await get(file, "default", JS).catch(() => "")) || get(file, "reload", JS),
           );
           return files.length > 0 && (await Promise.all(found)).every(Boolean);
         };
@@ -80,6 +88,7 @@
           if (started()) return;
           if (there && (pressed || (rested() && !document.hidden))) {
             if (!pressed) sessionStorage.setItem(MARK, Date.now());
+            leaving = true;
             return location.reload();
           }
           show(
@@ -99,6 +108,13 @@
         setTimeout(() => failure || started() || show("slow"), 20000);
         button.addEventListener("click", () => void check(true));
         document.addEventListener("visibilitychange", () => void check());
+        navigator.serviceWorker?.addEventListener("message", (tap) => {
+          if (!tap.isTrusted || !tap.source || tap.source !== tap.target.controller) return;
+          if (tap.data?.type !== "rime.navigate" || typeof tap.data.url !== "string") return;
+          if (!REQUEST.test(tap.data.url)) return;
+          tapped = tap.data.url;
+          move();
+        });
       }
     </script>
     <div class="app-root">%sveltekit.body%</div>
