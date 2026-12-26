@@ -1078,7 +1078,7 @@ async function verifyUnsignedHandoff({
   const ahead = jobs.api.now() + 60;
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
     lastSeen: ahead,
-    entries: [{ client, eventKind, reservedAt: ahead, job: hex(1) }],
+    entries: [{ client, eventKind, reservedAt: ahead, job: rollback }],
   });
   await verifyRetry(worker, rollback);
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {

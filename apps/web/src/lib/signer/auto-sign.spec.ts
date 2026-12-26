@@ -129,32 +129,72 @@ test("a device revoked during the job reserves nothing", async () => {
   expect(await rawGet(db, STORES.permissionLog, table)).toBeUndefined();
 });
 
-/** Ten are noted at 500, one after the other. `ask` is for one more job, or for the one with the given number. */
-async function tenNoted() {
+/** `check` is one check of a job, `passes` both: the one of the decision and the one right before the signature. */
+async function limited(saved?: object) {
   const db = tab(freshFactory());
   await seedCurrentAccount(db, device, account);
+  if (saved !== undefined) await rawPut(db, STORES.permissionLog, table, saved);
   let last = 0;
-  const ask = (now: number, number = (last += 1)) =>
+  const check = (now: number, number = (last += 1)) =>
     scopedReserve(db, partition, 1, hex(20 + number), now);
-  for (let count = 0; count < 10; count += 1)
+  const passes = async (now: number, later = now) => {
+    const number = (last += 1);
+    return (await check(now, number)) === "reserved" && (await check(later, number)) === "reserved";
+  };
+  /** How many of `count` new jobs pass, one after the other. */
+  const signed = async (count: number, now: number) => {
+    let sum = 0;
     // oxlint-disable-next-line eslint/no-await-in-loop -- one after the other
-    expect(await ask(500)).toBe("reserved");
-  return ask;
+    for (let index = 0; index < count; index += 1) sum += Number(await passes(now));
+    return sum;
+  };
+  return { db, check, passes, signed };
 }
+
+test("a job that was given back before its signature counts for a minute from the check that let it sign", async () => {
+  const { check, signed } = await limited();
+  expect(await check(500, 90)).toBe("reserved");
+  endWrites(Infinity);
+  expect(await check(501, 90)).toBe("none");
+  endWebkit();
+  expect(await check(515, 90)).toBe("reserved");
+  expect(await signed(10, 561)).toBe(9);
+  expect(await signed(1, 574)).toBe(0);
+  expect(await signed(1, 575)).toBe(1);
+});
+
+test("a clock that goes back between the two checks of a job meets the ten of its own minute", async () => {
+  const { passes, signed } = await limited();
+  expect(await signed(10, 500)).toBe(10);
+  expect(await passes(560, 558)).toBe(false);
+  expect(await passes(560, 559)).toBe(false);
+  expect(await passes(560, 560)).toBe(true);
+});
+
+test("a table of an older build does not hold what that build dropped", async () => {
+  // It noted ten of kind 1 at 500, and dropped them when it noted another kind at 560.
+  const other = { client, eventKind: 2, reservedAt: 560, job: hex(80) };
+  const { signed } = await limited({ lastSeen: 560, entries: [other] });
+  expect(await signed(1, 558)).toBe(0);
+  // That stays known when this build has written the table.
+  expect(await signed(1, 561)).toBe(1);
+  expect(await signed(1, 559)).toBe(0);
+  expect(await signed(10, 560)).toBe(9);
+});
 
 test.each([
   ["15 seconds", 560, 545],
   ["a minute", 560, 501],
   ["ten minutes", 1100, 514],
 ])(
-  "a worker whose clock is ahead by %s gives the others no second ten",
+  "a worker whose clock is ahead by %s gives nobody else a second ten",
   async (_name, ahead, now) => {
-    const ask = await tenNoted();
-    expect(await ask(ahead)).toBe("reserved");
-    const others = await Promise.all(Array.from({ length: 9 }, () => ask(now)));
-    expect(others).toEqual(others.map(() => "limit"));
-    // The job of the wrong clock keeps its place when another worker with the right time takes it.
-    expect(await ask(now, 11)).toBe("reserved");
+    const { check, signed } = await limited();
+    expect(await signed(10, 500)).toBe(10);
+    expect(await check(ahead, 90)).toBe("reserved");
+    expect(await signed(9, now)).toBe(0);
+    // Not even the job of the wrong clock, when a worker with the right time takes it.
+    expect(await check(now, 90)).toBe("limit");
   },
 );
 
