@@ -55,7 +55,7 @@ const STATUSES: Readonly<Record<ClientStatusId, Omit<ClientStatus, "id">>> = {
     label: "つなぎ直しが必要",
     tone: "warn",
     detail:
-      "サーバにこの接続の記録がなく、このアプリからの依頼は届きません。使うには、アプリ側でつなぎ直してください。",
+      "サーバにこのアプリの記録がなく、依頼が届かなくなることがあります。使い続けるには、アプリ側でつなぎ直してください。",
     ended: false,
   },
   reauthorize: {

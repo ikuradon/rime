@@ -815,7 +815,9 @@ test("each state is named in words, and ended connections are kept apart", async
   expect(clientCard(key(2)).getByText(/新しい依頼も届きません/u)).toBeTruthy();
   expect(clientCard(key(3)).getByText(/アプリ側でつなぎ直してください/u)).toBeTruthy();
   expect(
-    clientCard(key(4)).getByText(/依頼は届きません。.*アプリ側でつなぎ直してください/u),
+    clientCard(key(4)).getByText(
+      /依頼が届かなくなることがあります。.*アプリ側でつなぎ直してください/u,
+    ),
   ).toBeTruthy();
   // ログアウト済みは「終了した接続」に分け、署名の操作を出さない。
   const endedList = screen.getByRole("list", { name: "終了した接続の一覧" });
