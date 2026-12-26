@@ -63,18 +63,43 @@ export function hasKit(list: DeviceList): boolean {
   return list.devices.some((device) => device.kind === "recovery_kit" && device.state === "active");
 }
 
-/** この端末より後に加わった、有効なブラウザがある（Safari のタブから追加した、ホーム画面の Rime）。 */
-export function addedAfter(list: DeviceList, self: string): boolean {
+/** この端末のほかの、有効なブラウザ。どれがホーム画面の Rime か、今も手元で動くかは、一覧からは分からない。 */
+export function otherBrowsers(list: DeviceList, self: string): DeviceInfo[] {
+  return list.devices.filter(
+    (device) =>
+      device.device_key !== self && device.kind === "browser" && device.state === "active",
+  );
+}
+
+/** 有効な端末とキットの鍵。確かめた結果が、今の一覧についてのものかを比べる。 */
+export function activeKeys(list: DeviceList): string {
+  return list.devices
+    .filter((device) => device.state === "active")
+    .map((device) => device.device_key)
+    .toSorted()
+    .join();
+}
+
+/**
+ * この端末より後に加わった、有効なブラウザ。この復旧の後に利用者が開いて加えたので、手元にある。前からあるブラウザは、
+ * 失くしたものや壊れたものでありうる（t549）。時刻は秒までなので、同じ秒に加わったものは、後とは言えない。
+ */
+export function addedAfter(list: DeviceList, self: string): DeviceInfo[] {
   const since = list.devices.find((device) => device.device_key === self)?.created_at;
-  return (
-    since !== undefined &&
-    list.devices.some(
-      (device) =>
-        device.device_key !== self &&
-        device.kind === "browser" &&
-        device.state === "active" &&
-        device.created_at >= since,
-    )
+  return since === undefined
+    ? []
+    : otherBrowsers(list, self).filter((device) => device.created_at > since);
+}
+
+/**
+ * この端末を失効させても、ほかの端末が許可を失わないか。検証した権限ログの今の世代のメンバー（`members`）に、一覧の
+ * ほかの有効な端末とキットがすべて入っているときだけ真。入っていない端末は許可の鍵をまだ持たず、この端末が最後の
+ * 渡し手なら、先に失効させると誰も渡せなくなる（t549）。
+ */
+export function handedOver(list: DeviceList, self: string, members: ReadonlySet<string>): boolean {
+  return list.devices.every(
+    (device) =>
+      device.device_key === self || device.state !== "active" || members.has(device.device_key),
   );
 }
 
