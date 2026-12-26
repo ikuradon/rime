@@ -141,12 +141,15 @@ async fn stored_pushes_and_answers_leave_without_waiting_for_the_timer() {
   let (first, answer_first) = at_once("push", pushes.recv()).await.unwrap();
 
   // A request that arrives while a batch is out waits for that batch, and for nothing else.
+  // It comes from another sender: the next one of the same sender waits until the first is answered.
+  let own = std::mem::replace(&mut client.keys, Keys::generate());
   client.request("second").await;
-  let due = || f.store.due_jobs(1, f.files.clock.clone());
-  while due().await.unwrap().is_empty() {}
+  client.keys = own;
+  let due = |limit| f.store.due_jobs(limit, f.files.clock.clone());
+  while due(1).await.unwrap().is_empty() {}
   // Taking and sending a push needs only a few turns of the store's one writer. A second batch gets enough of them here.
   for _ in 0..10 {
-    assert_eq!(due().await.unwrap().len(), 1);
+    assert_eq!(due(1).await.unwrap().len(), 1);
   }
   assert!(pushes.try_recv().is_err(), "two batches at once");
   answer_first.send(PushOutcome::Accepted).unwrap();
@@ -159,12 +162,23 @@ async fn stored_pushes_and_answers_leave_without_waiting_for_the_timer() {
   let claim = f.claim_http(first).await;
   ok::<JobStepReply>(&f.job_post(first, "steps", &bind(&claim, 1, 2)).await);
   register_authorization(&f, first, &claim, head, version, None).await;
+  client.request("next").await;
+  while due(2).await.unwrap().is_empty() {}
+  for _ in 0..10 {
+    assert_eq!(due(2).await.unwrap().len(), 1);
+  }
+  assert!(pushes.try_recv().is_err(), "two requests of one new sender");
+  f.files.clock.set(NOW + 8);
   let done: JobCompleted = ok(&f.job_post(first, "complete", &f.completion(&claim)).await);
   let answer = at_once("answer", client.next()).await;
   assert_eq!(answer[2]["id"], json!(done.event_id));
+  let (next, answer_next) = at_once("push after an answer", pushes.recv())
+    .await
+    .unwrap();
+  assert!(next != first && next != second);
+  answer_next.send(PushOutcome::Accepted).unwrap();
 
   // A device that gives up its job is woken again, once the 15 seconds between its pushes are over.
-  f.files.clock.set(NOW + 8);
   let claim = f.claim_http(second).await;
   f.files.clock.set(NOW + 15);
   let release = JobRelease {
