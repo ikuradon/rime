@@ -143,6 +143,21 @@ impl Store {
       .job_work(clock, move |db, now| db.change_session(key, &change, now))
       .await
   }
+
+  /// A ticket for the relay address of a bunker URI, for an active device of the signer's account.
+  pub(crate) async fn issue_ticket(&self, key: Id, clock: Arc<dyn Clock>) -> JobResult<Hex32> {
+    self
+      .job_work(clock, move |db, now| {
+        let (_, signer) = db.session_authority(key, now)?;
+        let signer = signer.ok_or(JobError::Forbidden)?;
+        Ok(crate::relay::ticket::issue(
+          &db.mac_secret()?,
+          &signer,
+          now,
+        )?)
+      })
+      .await
+  }
 }
 
 impl Database {

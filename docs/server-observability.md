@@ -118,7 +118,7 @@ Sentry の自動連携と `send_default_pii` は無効。Sentry の独立した 
 プロキシ環境変数とリダイレクトは使わない。
 
 端末の持ち分・鍵、`nsec`、復旧キット、nonce、イベントの中身や `content`、
-NIP-44/04 の平文や暗号文、bunker URI の secret、招待コード、セッショントークン、
+NIP-44/04 の平文や暗号文、bunker URI の secret と券、招待コード、セッショントークン、
 Push 購読の endpoint や鍵、クライアントの接続元 IP はメトリクス、除去済みログ、Sentry に含めない。
 Alloy のログ収集には `RIME_JSON_LOGS=1` のデーモンの標準出力を使う。既定のローカル診断出力や
 招待を作成する管理コマンドの出力はオペレーターが確認する。

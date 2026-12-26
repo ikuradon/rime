@@ -435,6 +435,7 @@ impl Database {
     super::clear_lease(&tx, job.id, "cancelled", Some(now))?;
     tx.commit()?;
     self.job_wakes.answers.notify_one();
+    self.job_wakes.pushes.notify_one();
     self.prune_job_nonces(lease.id)?;
     Ok(JobCompleted {
       event_id: input.event.id,
@@ -555,6 +556,7 @@ impl Database {
     }
     self.confirm_terminal_choice(seq)?;
     self.job_wakes.answers.notify_one();
+    self.job_wakes.pushes.notify_one();
     // The committed transaction removed the nonce references. A local
     // cleanup failure leaves unreachable envelopes for startup to prune.
     if let Err(error) = self.prune_job_nonces(lease.id) {
@@ -766,6 +768,7 @@ impl Database {
     }
     self.confirm_terminal_choice(seq)?;
     self.job_wakes.answers.notify_one();
+    self.job_wakes.pushes.notify_one();
     if let Some(lease) = job.lease {
       self.prune_job_nonces(lease.id)?;
     }

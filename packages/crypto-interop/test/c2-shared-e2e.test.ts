@@ -94,7 +94,7 @@ import {
 } from "../../../apps/web/src/lib/worker/shared-mailbox.ts";
 import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
-import { e2eEnabled, launchSignerFixture, rustSession } from "./signer-fixture.ts";
+import { e2eEnabled, jobOf, launchSignerFixture, rustSession } from "./signer-fixture.ts";
 
 const WAIT = 120_000;
 const draft = (content = "signed via Rime shared") => ({
@@ -317,6 +317,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   let afterRead: ((device: number) => Promise<void>) | undefined;
   const trusted = getCACertificates("default");
   const pool = new SimplePool({ enablePing: false });
+  // Each ticket makes an address, and so a connection, of its own. An unused one must not count for the next tests.
+  pool.idleTimeout = 500;
   const units = new Map<
     number,
     {
@@ -1683,12 +1685,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   test("js_switch_relays_success and js_switch_relays_failure", async () => {
     const relay = ownUrl("switch");
     const client = await bunker();
+    const issued = [...client.bp.relays];
     try {
       candidates = [`${fixture.external}-unavailable`];
       expect(await client.sendRequest("switch_relays", [])).toBe("null");
       expect(await client.switchRelays()).toBe(false);
       await client.ping();
-      expect(client.bp.relays).toEqual([fixture.builtin]);
+      expect(client.bp.relays).toEqual(issued);
       candidates = [relay, "ws://127.0.0.1:1/relay"];
       expect(await client.switchRelays()).toBe(true);
       expect(client.bp.relays).toEqual([relay]);
@@ -3857,17 +3860,30 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     expect((await jobOutcome(job)).state).toBe("completed");
   }
 
-  /** Sends a request that device 2 alone decides and completes; resolves to the client's error text. */
+  /**
+   * Sends a request that device 2 alone decides and completes; resolves to the client's error text. One that is not
+   * `announced` gets no push from the server and is handed to the device here.
+   */
   async function decidedElsewhere(
     request: () => Promise<unknown>,
+    announced = true,
   ): Promise<{ answer: Promise<string> }> {
     route = (device) => device === 2;
     const seen = seenJobs();
+    const published = vi.spyOn(pool, "publish");
     const answer = request().then(
       () => "signed",
       (error: unknown) => (error instanceof Error ? error.message : String(error)),
     );
-    const job = await nextJob(seen);
+    const own = jobOf(accountId, required(published.mock.lastCall, "request")[1].id);
+    published.mockRestore();
+    const job = announced ? await nextJob(seen) : own;
+    if (!announced) {
+      await expect.poll(async () => (await jobOutcome(job)).state).toBe("open");
+      const deadline = fixture.server.signed().now() + 60;
+      await handle(2, { type: "job", job_id: job, account_id: accountId, deadline });
+      expect(newJobs(seen)).toEqual([]);
+    }
     await expect
       .poll(
         () =>
@@ -3892,9 +3908,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       const connected = client.connect();
       void connected.catch(() => {});
       await connecting.paused;
-      // The connect decision is in the log but its response is not complete: the other device decides
-      // the next request as not connected.
-      const early = await decidedElsewhere(() => client.signEvent(draft()));
+      // The connect decision is in the log but its response is not complete. The server wakes no device for the
+      // next request yet, and one that works on it all the same decides it as not connected.
+      const early = await decidedElsewhere(() => client.signEvent(draft()), false);
       connecting.resume();
       await finishOnPrimary(await connecting.paused);
       await connected;

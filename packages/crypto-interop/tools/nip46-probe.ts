@@ -160,7 +160,7 @@ for (const name of ["debug", "log", "info", "warn", "error"] as const) {
   console[name] = () => {};
 }
 
-/** 試験で使う Relay の形だけを受ける: wss://（ローカルの試験だけ ws://127.x）、認証情報・クエリ・ハッシュなし。 */
+/** 試験で使う Relay の形だけを受ける: wss://（ローカルの試験だけ ws://127.x）、認証情報・ハッシュなし、クエリは券（`t`）だけ。 */
 function checkRelays(relays: string[]): string[] {
   for (const relay of relays) {
     let url: URL;
@@ -174,11 +174,11 @@ function checkRelays(relays: string[]): string[] {
       (url.protocol !== "wss:" && !local) ||
       url.username !== "" ||
       url.password !== "" ||
-      url.search !== "" ||
+      [...url.searchParams.keys()].some((name) => name !== "t") ||
       url.hash !== ""
     ) {
       throw new UsageError(
-        "a relay URL must be wss:// (or ws://127.x for a local rehearsal) with no credentials, query or fragment (the value is not shown)",
+        "a relay URL must be wss:// (or ws://127.x for a local rehearsal) with no credentials, no fragment and no query but the ticket (the value is not shown)",
       );
     }
   }
