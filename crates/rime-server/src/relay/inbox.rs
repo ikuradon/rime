@@ -6,6 +6,7 @@ use std::{
 };
 
 use nostr::prelude::{Event, EventId, PublicKey, Timestamp};
+use rime_api::ClientState;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::ports::{KnownClients, RelayRef};
@@ -24,12 +25,16 @@ const CONNECTION_CAPACITY: &str = "rate-limited: signer-client rate table is ful
 const CONNECTION_PER_SECOND: u32 = 2;
 const CONNECTION_BURST: u32 = 120;
 const LOGIN_BURST: u32 = 4;
+/// For everybody who may not ring. It does not say why: a stranger learns nothing about who is
+/// connected, logged out or blocked, nor whether a ticket was old or never valid.
+const REFUSED: &str =
+  "restricted: this app is not connected to the signer; connect it again with a new link from Rime";
 const NOT_CONNECTED: &str =
   "rate-limited: too many requests from apps that are not connected to this signer";
-/// All senders that are not connected to a signer, together: 4 at once by default, then one every
-/// 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs can stand before a
-/// connected app's request. A phone that takes two seconds for each still answers the app within 30
-/// seconds.
+/// All senders that may ring without being connected to a signer, together: 4 at once by default,
+/// then one every 20 seconds. A request waits for at most 120 seconds, so at most 10 of theirs can
+/// stand before a connected app's request. A phone that takes two seconds for each still answers the
+/// app within 30 seconds.
 const STRANGERS_REFILL: u32 = 20;
 /// One key of theirs: three quarters of that at once, by default 3 for a connect that is tried three
 /// times, then one a minute. So from a setting of 4 on, one key cannot take every place.
@@ -55,6 +60,23 @@ pub(super) struct Inbox {
   state: Mutex<RequestState>,
   queue_full: AtomicU64,
   pressure: AtomicU64,
+}
+
+/// The connection a request came over.
+pub(super) struct Sender {
+  pub ip: IpAddr,
+  /// It has a valid ticket for the signer. That lets a sender ring that is not connected, and nothing
+  /// more: it proves no connection, no permission and no bunker secret.
+  pub ticketed: bool,
+}
+
+impl From<IpAddr> for Sender {
+  fn from(ip: IpAddr) -> Self {
+    Self {
+      ip,
+      ticketed: false,
+    }
+  }
 }
 
 struct RequestState {
@@ -186,7 +208,7 @@ impl Inbox {
   pub(super) fn enqueue(
     &self,
     config: &RelayConfig,
-    source: IpAddr,
+    source: impl Into<Sender>,
     signer: PublicKey,
     event: &Arc<Event>,
     relay: RelayRef,
@@ -227,13 +249,27 @@ impl Inbox {
   fn try_enqueue(
     &self,
     config: &RelayConfig,
-    source: IpAddr,
+    source: impl Into<Sender>,
     signer: PublicKey,
     event: &Arc<Event>,
     relay: RelayRef,
   ) -> Result<(), &'static str> {
-    let known = self.is_known(&signer, &event.pubkey);
-    let stranger = self.known_clients.is_some() && !known;
+    let Sender {
+      ip: source,
+      ticketed,
+    } = source.into();
+    let session = self
+      .known_clients
+      .as_ref()
+      .map(|clients| clients.state(&signer, &event.pubkey));
+    let known = session == Some(Some(ClientState::Known));
+    let stranger = session.is_some() && !known;
+    // Blocked wins over a ticket. An app that logged out hears from the device that it did.
+    let rings = match session {
+      Some(Some(ClientState::Blocked)) => false,
+      Some(None) => ticketed,
+      Some(Some(ClientState::Known | ClientState::LoggedOut)) | None => true,
+    };
     let source = match &relay {
       RelayRef::External(url) if !known => Source::External {
         url: Arc::from(url.as_str()),
@@ -248,7 +284,11 @@ impl Inbox {
       .get_key_value(&origin)
       .map_or(origin, |(active, _)| active.clone());
     let instant = Instant::now();
+    // First, so that whoever sends somebody else's old request again gets the same answer about every app.
     let expiration = state.check_new(config, event, instant)?;
+    if !rings {
+      return Err(REFUSED);
+    }
     let connection = (signer, event.pubkey);
     let at_once = config.signer_requests_unconnected_at_once;
     let (all, one) = (
@@ -984,6 +1024,7 @@ mod tests {
     );
   }
 
+  /// Everybody else logged out: they are let in without being connected.
   struct Known(std::sync::RwLock<std::collections::HashSet<(PublicKey, PublicKey)>>);
 
   impl Known {
@@ -993,8 +1034,13 @@ mod tests {
   }
 
   impl KnownClients for Known {
-    fn is_known(&self, signer: &PublicKey, client: &PublicKey) -> bool {
-      self.0.read().unwrap().contains(&(*signer, *client))
+    fn state(&self, signer: &PublicKey, client: &PublicKey) -> Option<ClientState> {
+      let known = self.0.read().unwrap().contains(&(*signer, *client));
+      Some(if known {
+        ClientState::Known
+      } else {
+        ClientState::LoggedOut
+      })
     }
   }
 

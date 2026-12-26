@@ -64,6 +64,21 @@ export function losingSessionReply(
   };
 }
 
+/** `GET /v1/sessions` の応答を順に変える通信（early: 行がまだない一覧、lost: 届かない）。残りはそのまま通す。 */
+export function sessionListReplies(
+  server: DeviceServer,
+  replies: ("early" | "lost")[],
+): typeof fetch {
+  return (input, options) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const listed = url.endsWith("/v1/sessions") && (options?.method ?? "GET") === "GET";
+    const reply = listed ? replies.shift() : undefined;
+    if (reply === "lost") return Promise.reject(new TypeError("no connection"));
+    if (reply === "early") return Promise.resolve(Response.json({ sessions: [] }));
+    return server.forward(input, options);
+  };
+}
+
 export async function revoke(owner: Account, device: string): Promise<string> {
   return (await revokeDevice(owner.api, device)).state;
 }

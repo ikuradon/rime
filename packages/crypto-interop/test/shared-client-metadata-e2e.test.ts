@@ -169,6 +169,7 @@ test.skipIf(!e2eEnabled)(
       });
       await delay(1100);
 
+      const invitation = await fixture.invitation(server.signed(d1.key));
       const connect = async (id: string, metadata: Record<string, string>, wrong?: string) => {
         const issued = await d1.log.issueBunkerSecret(await current(d1.log), {
           signKinds: [],
@@ -184,7 +185,7 @@ test.skipIf(!e2eEnabled)(
         );
         await Promise.any(
           pool.publish(
-            [fixture.builtin],
+            [invitation],
             finalizeEvent(
               {
                 kind: 24133,

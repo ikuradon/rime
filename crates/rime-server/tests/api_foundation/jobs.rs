@@ -1143,3 +1143,42 @@ async fn next_day_republishes_the_same_event_after_outbox_expires() {
   assert_eq!(outbox.len(), 1);
   assert_eq!(outbox[0].event, original);
 }
+
+/// A connected app is not told to connect again while the operator has not confirmed a restore: no link could be made.
+#[tokio::test]
+async fn in_safe_mode_no_app_reaches_the_relay_and_hears_that_it_is_not_connected() {
+  let files = Files::new();
+  let store = files.store();
+  let backup = files.root.join("backup.db");
+  store.backup(backup.clone(), NOW).await.unwrap();
+  drop(store);
+  fs::copy(backup, files.data().join("main.db")).unwrap();
+
+  let store = files.store();
+  let (router, relays, service) = rime_server::nip46::start(
+    store.clone(),
+    files.clock.clone(),
+    Arc::new(NoPush),
+    rime_server::relay::RelayConfig::default(),
+    RELAY.into(),
+  )
+  .await
+  .unwrap();
+  let app = files
+    .api(store, ORIGIN, Registration::Open)
+    .with_job_relays(relays)
+    .attach(router);
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app).await.unwrap();
+  });
+  let refused = tokio_tungstenite::connect_async(format!("ws://{address}/relay")).await;
+  let Err(tokio_tungstenite::tungstenite::Error::Http(reply)) = refused else {
+    panic!("an app reached the relay")
+  };
+  assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+  server.abort();
+  service.abort();
+}
