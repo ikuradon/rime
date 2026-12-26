@@ -1043,7 +1043,9 @@ async function verifyUnsignedHandoff({
   const takeover = await openUnsigned("full-device-handoff");
   await verifyRetry(backup, takeover);
 
+  // An unreadable table is not the limit: the claim is given back, and the next push signs.
   const failedRead = await openUnsigned("failed-window-read");
+  const attempted = observed.length;
   // oxlint-disable-next-line typescript/unbound-method -- the spy invokes this with its original receiver
   const get = IDBObjectStore.prototype.get;
   const abortRead = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
@@ -1055,16 +1057,33 @@ async function verifyUnsignedHandoff({
     return result;
   });
   try {
-    await verifyRetry(worker, failedRead);
+    await deliver(worker, failedRead);
   } finally {
     abortRead.mockRestore();
   }
+  expect(await jobs.outcome(failedRead)).toMatchObject({ state: "open" });
+  const sent = observed.slice(attempted).filter(({ target }) => target.includes(failedRead));
+  expect(sent.some(({ target }) => target.endsWith("/release"))).toBe(true);
+  expect(
+    sent.some(
+      ({ target, body }) =>
+        target.endsWith("/complete") || (isRecord(body) && body["step"] === "sign_user_event"),
+    ),
+  ).toBe(false);
+  await deliver(worker, failedRead);
+  expect(await jobs.outcome(failedRead)).toMatchObject({ state: "completed" });
 
+  // Ten entries of a later clock count as used, not as free.
   const rollback = await openUnsigned("rolled-back-window");
   const ahead = jobs.api.now() + 60;
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
     lastSeen: ahead,
-    entries: [{ client, eventKind, reservedAt: ahead, job: rollback }],
+    entries: Array.from({ length: 10 }, (_, i) => ({
+      client,
+      eventKind,
+      reservedAt: ahead,
+      job: hex(i + 1),
+    })),
   });
   await verifyRetry(worker, rollback);
   await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
