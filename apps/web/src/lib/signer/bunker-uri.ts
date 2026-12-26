@@ -27,6 +27,9 @@ async function connectTicket(api: ApiClient): Promise<string | undefined> {
   return reply["ticket"];
 }
 
+/** The time of the server, in UNIX seconds, from which its relay does not take `ticket` any more. */
+const ticketEnd = (ticket: string): number => Number.parseInt(ticket.slice(0, 16), 16);
+
 /**
  * A new URI makes every earlier one invalid. API 2 records `scope`, which the user chose before this call and which
  * is all a client can get; the legacy API 1 has none and asks when the client connects.
@@ -36,19 +39,34 @@ export async function createBunkerUri(
   scope?: PermissionsV2,
 ): Promise<string> {
   const relay = new URL((await api.server()).relay_url);
-  // Before the secret: without an answer there is no new URI, and the earlier one stays valid.
-  const ticket = await connectTicket(api);
-  if (ticket !== undefined) relay.searchParams.set("t", ticket);
-  const uri = new URL(`bunker://${signerKey}`);
-  uri.searchParams.append("relay", relay.href);
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const reply = await log.issueBunkerSecret(await current(log), scope);
+    const before = await current(log);
+    // After the log, which can keep us waiting for long, and before the secret: without an answer there is no new URI,
+    // and the earlier one stays valid.
+    let ticket = await connectTicket(api);
+    const reply = await log.issueBunkerSecret(before, scope);
     if (reply.result === "appended") {
       const { bunker } = await current(log);
+      if (
+        ticket !== undefined &&
+        bunker?.secret === reply.secret &&
+        ticketEnd(ticket) < bunker.expiresAt
+      ) {
+        // The device slept in between. A ticket from now on outlives the secret. Nobody has seen the secret yet.
+        try {
+          ticket = await connectTicket(api);
+        } catch (error) {
+          await cancelBunkerUri(log, reply.secret).catch(() => {});
+          throw error;
+        }
+      }
       // Each clock counts towards the end of the URI, so on a device whose clock is far off it is already over.
       if (bunker?.secret === reply.secret && bunkerClock(api) + minimumLife > bunker.expiresAt)
         throw new BunkerClockMismatch();
+      if (ticket !== undefined) relay.searchParams.set("t", ticket);
+      const uri = new URL(`bunker://${signerKey}`);
+      uri.searchParams.append("relay", relay.href);
       uri.searchParams.set("secret", reply.secret);
       return uri.href;
     }

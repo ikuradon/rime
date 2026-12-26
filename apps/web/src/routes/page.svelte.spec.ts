@@ -95,6 +95,20 @@ test("home warns plainly when there is no recovery kit or notifications are off"
   expect(turnOnPush).toHaveBeenCalledTimes(1);
 });
 
+test("a kit that is being made is not called missing", () => {
+  fixtures.app.list = {
+    account_id: "ab".repeat(32),
+    devices: [
+      device("self", "browser", "active"),
+      Object.assign(device("kit", "recovery_kit", "enrolling"), { pairs: [] }),
+    ],
+  };
+  render(Home);
+  expect(screen.getByText("復旧キットは作成中です")).toBeTruthy();
+  expect(screen.getByText("復旧キット（作成中）")).toBeTruthy();
+  expect(screen.queryByText("復旧キットがまだありません")).toBeNull();
+});
+
 test.each([
   [
     "failing",
