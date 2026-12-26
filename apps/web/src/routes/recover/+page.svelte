@@ -41,6 +41,13 @@
     REPAIR_UNCONFIRMED,
     repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
+  import {
+    deviceRevokedHere,
+    notStartedError,
+    nothingStarted,
+    REVOKED_HERE,
+    START_AGAIN,
+  } from "../../lib/ui/recovery-start.ts";
 
   /** Safari のタブ（ホーム画面に追加していない）。開ける画面が限られるので、そこへの道だけを出す。 */
   const tab = unsupportedReason(globalThis) === "install";
@@ -55,6 +62,10 @@
   let done = $state(false);
   let busy = $state(false);
   let needsKit = $state(false);
+  /** 失敗したとき、この保存に復旧の端末が無い（再開できるものが無いので、キットのページからやり直す）。 */
+  let unstarted = $state(false);
+  /** 失敗したとき、この保存の端末が失効していると、サーバの答えで確かめた（再開はできない）。 */
+  let deviceGone = $state(false);
   let framed = $state(false);
   let repairing = $state(false);
   let repairDone = $state(false);
@@ -246,6 +257,8 @@
     status = "復旧端末を確認しています。";
     error = "";
     needsKit = false;
+    unstarted = false;
+    deviceGone = false;
     repairPending = false;
     try {
       if (window.location.origin !== webOrigin) throw new Error("web_origin");
@@ -254,8 +267,25 @@
         peer && repairing ? repair(peer) : recover(peer, replacement),
       );
     } catch (cause) {
-      if (!disposed) error = recoveryError(cause);
       peer?.reportFailure(cause);
+      const nothing = !replacement && !repairing && (await nothingStarted(cause));
+      let shown = cause;
+      const gone =
+        !nothing &&
+        (await deviceRevokedHere(cause).catch((unchecked: unknown) => {
+          // 失効かどうかを確かめられなかった。断られた理由を、キットのせいにはしない。
+          shown = unchecked;
+          return false;
+        }));
+      if (!disposed) {
+        unstarted = nothing;
+        deviceGone = gone;
+        error = nothing
+          ? notStartedError(cause, peer !== undefined)
+          : gone
+            ? ""
+            : recoveryError(shown);
+      }
     } finally {
       if (peer) window.opener = null;
       peer?.close();
@@ -302,7 +332,8 @@
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {
-        status = "新しいキットのファイル保存を待っています。";
+        status =
+          "キットのページのタブに戻り、そこに出る案内のとおりに進めてください。終わるまで、このタブも閉じないでください。";
         await publishReplacement(recipient, peer);
       } else if (peer && !replacement && !done) {
         await receiveRecovery(
@@ -383,6 +414,13 @@
   <meta name="referrer" content="no-referrer" />
 </svelte:head>
 
+{#snippet kitPage()}
+  <p>
+    <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
+    <a class="button" href={kitOrigin}>復旧キットのページを開く</a>
+  </p>
+{/snippet}
+
 <main>
   <h1>端末の復旧</h1>
   {#if busy || (blocked && !done)}
@@ -424,6 +462,10 @@
     {/if}
   {:else if repairCancelled}
     <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
+  {:else if deviceGone && !busy}
+    <!-- 済んだ段の後に失効したときも、これを先に言う（新しいキットの登録の途中など）。 -->
+    <p role="alert">{REVOKED_HERE}</p>
+    {@render kitPage()}
   {:else if done && !busy}
     {#if repairDone}
       <p class="success" role="status">{REPAIR_DONE}</p>
@@ -438,6 +480,9 @@
     <RecoverySteps />
   {:else if recovered && !busy}
     <RecoverySteps />
+  {:else if unstarted && !busy}
+    <p>{START_AGAIN}</p>
+    {@render kitPage()}
   {:else if !busy}
     {#if needsKit}
       <p class="warning" role="status">
