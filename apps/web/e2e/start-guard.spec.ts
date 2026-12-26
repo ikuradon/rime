@@ -156,6 +156,8 @@ test("遅い回線: 20 秒でそう言うだけで、続いている読み込み
   await page.clock.install();
   await page.goto(site.origin + ADDRESS, { waitUntil: "commit" });
   await expect.poll(() => site.asked.some(({ path }) => path === file)).toBe(true);
+  // 見張りは CSS の後に動く。その時計が始まってから進める。
+  await expect(page.locator(".app-root")).toBeAttached();
   const asked = site.asked.length;
   await page.clock.fastForward(21_000);
   await expect(box(page).getByRole("heading")).toHaveText("Rime を読み込んでいます");
