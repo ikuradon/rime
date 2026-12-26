@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- one offer joins the log, the lease, the API and its own records
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { DeviceList } from "@rime/api-types";
 import {
@@ -17,13 +18,13 @@ import {
 import { confirmOfferAnchor, offerAnchor, sealGate } from "../account/offer-anchor.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import {
-  acquireRegistration,
   observeCurrentPairing,
   recordQr,
   type RegistrationLease,
   type QrScope,
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
+import { startRegistration } from "./not-started.ts";
 import { withCleanupKey } from "./qr-cleanup-key.ts";
 import { snapshotOf } from "./client-settings.ts";
 
@@ -41,17 +42,22 @@ function validateRetained(list: DeviceList, peer: string, retained: string): voi
     throw new QrChecking("saved");
 }
 
-/** `active`: the kit became active first, so nothing was cancelled. */
-export type KitGiveUp = "given-up" | "active";
+/**
+ * `given-up`: the server confirmed a cancel. `ended`: the enrollments were closed or gone already, by an earlier cancel or
+ * by themselves. `active`: the kit became active first, so nothing was cancelled.
+ */
+export type KitGiveUp = "given-up" | "ended" | "active";
 
 export interface BrowserOffer {
   finish(): Promise<void>;
   completed(): Promise<boolean>;
   retryingSigner?: true;
   /** Recovery kits only: ends exactly this attempt (`addKit`). */
-  giveUp?: (closed?: () => void) => Promise<KitGiveUp>;
+  giveUp?: (closed?: (outcome: KitGiveUp) => void) => Promise<KitGiveUp>;
   /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for telling it from another attempt. */
   readonly pairs?: { readonly user: string; readonly signer: string };
+  /** Recovery kits only: what `giveUp` cancels, for the note that survives a reload (`kit-note.ts`). */
+  readonly enrollments?: { readonly user: string; readonly signer: string };
 }
 
 /** What a device list says about one attempt's device (docs/ui-s5-plan.md 2.5). */
@@ -114,7 +120,7 @@ export async function offerBrowser(
 ): Promise<BrowserOffer> {
   const { rt, key, accountId } = account;
   let cleanupScope: QrScope | undefined;
-  const lease = await acquireRegistration(rt.db, {
+  const lease = await startRegistration(rt.db, {
     kind: "offer",
     origin: rt.origin,
     expected: key.publicKey,

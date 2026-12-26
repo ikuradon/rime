@@ -7,7 +7,7 @@
   import { namingNewerRules, openPermissionLog } from "../../lib/sync/index.ts";
   import { isDecryption } from "../../lib/sync/shared-wire.ts";
   import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
-  import { ClientDeferred } from "../../lib/ui/client-settings.ts";
+  import { ClientDeferred, PermissionLogStopped } from "../../lib/ui/client-settings.ts";
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
     approvalFailureText,
@@ -211,6 +211,11 @@
   let newer = $state(0);
   // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
   let listFailed = $state(false);
+  /**
+   * 許可がまだ届いていないために一覧を読めない文（t549）。追加された端末では帯（`PermissionNotice`）が待っていると言うので
+   * 出さず、届いたら自分で読み直す。
+   */
+  let keysMissing = $state("");
   // 一覧の更新を待つ間に、保存が応答しなくなった。
   let stalled = $state(false);
 
@@ -266,6 +271,7 @@
         return listed;
       });
       listFailed = false;
+      keysMissing = "";
       now = current.api.now();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
@@ -275,7 +281,9 @@
     } catch (cause) {
       if (request !== readSequence) return false;
       listFailed = true;
-      globalError(describeError(cause));
+      const awaited = cause instanceof PermissionLogStopped && cause.reason === "no_epoch_keys";
+      keysMissing = awaited ? describeError(cause) : "";
+      if (!awaited) globalError(describeError(cause));
       return false;
     } finally {
       loaded = true;
@@ -684,6 +692,17 @@
       clearInterval(timer);
       document.removeEventListener("visibilitychange", wake);
     };
+  });
+
+  /** 許可が届いたと帯が確かめたら、開いたままの一覧を読み直す。一度の確かめにつき一回だけ。 */
+  let reloadedFor: ReadonlySet<string> | undefined;
+  $effect(() => {
+    const members = app.publishedMembers;
+    if (keysMissing === "" || busy || members === undefined || members === reloadedFor) return;
+    if (app.permissionDiagnostic !== undefined) return;
+    reloadedFor = members;
+    loaded = false;
+    void untrack(reload);
   });
 
   /**
@@ -1411,6 +1430,9 @@
     {#if error && placeOf(errorFrom, boundClient) === "list"}
       <p class="error" role="alert">{prefixed(errorFrom, error)}</p>
     {/if}
+    {#if keysMissing && app.addedHere === false}
+      <p class="error" role="alert">{keysMissing}</p>
+    {/if}
     {#each narrowings as [client, entry] (client)}
       {#if placeOf(client, boundClient) === "list"}
         <ClientNotices
@@ -1473,8 +1495,10 @@
     {:else if !loaded}
       <p role="status">読み込んでいます…</p>
     {:else if rows.length === 0 && listFailed}
-      <!-- 理由は上の文。読めていないので、アプリが無いとは言わない（t568）。 -->
-      <p class="notice" role="status">アプリの一覧を読めませんでした。</p>
+      <!-- 理由は上の文（許可を待っている間は、帯だけ）。読めていないので、アプリが無いとは言わない（t568）。 -->
+      {#if !(keysMissing && app.awaitingPermissions)}
+        <p class="notice" role="status">アプリの一覧を読めませんでした。</p>
+      {/if}
     {:else if rows.length === 0}
       <p class="notice">
         まだアプリはありません。ホームの「アプリをつなぐ」から、bunker URI
