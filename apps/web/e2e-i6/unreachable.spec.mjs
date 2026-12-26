@@ -147,9 +147,7 @@ test("a notice tapped without a connection: once it is back, the request can be 
         expect(server.stateOf(asked.job)).toBe("awaiting_approval");
     };
     // Left alone, ホーム opens the newest request, and only after five minutes: the page loaded itself a moment ago.
-    await stage("lost at ホーム: the notice that is tapped opens", () =>
-      tapAt("/", older),
-    );
+    await stage("lost at ホーム: the notice that is tapped opens", () => tapAt("/", older));
     await stage("lost at one request: the notice of the other opens that one", async () => {
       // As if those five minutes had passed: left alone, the page opens the older request again at once.
       await page.evaluate(() => {
