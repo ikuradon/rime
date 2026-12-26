@@ -332,13 +332,17 @@ test.describe("内蔵の画面の間の通知", () => {
     await site.cut();
     await page.goto(site.origin + request("1"));
     await expect(builtIn(page)).toBeVisible();
-    // 前の依頼の文書だけ、いつまでも届かない。その開き直しが始まってから押す。
+    // 前の依頼の開き直しが始まり、1 秒後に押し、さらに 1.5 秒後に、前の依頼の文書が届く。
     const held: (string | undefined)[] = [];
     const html = await readFile(join(root, "index.html"));
     site.documents = (asked, response) => {
       held.push(asked.url);
-      if (asked.url !== request("1"))
-        response.writeHead(200, { "content-type": "text/html" }).end(html);
+      setTimeout(
+        () => {
+          response.writeHead(200, { "content-type": "text/html" }).end(html);
+        },
+        asked.url === request("1") ? 2500 : 0,
+      );
     };
     await page.evaluate((url) => {
       addEventListener("beforeunload", () => {
