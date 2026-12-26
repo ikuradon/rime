@@ -12,6 +12,94 @@
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">
+    <template id="start-failed">
+      <main>
+        <h1></h1>
+        <p role="alert"></p>
+        <button type="button">もう一度読み込む</button>
+        <p role="status"></p>
+      </main>
+    </template>
+    <script>
+      // t578: a start that fails leaves a white page (docs/architecture.md 5.2). The files are fetched again before a load,
+      // because an older WebKit keeps a failed modulepreload for the next document too. The mark is that of offline.ts.
+      {
+        const MARK = "rime.offline-reload";
+        const WAITS = [3, 10, 30, 60, 120, 300];
+        const FILES = /(?<=")\/_app\/immutable\/(entry|nodes|chunks)\/[\w.-]+\.js(?=")/g;
+        const LOST =
+          /^(Failed to fetch dynam|Importing a module|error loading dynam)|JavaScript MIME type/;
+        const TEXTS = {
+          slow: "Rime を読み込んでいます|時間がかかっています。このまま待つか、「もう一度読み込む」を押してください。",
+          failed: "画面を表示できません|確かめています…",
+          away: "Rime につながりません|この端末の通信か、サーバーのどちらかに問題があります。つながると、この画面を自動で読み込み直します。",
+          lost: "この画面を読み込めません|画面のファイルが届きませんでした。「もう一度読み込む」を押してください。",
+          fault:
+            "画面を表示できません|Rime の中で問題が起きました。もう一度読み込んでも続くときは、Rime を終了して開き直してください。",
+        };
+        const box = document.getElementById("start-failed").content.firstElementChild;
+        const [title, text, button, status] = box.children;
+        let step = 0;
+        let failure, asking, timer;
+        const started = () => document.querySelector(".app-root > :not(script)") !== null;
+        const rested = () => {
+          try {
+            return Math.abs(Date.now() - Number(sessionStorage.getItem(MARK))) > 300000;
+          } catch {
+            return false;
+          }
+        };
+        const show = (kind, note = "") => {
+          [title.textContent, text.textContent] = TEXTS[kind].split("|");
+          status.textContent = note;
+          if (box.isConnected) return;
+          document.body.append(box);
+          const hide = () => started() && box.remove();
+          new MutationObserver(hide).observe(document.body, { childList: true, subtree: true });
+        };
+        const get = async (file, cache, type) => {
+          const answer = await fetch(file, { cache, signal: AbortSignal.timeout(20000) });
+          const good = answer.ok && answer.headers.get("content-type")?.includes(type);
+          return good ? answer.text() : "";
+        };
+        const arrived = async () => {
+          const files = [...new Set((await get("/", "no-store", "html")).match(FILES))];
+          const found = files.map(
+            async (file) =>
+              (await get(file, "default", "javascript")) || get(file, "reload", "javascript"),
+          );
+          return files.length > 0 && (await Promise.all(found)).every(Boolean);
+        };
+        const check = async (pressed) => {
+          if (asking || started() || (!pressed && (!failure || document.hidden))) return;
+          asking = true;
+          if (pressed) status.textContent = "確かめています…";
+          const there = await arrived().catch(() => false);
+          asking = false;
+          if (started()) return;
+          if (there && (pressed || (rested() && !document.hidden))) {
+            if (!pressed) sessionStorage.setItem(MARK, Date.now());
+            return location.reload();
+          }
+          show(
+            failure ? (there ? failure : "away") : "slow",
+            pressed ? "まだつながりません。" : "",
+          );
+          clearTimeout(timer);
+          timer = setTimeout(check, WAITS[Math.min(step++, rested() ? 5 : 3)] * 1000);
+        };
+        addEventListener("unhandledrejection", ({ reason }) => {
+          if (failure || started()) return;
+          failure = LOST.test(reason?.message) ? "lost" : "fault";
+          show("failed");
+          void check();
+        });
+        // Not a failure: a slow connection goes on loading, and only the button starts anew.
+        setTimeout(() => failure || started() || show("slow"), 20000);
+        button.addEventListener("click", () => void check(true));
+        document.addEventListener("visibilitychange", () => void check());
+      }
+    </script>
     <div class="app-root">%sveltekit.body%</div>
   </body>
 </html>
