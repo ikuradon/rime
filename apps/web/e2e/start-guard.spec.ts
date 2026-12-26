@@ -3,7 +3,7 @@
 // CI は Chromium だけ。ほかのブラウザでも同じ試験を手元で動かせるように、CDP は使わない。`RIME_START_BUILD` で、別のビルドを試せる。
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -16,6 +16,10 @@ const starts = [...html.matchAll(/href="([^"]+)" rel="modulepreload"/gu)].map(
   ([, file = ""]) => file,
 );
 const named = (part: string) => starts.find((file) => file.includes(part)) ?? "";
+/** それぞれの画面のファイル。SvelteKit は `nodes/0` と `nodes/1` の後でアドレスを読み、これを待ってから書き戻す。 */
+const routes = (await readdir(join(root, "_app/immutable/nodes")))
+  .map((name) => `/_app/immutable/nodes/${name}`)
+  .filter((path) => /\/([2-9]|\d\d)\.[^/]+\.js$/u.test(path));
 const ADDRESS = "/confirm?x=3#job=abc";
 
 type Answer = (response: ServerResponse) => void;
@@ -98,6 +102,20 @@ test("ふつうの起動では、何も出さず、何も尋ねず、始まっ�
   expect(site.asked.filter(({ path }) => path === "/")).toHaveLength(0);
   expect(documents(site)).toBe(1);
   expect(await page.evaluate(() => sessionStorage.getItem("rime.offline-reload"))).toBeNull();
+});
+
+test("見張りのスクリプトが動かなくても、Rime は誤り無く始まる", async ({ page, site }) => {
+  const without = html.replace(/<script>\s*\/\/ t578[\s\S]*?<\/script>/u, "");
+  expect(without).not.toBe(html);
+  site.instead.set(ADDRESS.split("#")[0] ?? "", (response) => {
+    response.writeHead(200, { "content-type": "text/html" }).end(without);
+  });
+  const errors: string[] = [];
+  page.on("pageerror", ({ message }) => errors.push(message));
+  await page.goto(site.origin + ADDRESS);
+  await expect(rime(page)).toBeAttached();
+  await page.waitForTimeout(1000);
+  expect(errors).toEqual([]);
 });
 
 const answer = (status: number, type: string, body: string | Buffer): Answer => {
@@ -239,6 +257,41 @@ const ask = (page: Page, message: object) =>
   page.evaluate((data) => {
     navigator.serviceWorker.controller?.postMessage(data);
   }, message);
+/** 見張りが覚えている通知。Rime が自分で受け取り始めた後は null。 */
+const kept = (page: Page) => page.evaluate<unknown>("rimeTap");
+/** 通知を押し、ページに届くまで待つ。 */
+const tapped = (page: Page, url: string) =>
+  page.evaluate(
+    (tap) =>
+      new Promise<void>((arrived) => {
+        const { serviceWorker } = navigator;
+        serviceWorker.addEventListener("message", ({ data }: MessageEvent<{ url?: string }>) => {
+          if (data.url === tap) arrived();
+        });
+        serviceWorker.controller?.postMessage({ tap });
+      }),
+    url,
+  );
+
+/** `at` のファイルを止めて起動する。返すのは、止めたものを届ける処理。 */
+const slow = async (page: Page, site: Site, from: string, at: readonly string[]) => {
+  const held: (() => void)[] = [];
+  const bodies = await Promise.all(at.map((path) => readFile(join(root, path))));
+  site.instead.delete(named("/entry/app."));
+  for (const [index, body] of bodies.entries())
+    site.instead.set(at[index] ?? "", (response) => {
+      held.push(() => {
+        answer(200, "text/javascript", body)(response);
+      });
+    });
+  await page.goto(site.origin + from, { waitUntil: "commit" });
+  await expect.poll(() => held.length).toBeGreaterThan(0);
+  await expect(page.locator(".app-root")).toBeAttached();
+  return () => {
+    for (const path of at) site.instead.delete(path);
+    for (const release of held) release();
+  };
+};
 
 test.describe("起動に失敗した画面の間の通知", () => {
   const file = named("/entry/app.");
@@ -310,6 +363,28 @@ test.describe("起動に失敗した画面の間の通知", () => {
       ]);
     });
 
+  test("何度も確かめた後でも、押すと、また短い間隔から確かめ直す", async ({ page, site }) => {
+    const checks = () => site.asked.filter(({ path }) => path === "/").length;
+    await page.goto(site.origin + request("1"));
+    await expect(box(page).getByRole("heading")).toHaveText("Rime につながりません");
+    for (const [index, seconds] of [3, 10, 30, 60].entries()) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 間隔は、一つ前の確かめが終わってから決まる
+      await page.clock.fastForward(seconds * 1000 + 500);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 同上
+      await expect.poll(checks).toBe(index + 2);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 同上
+      await page.waitForTimeout(200);
+    }
+    // 次は 120 秒後。押すとすぐに確かめ、その次は 3 秒後。
+    await tapped(page, request("2"));
+    await expect.poll(checks).toBe(6);
+    await page.waitForTimeout(200);
+    site.instead.delete(file);
+    await page.clock.fastForward(4000);
+    await expect(rime(page)).toBeAttached();
+    await expect(page).toHaveURL(site.origin + request("2"));
+  });
+
   test("画面が出る前と、開き直している途中に押した依頼も開く", async ({ page, site }) => {
     const held: ServerResponse[] = [];
     site.instead.set(file, (response) => void held.push(response));
@@ -346,27 +421,103 @@ test.describe("起動に失敗した画面の間の通知", () => {
     expect(site.asked.slice(asked).filter(({ path }) => path === "/")).toHaveLength(1);
   });
 
-  test("遅いだけのときは、続いている読み込みを切らずに、押した依頼で始まる", async ({
-    page,
-    site,
-  }) => {
-    const held: ServerResponse[] = [];
-    site.instead.set(file, (response) => void held.push(response));
-    await page.goto(site.origin + request("1"), { waitUntil: "commit" });
-    await expect.poll(() => held.length).toBe(1);
-    await expect(page.locator(".app-root")).toBeAttached();
-    await page.clock.fastForward(21_000);
-    await expect(box(page).getByRole("heading")).toHaveText("Rime を読み込んでいます");
-    const asked = site.asked.length;
-    await ask(page, { tap: request("2") });
-    await expect(page).toHaveURL(site.origin + request("2"));
-    await page.waitForTimeout(500);
-    expect(site.asked.slice(asked).filter(({ path }) => path === "/" || path === file)).toEqual([]);
-    const body = await readFile(join(root, file));
-    for (const response of held) answer(200, "text/javascript", body)(response);
+  const title = "Rime を読み込んでいます";
+  for (const [name, from, at, when] of [
+    ["前の依頼から、画面のファイルが遅い", request("1"), routes, "箱が出てから"],
+    ["前の依頼から、画面のファイルが遅い", request("1"), routes, "箱が出る前に"],
+    ["ホームから、画面のファイルが遅い", "/", routes, "箱が出てから"],
+    ["ホームから、画面のファイルが遅い", "/", routes, "箱が出る前に"],
+    ["前の依頼から、起動のファイルが遅い", request("1"), [file], "箱が出てから"],
+    ["前の依頼から、起動のファイルが遅い", request("1"), [file], "箱が出る前に"],
+  ] as const)
+    test(`遅いだけのときは、読み込みを切らず、始まった Rime が押した依頼を開く（${name}、${when}）`, async ({
+      page,
+      site,
+    }) => {
+      const release = await slow(page, site, from, at);
+      if (when === "箱が出てから") {
+        await page.clock.fastForward(21_000);
+        await expect(box(page).getByRole("heading")).toHaveText(title);
+      }
+      const asked = site.asked.length;
+      await tapped(page, request("3"));
+      await tapped(page, request("2"));
+      await page.waitForTimeout(300);
+      const again = site.asked.slice(asked).filter(({ path }) => path === "/" || at.includes(path));
+      expect(again).toEqual([]);
+      release();
+      await expect(rime(page)).toBeAttached();
+      await page.waitForTimeout(500);
+      await expect(page).toHaveURL(site.origin + request("2"));
+      await expect(box(page)).toHaveCount(0);
+      expect(documents(site)).toBe(1);
+      // ここからは Rime が受け取る。見張りは覚えず、同じ依頼では何も変わらず、別の依頼は一度だけ開く。
+      await tapped(page, request("2"));
+      await page.waitForTimeout(300);
+      expect(await kept(page)).toBeNull();
+      expect(documents(site)).toBe(1);
+      await tapped(page, request("4"));
+      await expect(page).toHaveURL(site.origin + request("4"));
+      await expect(rime(page)).toBeAttached();
+      await page.waitForTimeout(300);
+      expect(site.asked.filter(({ document }) => document).map(({ path }) => path)).toEqual([
+        from,
+        request("4"),
+      ]);
+    });
+
+  test("遅い間に SW が新しい版に替わっても、その前に押した依頼を開く", async ({ page, site }) => {
+    const release = await slow(page, site, request("1"), routes);
+    await tapped(page, request("2"));
+    site.instead.set("/service-worker.js", answer(200, "text/javascript", `${worker}\n// 2`));
+    await page.evaluate(async () => {
+      const { serviceWorker } = navigator;
+      const changed = new Promise((done) => {
+        serviceWorker.addEventListener("controllerchange", done, { once: true });
+      });
+      await (await serviceWorker.getRegistration())?.update();
+      await changed;
+    });
+    release();
     await expect(rime(page)).toBeAttached();
     await expect(page).toHaveURL(site.origin + request("2"));
     expect(documents(site)).toBe(1);
+  });
+
+  test("遅いだけのときに、開いている依頼の通知を押しても、何も変わらない", async ({
+    page,
+    site,
+  }) => {
+    const open = `${request("1")}#part`;
+    const release = await slow(page, site, open, routes);
+    await page.clock.fastForward(21_000);
+    await expect(box(page).getByRole("heading")).toHaveText(title);
+    await tapped(page, request("2"));
+    await tapped(page, request("1"));
+    await expect(page).toHaveURL(site.origin + open);
+    release();
+    await expect(rime(page)).toBeAttached();
+    await expect.poll(() => kept(page)).toBeNull();
+    await page.waitForTimeout(500);
+    await expect(page).toHaveURL(site.origin + open);
+    expect(documents(site)).toBe(1);
+  });
+
+  test("遅いだけのときに押してからボタンで開き直しても、押した依頼が開く", async ({
+    page,
+    site,
+  }) => {
+    await slow(page, site, request("1"), routes);
+    await page.clock.fastForward(21_000);
+    await tapped(page, request("2"));
+    for (const path of routes) site.instead.delete(path);
+    await box(page).getByRole("button", { name: "もう一度読み込む" }).click();
+    await expect(rime(page)).toBeAttached();
+    await expect(page).toHaveURL(site.origin + request("2"));
+    expect(site.asked.filter(({ document }) => document).map(({ path }) => path)).toEqual([
+      request("1"),
+      request("2"),
+    ]);
   });
 
   test("いまの SW からの、確認の画面のアドレスのほかは受け取らない", async ({ page, site }) => {

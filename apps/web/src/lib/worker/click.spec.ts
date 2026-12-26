@@ -875,3 +875,77 @@ it.each([
   expect(env.navigated).toEqual([]);
   expect(env.assigned).toEqual([]);
 });
+
+const settle = () =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+/** t578: the guard of app.html has kept the event of a tap, and the app listens only now. */
+function lateListener(
+  href: string,
+  ...tap: Parameters<ReturnType<typeof browserMessages>["receive"]>
+) {
+  const browser = browserMessages();
+  const opened: string[] = [];
+  const assigned: string[] = [];
+  const location = { origin, href, assign: (url: string | URL) => void assigned.push(String(url)) };
+  const open = (target: URL) => void opened.push(target.href);
+  const stops: (() => void)[] = [];
+  const keep: EventListener = (event) => {
+    if (!(event instanceof MessageEvent)) return;
+    const options = { shared: true, held: { tap: event, open } };
+    stops.push(listenForConfirmationNavigation(browser.messages, location, options));
+  };
+  browser.messages.addEventListener("message", keep, { once: true });
+  browser.receive(...tap);
+  const stop = (): void => {
+    for (const end of stops) end();
+  };
+  return { ...browser, opened, assigned, stop };
+}
+
+it("opens a tap from before the listener although an update has replaced its worker since", async () => {
+  const env = lateListener(`${origin}/`, data, appWorker());
+  await settle();
+  expect(env.opened).toEqual([`${origin}${path}`]);
+  // A message that comes now must be from the worker of now.
+  env.receive({ ...data, url: confirmUrl(account, "c".repeat(64), 2000) }, appWorker());
+  await settle();
+  expect(env.assigned).toEqual([]);
+  env.stop();
+});
+
+it("opens a tap from before the listener once, in the same document, and the next one as always", async () => {
+  const attempt = "00000000-0000-4000-8000-000000000001";
+  const env = lateListener(`${origin}/`, { ...data, attempt });
+  await settle();
+  expect(env.opened).toEqual([`${origin}${path}`]);
+  env.receive({ ...data, attempt });
+  await settle();
+  expect(env.assigned).toEqual([]);
+  const next = confirmUrl(account, "c".repeat(64), 2000);
+  env.receive({ type: "rime.navigate", url: next });
+  await settle();
+  expect(env.assigned).toEqual([`${origin}${next}`]);
+  expect(env.opened).toHaveLength(1);
+  env.stop();
+});
+
+it.each<
+  [
+    string,
+    string,
+    ...(Parameters<typeof lateListener> extends [string, ...infer Tap] ? Tap : never),
+  ]
+>([
+  ["the request that is open", `${origin}${path}#part`, data],
+  ["a synthetic event", `${origin}/`, data, undefined, false],
+  ["another address", `${origin}/`, { ...data, url: "/devices" }],
+])("does nothing for a tap from before the listener: %s", async (_, href, ...tap) => {
+  const env = lateListener(href, ...tap);
+  await settle();
+  expect(env.opened).toEqual([]);
+  expect(env.assigned).toEqual([]);
+  env.stop();
+});

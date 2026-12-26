@@ -1,6 +1,7 @@
 <script module lang="ts">
   declare const RIME_NOTIFICATION_PROBE: boolean;
   declare const RIME_UI_HARNESS: boolean;
+  declare const window: Window & typeof globalThis & { rimeTap?: MessageEvent<unknown> | null };
 </script>
 
 <script lang="ts">
@@ -308,6 +309,7 @@
       shared: jobProtocol === 2,
       diagnostics,
       pendingLanding: () => pendingLanding,
+      ...(window.rimeTap && { held: { tap: window.rimeTap, open: navigateLanding } }),
       report: (valid, job) => {
         diagnostics?.local(
           valid ? "click-page-received" : "click-page-ignored",
@@ -315,6 +317,7 @@
         );
       },
     });
+    window.rimeTap = null;
     if (jobProtocol === 2 || RIME_NOTIFICATION_PROBE) worker.startMessages?.();
     const clean = (): void => {
       if (document.visibilityState === "visible") {
