@@ -16,8 +16,10 @@
   import { SelfRevoked } from "../../lib/ui/self-revocation.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
   import { joinSas, sasRecipientWaiting, type SasUi } from "../../lib/ui/sas-flow.ts";
+  import DiagnosticsLink from "../../lib/ui/components/DiagnosticsLink.svelte";
   import SasSession from "../../lib/ui/components/SasSession.svelte";
   import InviteQr from "../../lib/ui/components/InviteQr.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import Steps from "../../lib/ui/components/Steps.svelte";
 
   const pageLifetime = new AbortController();
@@ -319,7 +321,7 @@
   <h1>この端末を追加してもらう</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase === "ready" && !done}
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
@@ -463,4 +465,5 @@
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   {/if}
+  {#if app.phase === "failed"}<DiagnosticsLink />{/if}
 </main>

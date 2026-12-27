@@ -145,7 +145,7 @@
   {:else if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
   {:else if app.phase !== "ready" || app.account?.accountId !== query.accountId}
-    <NotReady text="この端末は登録されていないか、失効しています。" />
+    <NotReady text="この端末は登録されていないか、失効しています。" link={false} />
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if view.phase === "waiting"}
     <Countdown remaining={left} />

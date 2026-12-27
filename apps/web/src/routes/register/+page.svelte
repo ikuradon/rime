@@ -6,8 +6,10 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import { Registration, type RegistrationInput } from "../../lib/ui/registration-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
+  import DiagnosticsLink from "../../lib/ui/components/DiagnosticsLink.svelte";
   import InviteCodeField from "../../lib/ui/components/InviteCodeField.svelte";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import { RegistrationInviteNeeded, SelfRevoked } from "../../lib/ui/registration-errors.ts";
   import { NotStarted } from "../../lib/ui/not-started.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
@@ -285,7 +287,7 @@
   <h1>アカウントの登録</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase === "ready" && stage !== "done"}
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
@@ -461,4 +463,5 @@
       </div>
     </form>
   {/if}
+  {#if app.phase === "failed"}<DiagnosticsLink />{/if}
 </main>

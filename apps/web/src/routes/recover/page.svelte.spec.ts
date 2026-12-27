@@ -98,10 +98,13 @@ test.each([
 });
 
 // t513: 完了の後は、失くした端末の失効から始まる続きの手順に移り、それを飛ばす案内を出さない。一覧を読めなければ、
-// 失くした端末について何も確かめられていないと言う。
-test.each([{ reason: "install" as const }, { reason: null }])(
+// 失くした端末について何も確かめられていないと言う。記録へのリンク（t580）は、開けない Safari のタブには出さない。
+test.each([
+  { reason: "install" as const, links: [] },
+  { reason: null, links: ["通知の診断"] },
+])(
   "after the 4.7 recovery, reason $reason goes on with the steps and claims nothing about an unread list",
-  async ({ reason }) => {
+  async ({ reason, links }) => {
     platform.reason = reason;
     vi.stubGlobal("navigator", { locks });
     resume.mockResolvedValue(true);
@@ -111,7 +114,7 @@ test.each([{ reason: "install" as const }, { reason: null }])(
     expect((await screen.findByRole("alert")).textContent).toContain(
       "失くした端末が今も有効かどうかは、確かめられていません。",
     );
-    expect(screen.queryAllByRole("link")).toEqual([]);
+    expect(screen.queryAllByRole("link").map((link) => link.textContent)).toEqual(links);
   },
 );
 
