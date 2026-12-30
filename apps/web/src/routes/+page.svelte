@@ -15,6 +15,7 @@
   import NotReady from "../lib/ui/components/NotReady.svelte";
   import RecoveryReminder from "../lib/ui/components/RecoveryReminder.svelte";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
+  import Starting from "../lib/ui/components/Starting.svelte";
   import { countKits, kitInProgress, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
   import { SERVER_TROUBLE } from "../lib/ui/server-status.svelte.ts";
@@ -26,6 +27,7 @@
   // シートには読めた数だけを渡す（L73）。ホームの数と注意は、今までどおり一覧が無ければ 0 として扱う。
   const kits = $derived(countKits(app.list));
   const kitCount = $derived(kits ?? 0);
+  const kitMaking = $derived(app.list?.devices.some(kitInProgress) === true);
   // シートの試しの入口（docs/ui-sheets.md 6.3）。試験用のビルドだけ。製品のビルドには入らない。
   const homeHarness = RIME_UI_HARNESS ? import("./ui-harness/HomeHarness.svelte") : undefined;
   let harnessGuard = $state<() => SheetGuard | null>();
@@ -65,7 +67,7 @@
   {/if}
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase === "failed"}
     <NotReady />
   {:else if app.phase === "none"}
@@ -153,14 +155,19 @@
       </li>
       <li class:attn={kitCount === 0}>
         <b>{kitCount}</b>
-        <span>復旧キット{kitCount === 0 ? "（なし）" : ""}</span>
+        <span>復旧キット{kitCount > 0 ? "" : kitMaking ? "（作成中）" : "（なし）"}</span>
       </li>
     </ul>
     {#if kitCount === 0}
       <div class="warning">
         <p>
-          <span class="note-title">復旧キットがまだありません</span>
-          全端末を失うと鍵を取り戻せません。いま作っておくと安心です。
+          {#if kitMaking}
+            <span class="note-title">復旧キットは作成中です</span>
+            まだ使えません。今の状態は「端末」のページの一覧で確かめてください。
+          {:else}
+            <span class="note-title">復旧キットがまだありません</span>
+            全端末を失うと鍵を取り戻せません。いま作っておくと安心です。
+          {/if}
         </p>
         <div class="actions">
           <button type="button" class="secondary small" onclick={() => void sheets.open("kit")}>
@@ -211,11 +218,7 @@
 </main>
 
 {#if sheets.sheet?.kind === "kit"}
-  <RecoveryKitSheet
-    controller={sheets}
-    count={kits}
-    making={app.list?.devices.some(kitInProgress) === true}
-  />
+  <RecoveryKitSheet controller={sheets} count={kits} making={kitMaking} />
 {:else if sheets.sheet?.kind === "connect"}
   <ConnectPanel controller={sheets} flow={connect} />
 {/if}

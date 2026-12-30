@@ -31,10 +31,11 @@ interface Device {
 export async function owner(
   server: DeviceServer,
   index: number,
+  factory = freshFactory(),
 ): Promise<Device & { account: string }> {
   const { wasm, signed } = server;
   const key = wasm.DeviceKey.generate();
-  const db = tab(freshFactory());
+  const db = tab(factory);
   const account = await fixtureCreateAccount(
     db,
     signed(key),

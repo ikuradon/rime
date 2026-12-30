@@ -70,13 +70,26 @@ async function signedList(
   return { list, signedAt: listedAt ?? settings.api.now() };
 }
 
+/** 同時に読んだ一覧は、ログより少し古いことがある（ちょうど今つながったアプリの行がまだない）。 */
+function missesConnected(
+  { signerKey }: ClientSettings,
+  clients: ReadonlyMap<string, { connected: boolean }>,
+  { sessions }: ClientSessionList,
+): boolean {
+  const listed = new Set(
+    sessions.filter((row) => row.signer_key === signerKey).map((row) => row.client_key),
+  );
+  return [...clients].some(([client, { connected }]) => connected && !listed.has(client));
+}
+
 /** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Both kinds of row carry the same logout ID selected from one read.
 export async function listClients(settings: ClientSettings): Promise<ClientRow[]> {
-  const [snapshot, { list, signedAt }] = await Promise.all([
-    snapshotOf(settings.log),
-    signedList(settings),
-  ]);
+  const [snapshot, early] = await Promise.all([snapshotOf(settings.log), signedList(settings)]);
+  // ログが「接続」になるのは、サーバが行を確定した後だけ。ログを読んだ後の一覧にも行がなければ、行は本当にない。
+  const { list, signedAt } = missesConnected(settings, snapshot.clients, early.list)
+    ? await signedList(settings)
+    : early;
   const pending = new Map(
     loadLogouts(settings)
       .toReversed()

@@ -123,6 +123,49 @@ test(
   },
 );
 
+// t580: the list that was on show is what the user can still copy while the storage is silent.
+test("a list that cannot be read again stays, with its time, on the screen and in the copy", async () => {
+  const db = new Connection();
+  const diagnostics = new WorkerDiagnostics(db);
+  diagnostics.local("approval-landed", { job: "d".repeat(64), source: "native" });
+  await diagnostics.flush();
+  db.close();
+  const { default: Panel } = await import("./DiagnosticsPanel.svelte");
+  render(Panel, {});
+  const RECORD = `approval-landed job=${"d".repeat(64)}`;
+  await vi.waitFor(() => {
+    expect(log()).toContain(RECORD);
+  });
+  expect(status()).toBe("");
+
+  stall = stallTransactions("never", () => true);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "更新" }));
+  await vi.waitFor(
+    () => {
+      expect(status()).toMatch(
+        /^この端末の記録をもう一度読めませんでした。下の記録は、\d{4}-\d\d-\d\d \d\d:\d\d:\d\d（UTC）に読んだものです。/u,
+      );
+    },
+    { timeout: 4000 },
+  );
+  const notice = status();
+  expect(notice).toContain(READ_STALLED_NOTICE);
+  await user.click(screen.getByRole("button", { name: "コピー" }));
+  const copied = await navigator.clipboard.readText();
+  expect(copied).toBe(log());
+  // The words stand right above the rows they speak of.
+  expect(copied.slice(copied.indexOf(notice))).toContain(RECORD);
+
+  stall.restore();
+  await user.click(screen.getByRole("button", { name: "更新" }));
+  await vi.waitFor(() => {
+    expect(status()).toBe("");
+  });
+  expect(log()).toContain(RECORD);
+  expect(log()).not.toContain("もう一度読めませんでした");
+});
+
 // The panel counts the seconds it has been reading from `performance.now()` on a one-second interval. Both are
 // driven by fake timers here, so the bound is asserted on the observable text at exact times (5 s: still
 // reading; 6 s: not answering), not on how late a loaded machine happens to run the real interval.

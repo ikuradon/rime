@@ -7,10 +7,18 @@ import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 import { StorageStalledError } from "../../lib/storage/index.ts";
 import { freshFactory, tab } from "../../lib/storage/test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
+import { NOT_STARTED_TEXT, NotStarted } from "../../lib/ui/not-started.ts";
 import { READ_STALLED_NOTICE } from "../../lib/ui/storage-stall.ts";
 
 const now = 2_000_000;
-type Offer = { finish: () => Promise<void>; giveUp?: (closed?: () => void) => Promise<string> };
+type KitGiveUp = Awaited<ReturnType<NonNullable<KitJob["giveUp"]>>>;
+type Offer = {
+  finish: () => Promise<void>;
+  giveUp?: (closed?: (outcome: KitGiveUp) => void) => Promise<KitGiveUp>;
+  completed?: () => Promise<boolean>;
+  pairs?: { user: string; signer: string };
+  enrollments?: { user: string; signer: string };
+};
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   settle: vi.fn<() => Promise<string>>(),
@@ -122,6 +130,7 @@ afterEach(() => {
   document.body.removeAttribute("style");
   // The app outlives the page: a kit left waiting by one test would be resumed in the next.
   app.kitWait = undefined;
+  sessionStorage.clear();
   mocks.members = undefined;
   mocks.reason = null;
   mocks.unreachable = false;
@@ -223,12 +232,12 @@ test("a kit's publication failure remains retryable without offering the kit aga
 test.each([
   {
     name: "the kit became active first",
-    outcome: () => Promise.resolve("active"),
+    outcome: () => Promise.resolve<KitGiveUp>("active"),
     text: /このキットは有効で、取り消していません/u,
   },
   {
     name: "the answer is lost",
-    outcome: () => Promise.reject(new Error("offline")),
+    outcome: () => Promise.reject<KitGiveUp>(new Error("offline")),
     text: /やめられたか、確かめられませんでした/u,
   },
 ])("giving up a kit when $name keeps the attempt and says so", async ({ outcome, text }) => {
@@ -237,7 +246,7 @@ test.each([
     devices: [{ ...kit("active", 0), state: "enrolling" }],
   };
   mocks.settle.mockReturnValueOnce(new Promise(() => {}));
-  const giveUp = vi.fn<() => Promise<string>>(outcome);
+  const giveUp = vi.fn<() => Promise<KitGiveUp>>(outcome);
   mocks.addDevice.mockResolvedValue({ finish: mocks.finish, giveUp });
   render(Page);
   await openAdd();
@@ -283,6 +292,51 @@ async function giveUpInSheet(): Promise<void> {
   await screen.findByText(/この画面で始めた、このキットの作成をやめました。/u);
 }
 
+const GIVEN_UP = /このキットの作成をやめました。/u;
+const ENDED = /この画面で始めたキットの登録は、有効にならないまま終わりました。/u;
+
+/** The list shows the end of the attempt while the cancel is still on its way. */
+async function endsBeforeTheAnswer(): Promise<PromiseWithResolvers<KitGiveUp>> {
+  mocks.list = makingKit();
+  const settled = Promise.withResolvers<string>();
+  const answer = Promise.withResolvers<KitGiveUp>();
+  mocks.settle.mockReturnValueOnce(settled.promise);
+  keepWaiting(undefined, () => answer.promise);
+  render(Page);
+  await pressGiveUp();
+  settled.resolve("ended");
+  expect(await screen.findByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+  return answer;
+}
+
+// t549 (gate): an attempt can also end by itself. Only the server's confirmation makes it "given up".
+test("a wait that ends during the cancel is not called given up, and the cancel's failure is shown", async () => {
+  const answer = await endsBeforeTheAnswer();
+  answer.reject(new Error("503"));
+  expect(await screen.findByText(/サーバーの答えを確かめられませんでした/u)).toBeTruthy();
+  expect(screen.getByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+});
+
+test("a cancel that the server confirms after the wait has ended is called given up", async () => {
+  const answer = await endsBeforeTheAnswer();
+  answer.resolve("given-up");
+  expect(await screen.findByText(GIVEN_UP)).toBeTruthy();
+  expect(screen.queryByText(ENDED)).toBeNull();
+});
+
+test("a cancel that only finds the attempt closed says that it has ended", async () => {
+  mocks.list = makingKit();
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  keepWaiting(undefined, () => Promise.resolve("ended"));
+  render(Page);
+  await pressGiveUp();
+  expect(await screen.findByText(ENDED)).toBeTruthy();
+  expect(screen.queryByText(GIVEN_UP)).toBeNull();
+  expect(app.kitWait).toBeUndefined();
+});
+
 // Both offers of this page had closed, and the same code was pasted in a second registered page: the row is that page's
 // attempt, and the file the user has just saved can be its working kit.
 test("ending this page's attempt says nothing against a kit that another page is making", async () => {
@@ -323,6 +377,92 @@ test("a kit that another account was making is not resumed", async () => {
   expect(app.kitWait).toBeUndefined();
 });
 
+const ids = { user: "66".repeat(32), signer: "77".repeat(32) };
+const makingKit = () => ({
+  ...listWith(kit("active", 0)),
+  devices: [{ ...kit("active", 0), state: "enrolling" }],
+});
+
+// t549: the attempt lived in the page's memory only, so a reload left an empty form in the open sheet.
+test("a kit that is being made goes on after a reload, until its wait ends", async () => {
+  mocks.list = makingKit();
+  mocks.settle.mockReturnValueOnce(new Promise(() => {}));
+  mocks.addDevice.mockResolvedValue({ finish: mocks.finish, pairs: attempt, enrollments: ids });
+  render(Page);
+  await openAdd();
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:secret-code" },
+  });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  expect(await screen.findByText(/復旧キットを作成中です/u)).toBeTruthy();
+  expect(JSON.stringify(sessionStorage)).not.toContain("secret-code");
+
+  // The reload: a new document has neither the page nor the app's memory.
+  cleanup();
+  app.kitWait = undefined;
+  const settled = Promise.withResolvers<string>();
+  mocks.settle.mockReturnValueOnce(settled.promise);
+  render(Page);
+  expect(await screen.findByText(/復旧キットを作成中です/u)).toBeTruthy();
+  const job = { account: "aa".repeat(32), key: "11".repeat(32), pairs: attempt };
+  expect(mocks.settle).toHaveBeenLastCalledWith(expect.objectContaining(job), expect.anything());
+  // This browser's records do not prove the attempt, so it cannot be given up: the sheet says how long that can last.
+  await openAdd();
+  expect(screen.queryByRole("button", { name: "このキットをやめる" })).toBeNull();
+  expect(screen.getByText(/待ちが終わるまで 15 分ほどかかることがあります/u)).toBeTruthy();
+  settled.resolve("published");
+  await waitFor(() => {
+    expect(sessionStorage).toHaveLength(0);
+  });
+});
+
+test("without the attempt, the sheet says from the list that a kit is being made", async () => {
+  mocks.list = makingKit();
+  render(Page);
+  await openAdd();
+  const sheet = await screen.findByRole("dialog", { name: "端末を追加" });
+  expect(within(sheet).getByText(/^作成中の復旧キットが一覧にあります。/u)).toBeTruthy();
+  expect(screen.getByText(/^作成中です・全端末を失ったとき/u)).toBeTruthy();
+  expect(mocks.settle).not.toHaveBeenCalled();
+});
+
+async function addBrowser(): Promise<void> {
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  await openAdd();
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+}
+
+test("an add that the browser ended at its start says that nothing was added, where the user can see it", async () => {
+  mocks.addDevice.mockRejectedValueOnce(new NotStarted());
+  const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+  await addBrowser();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent.trim()).toBe(NOT_STARTED_TEXT);
+  expect(scrolled.mock.contexts).toContain(alert);
+});
+
+test("a wait for a new browser that was cut off names no reason that was not checked", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    mocks.addDevice.mockResolvedValueOnce({
+      finish: () => Promise.resolve(),
+      completed: () => Promise.reject(new DOMException("cut off", "AbortError")),
+    });
+    await addBrowser();
+    await vi.advanceTimersByTimeAsync(3000);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("追加の待ちが途中で終わりました。");
+    expect(alert.textContent).not.toContain("時間");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 /** A kit of which only this half is registered. */
 function halfRegistered(purpose: "user" | "signer"): void {
   const pair = {
@@ -342,7 +482,7 @@ test("t542: a kit given up on a page that was left during the clean-up is not sh
   mocks.settle.mockReturnValue(new Promise(() => {}));
   // The server has closed the attempt, and the clean-up in this browser goes on.
   keepWaiting(undefined, (closed) => {
-    closed?.();
+    closed?.("given-up");
     return new Promise(() => {});
   });
   try {

@@ -14,6 +14,7 @@ const generatedDirs = new Set(["node_modules", "build", ".svelte-kit"]);
 export const sourceFiles = sourceRoots.map((dir) => `${dir}/**/*.{${extensions.join(",")}}`);
 export const scriptFiles = sourceRoots.map((dir) => `${dir}/**/*.{${scriptExtensions.join(",")}}`);
 const helperNames = [
+  "browser-abort-support",
   "clients-logout-test-support",
   "confirm-support",
   "flow-support",
