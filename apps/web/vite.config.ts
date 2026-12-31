@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { defineConfig, lazyPlugins } from "vite-plus";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
@@ -48,6 +50,13 @@ const dropRetiredPublicEnv = {
   },
 };
 
+// The guard of the start in app.html (t578) comes in by its hash, beside the one SvelteKit adds for its own script.
+const guard = /<script>([\s\S]*?)<\/script>/u.exec(
+  readFileSync(new URL("src/app.html", import.meta.url), "utf8"),
+)?.[1];
+if (guard === undefined) throw new Error("app.html has no guard");
+const guardHash = `sha256-${createHash("sha256").update(guard).digest("base64")}` as const;
+
 type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
 type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
 
@@ -56,7 +65,7 @@ type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
 // HTTP ヘッダーでも付け、さらに `frame-ancestors 'none'`（meta では効かない）を足すこと。
 const directives: Directives = {
   "default-src": ["none"],
-  "script-src": ["self", "wasm-unsafe-eval"],
+  "script-src": ["self", "wasm-unsafe-eval", guardHash],
   "style-src": ["self"],
   // API は同じオリジンか、ビルドで分けた API の origin。Relay への接続はサーバが行い、アプリは行わない。
   "connect-src": connectSrc(observability, apiSource),

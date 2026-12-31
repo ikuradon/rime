@@ -26,7 +26,7 @@ test("the QR code never reaches storage, the network, the URL or the log", () =>
 
 const CSP = `const directives: Directives = {
   "default-src": ["none"],
-  "script-src": ["self", "wasm-unsafe-eval"],
+  "script-src": ["self", "wasm-unsafe-eval", guardHash],
   "style-src": ["self"],
   // API は同じオリジンか、ビルドで分けた API の origin。Relay への接続はサーバが行い、アプリは行わない。
   "connect-src": connectSrc(observability, apiSource),
@@ -39,6 +39,7 @@ const CSP = `const directives: Directives = {
 
 test("the production CSP in vite.config.ts is unchanged by the QR", () => {
   // I5（17ca38f）時点の原文。QR は SVG を DOM に挿すだけで、CSP には何も足さない。変えるときは設計と合わせて更新する。
+  // guardHash は app.html の見張り（t578）だけのハッシュ。ビルドした HTML の値は e2e/start-guard.spec.ts が確かめる。
   // connect-src は、観測と API の origin のビルド設定で決まる。既定（どちらもなし）が ['self'] のままであることは
   // observability/build-config.spec.ts と check-observability-bundle.mjs が確かめる。
   expect(viteConfig).toContain(CSP);

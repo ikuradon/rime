@@ -30,6 +30,8 @@ interface ConfirmationNavigationOptions {
   pendingLanding?: () => URL | undefined;
   diagnostics?: Pick<WorkerDiagnostics, "local">;
   report?: (valid: boolean, job: string | undefined) => void;
+  /** The tap that app.html kept, from the controller of that time. It opens in the document that has just started. */
+  held?: { tap: MessageEvent<unknown>; open: (target: URL) => void };
 }
 
 async function expectedWorker(
@@ -88,7 +90,7 @@ function observeHistory(location: Pick<Location, "href">) {
 export function listenForConfirmationNavigation(
   serviceWorker: NavigationWorkerContainer,
   location: Pick<Location, "origin" | "href" | "assign">,
-  { shared = false, pendingLanding, report, diagnostics }: ConfirmationNavigationOptions = {},
+  { shared = false, pendingLanding, report, diagnostics, held }: ConfirmationNavigationOptions = {},
 ): () => void {
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
@@ -120,7 +122,8 @@ export function listenForConfirmationNavigation(
     } as const;
     if (job !== undefined) diagnostics?.local("confirmation-route-requested", details);
     try {
-      location.assign(target.href);
+      if (data === held?.tap.data) held.open(target);
+      else location.assign(target.href);
     } catch (error) {
       if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
       throw error;
@@ -166,7 +169,7 @@ export function listenForConfirmationNavigation(
     if (target === null) return;
     const worker = await expectedWorker(serviceWorker, scope);
     if (stopped) return;
-    const valid = worker === source && worker.scriptURL === script;
+    const valid = (worker === source || data === held?.tap.data) && worker?.scriptURL === script;
     report?.(valid, parseConfirmQuery(target.searchParams)?.jobId);
     if (valid) move(target, data);
   }
@@ -220,6 +223,7 @@ export function listenForConfirmationNavigation(
     void navigate(event);
   };
   serviceWorker.addEventListener("message", receive);
+  if (held !== undefined) receive(held.tap);
   channel?.addEventListener("message", (event: MessageEvent<unknown>) => {
     void wake(event);
   });
