@@ -2,11 +2,12 @@
 /**
  * t569: Rime started, or a notice opened as a new document, while its web files cannot be reached (docs/architecture.md
  * 5.2). The worker asks the network once. If that fails, or gives no answer within `LIMIT_MS`, it answers with a page of
- * its own that loads the same address anew once the server answers. Every answer of the server, also an error, passes
- * unchanged, and no HTML of Rime is kept (docs/server-storage.md).
+ * its own that loads the same address anew once the server answers. The same page takes the place of a 5xx: Rime's hosts
+ * send no HTML with one, so it is the page of something in front of them (t578). Every other answer passes unchanged, and
+ * no HTML of Rime is kept (docs/server-storage.md).
  *
  * Every start of Rime passes through this file, so it imports nothing, reads no storage and runs before the rest of the
- * worker. All of its own work is done before `respondWith`: a fault in it leaves the answer to the network.
+ * worker. Its page is made before `respondWith`: a fault in that leaves the answer to the network.
  */
 declare const self: ServiceWorkerGlobalScope;
 
@@ -123,10 +124,15 @@ async function answer(
     timer = setTimeout(resolve, LIMIT_MS, instead);
   });
   try {
-    return await Promise.race([
-      preloaded.then((response) => (response instanceof Response ? response : fetch(request))),
+    const response = await Promise.race([
+      preloaded.then((early) => (early instanceof Response ? early : fetch(request))),
       limit,
     ]);
+    if (response === instead || response.status < 500) return response;
+    // Without this WebKit asks for the document once more. Nobody waits for it.
+    void response.body?.cancel().catch(() => {});
+    // With the status of that answer, for whoever looks for the cause.
+    return new Response(instead.body, { status: response.status, headers: instead.headers });
   } catch {
     return instead;
   } finally {
