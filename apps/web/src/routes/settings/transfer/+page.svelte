@@ -4,6 +4,7 @@
   import Icon from "../../../lib/ui/components/Icon.svelte";
   import Steps from "../../../lib/ui/components/Steps.svelte";
   import NotReady from "../../../lib/ui/components/NotReady.svelte";
+  import Starting from "../../../lib/ui/components/Starting.svelte";
   import {
     TRANSFER_DANGER,
     TRANSFER_LIMIT,
@@ -21,7 +22,7 @@
   <p class="small"><a href={resolve("/settings")}>‹ 設定</a></p>
   <h1>nsec の移管について</h1>
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase !== "ready"}
     <NotReady />
   {:else}

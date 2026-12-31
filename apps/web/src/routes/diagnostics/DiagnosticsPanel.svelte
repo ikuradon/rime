@@ -41,6 +41,10 @@
   let failures = $state<string[]>([]);
   let records = $state<string[]>([]);
   let keptRecords = $state<string[]>([]);
+  /** t580: the rows of the last reading that worked and its time. A later one that fails keeps them, and says so. */
+  let lastRows: Awaited<ReturnType<WorkerDiagnostics["read"]>> = [];
+  let lastAt = 0;
+  let old = $state("");
   const output = $derived(
     [
       `アプリの版 ${buildLabel(buildId())}`,
@@ -49,6 +53,7 @@
       ...failures,
       ...journal,
       ...section("記録へまだ写していない、前の画面（UTC）", hiddenPages),
+      ...(old === "" ? [] : ["", old]),
       ...section("失敗と停止の記録（UTC）", keptRecords),
       ...section("記録（UTC）", records),
     ].join("\n"),
@@ -212,6 +217,13 @@
     loading = setInterval(show, 1000);
   }
 
+  function showRows(uncopied: typeof lastRows): void {
+    records = lastRows.filter((row) => !isKept(row)).map((row) => line(row));
+    keptRecords = lastRows.filter((row) => isKept(row)).map((row) => line(row));
+    const copied = new Set(lastRows.map(({ attempt }) => attempt));
+    hiddenPages = uncopied.filter(({ attempt }) => !copied.has(attempt)).map((row) => line(row));
+  }
+
   async function refresh(): Promise<void> {
     if (db === undefined) return;
     const id = ++refreshId;
@@ -219,6 +231,7 @@
     journal = journalLines();
     // t534: 診断のデータベースが応答しなくても出す。読む前に控えを取るので、読む間に写された行も抜けない。
     const uncopied = hiddenPageRows();
+    const startedAt = Date.now();
     hiddenPages = uncopied.map((row) => line(row));
     startLoading(id);
     void (async () => {
@@ -233,26 +246,31 @@
     if (id !== refreshId) return;
     stopLoading();
     journal = journalLines();
+    if (events.status === "fulfilled") {
+      lastRows = events.value;
+      lastAt = startedAt;
+    }
     holderLines = writeMarkLines(
       marks.status === "fulfilled" ? marks.value : [],
-      events.status === "fulfilled" ? events.value : [],
+      lastRows,
       Date.now(),
     );
     if (details.status === "fulfilled") failures = failureLines(details.value);
+    showRows(uncopied);
+    old = "";
     if (events.status === "fulfilled") {
-      records = events.value.filter((row) => !isKept(row)).map((row) => line(row));
-      keptRecords = events.value.filter((row) => isKept(row)).map((row) => line(row));
-      const copied = new Set(events.value.map(({ attempt }) => attempt));
-      hiddenPages = uncopied.filter(({ attempt }) => !copied.has(attempt)).map((row) => line(row));
-      total = events.value.length;
-      status = events.value.length === 0 ? "この端末に記録はありません。" : "";
-    } else {
-      records = [];
-      keptRecords = [];
+      total = lastRows.length;
+      status = total === 0 ? "この端末に記録はありません。" : "";
+      return;
+    }
+    const reason = isStorageStalled(events.reason) ? READ_STALLED_NOTICE : "";
+    if (lastRows.length === 0) {
       total = undefined;
-      status = isStorageStalled(events.reason)
-        ? `この端末の記録を読めませんでした。${READ_STALLED_NOTICE}`
-        : "この端末の記録を読めませんでした。";
+      status = `この端末の記録を読めませんでした。${reason}`;
+    } else {
+      const at = iso(lastAt).slice(0, 19).replace("T", " ");
+      old = `この端末の記録をもう一度読めませんでした。下の記録は、${at}（UTC）に読んだものです。${reason}`;
+      status = old;
     }
   }
 

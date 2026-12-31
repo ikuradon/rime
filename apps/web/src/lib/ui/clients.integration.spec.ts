@@ -9,8 +9,10 @@ import {
   listClients,
   loadPending,
   resumeApprovals,
+  type ClientRow,
   type ClientSettings,
 } from "./clients.ts";
+import { clientStatus } from "./client-view.ts";
 import { stubStorage } from "./flow-support.ts";
 import {
   blockedClient,
@@ -18,6 +20,7 @@ import {
   logFailingConfirm,
   logLosingConfirmResult,
   losingSessionReply,
+  sessionListReplies,
   shownAt,
 } from "./session-support.ts";
 
@@ -34,6 +37,9 @@ beforeEach(stubStorage);
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+const labelOf = (row: ClientRow | undefined) =>
+  row === undefined ? "not listed" : clientStatus(row, false).label;
 
 const stateOf = async (settings: ClientSettings, client: string) =>
   (await listClients(settings)).find((row) => row.client === client);
@@ -148,6 +154,27 @@ test.skipIf(!available)(
     expect(await resumeApprovals(settings)).toBe(1);
     expect(loadPending(settings)).toEqual([]);
     expect((await stateOf(settings, first.key))?.blocked).toBe(false);
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "a list read too early never says that an app must be connected again",
+  async () => {
+    const { owner, settings, client, generation } = await blockedClient(server, 6);
+    await approveClient(settings, client, "unblock", minimal, shownAt(settings, generation));
+    const reading = (...replies: ("early" | "lost")[]) => ({
+      ...settings,
+      api: server.signed(owner.key, sessionListReplies(server, replies)),
+    });
+    // The first list is from before the server had the row of the new connection.
+    const row = await stateOf(reading("early"), client);
+    expect(row?.session?.state).toBe("known");
+    expect(labelOf(row)).toBe("接続中");
+    await expect(listClients(reading("early", "lost"))).rejects.toMatchObject({ code: "network" });
+    // Only a list from after the log can say that there is no row.
+    const missing = await stateOf(reading("early", "early"), client);
+    expect(labelOf(missing)).toBe("つなぎ直しが必要");
   },
   90_000,
 );

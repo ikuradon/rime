@@ -7,7 +7,7 @@
   import { namingNewerRules, openPermissionLog } from "../../lib/sync/index.ts";
   import { isDecryption } from "../../lib/sync/shared-wire.ts";
   import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
-  import { ClientDeferred } from "../../lib/ui/client-settings.ts";
+  import { ClientDeferred, PermissionLogStopped } from "../../lib/ui/client-settings.ts";
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
     approvalFailureText,
@@ -94,6 +94,7 @@
   import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
   import NotReady from "../../lib/ui/components/NotReady.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
   import { OLD_BELOW, READ_STALLED_NOTICE, tellStall } from "../../lib/ui/storage-stall.ts";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
@@ -211,6 +212,11 @@
   let newer = $state(0);
   // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
   let listFailed = $state(false);
+  /**
+   * 許可がまだ届いていないために一覧を読めない文（t549）。追加された端末では帯（`PermissionNotice`）が待っていると言うので
+   * 出さず、届いたら自分で読み直す。
+   */
+  let keysMissing = $state("");
   // 一覧の更新を待つ間に、保存が応答しなくなった。
   let stalled = $state(false);
 
@@ -266,6 +272,7 @@
         return listed;
       });
       listFailed = false;
+      keysMissing = "";
       now = current.api.now();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
@@ -275,7 +282,9 @@
     } catch (cause) {
       if (request !== readSequence) return false;
       listFailed = true;
-      globalError(describeError(cause));
+      const awaited = cause instanceof PermissionLogStopped && cause.reason === "no_epoch_keys";
+      keysMissing = awaited ? describeError(cause) : "";
+      if (!awaited) globalError(describeError(cause));
       return false;
     } finally {
       loaded = true;
@@ -684,6 +693,17 @@
       clearInterval(timer);
       document.removeEventListener("visibilitychange", wake);
     };
+  });
+
+  /** 許可が届いたと帯が確かめたら、開いたままの一覧を読み直す。一度の確かめにつき一回だけ。 */
+  let reloadedFor: ReadonlySet<string> | undefined;
+  $effect(() => {
+    const members = app.publishedMembers;
+    if (keysMissing === "" || busy || members === undefined || members === reloadedFor) return;
+    if (app.permissionDiagnostic !== undefined) return;
+    reloadedFor = members;
+    loaded = false;
+    void untrack(reload);
   });
 
   /**
@@ -1398,7 +1418,7 @@
   {/if}
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase !== "ready"}
     <NotReady />
   {:else}
@@ -1410,6 +1430,9 @@
     <!-- 一覧の上（docs/ui-s6-plan.md 1.4）: 全体の文と、シートを開いていないアプリの操作の通知（短い鍵つき）。 -->
     {#if error && placeOf(errorFrom, boundClient) === "list"}
       <p class="error" role="alert">{prefixed(errorFrom, error)}</p>
+    {/if}
+    {#if keysMissing && app.addedHere === false}
+      <p class="error" role="alert">{keysMissing}</p>
     {/if}
     {#each narrowings as [client, entry] (client)}
       {#if placeOf(client, boundClient) === "list"}
@@ -1473,8 +1496,10 @@
     {:else if !loaded}
       <p role="status">読み込んでいます…</p>
     {:else if rows.length === 0 && listFailed}
-      <!-- 理由は上の文。読めていないので、アプリが無いとは言わない（t568）。 -->
-      <p class="notice" role="status">アプリの一覧を読めませんでした。</p>
+      <!-- 理由は上の文（許可を待っている間は、帯だけ）。読めていないので、アプリが無いとは言わない（t568）。 -->
+      {#if !(keysMissing && app.awaitingPermissions)}
+        <p class="notice" role="status">アプリの一覧を読めませんでした。</p>
+      {/if}
     {:else if rows.length === 0}
       <p class="notice">
         まだアプリはありません。ホームの「アプリをつなぐ」から、bunker URI
@@ -1491,11 +1516,11 @@
           <span class={`badge ${status.tone}`} data-testid="status">
             {#if status.id === "blocked"}<Icon name="x" size="s" />
             {:else if status.id === "connected"}<Icon name="check" size="s" />
-            {:else if status.id === "reauthorize"}<Icon name="warn" size="s" />
-            {:else if status.id === "syncing" || status.id === "logging_out"}<Icon
-                name="refresh"
+            {:else if status.id === "unlinked" || status.id === "reauthorize"}<Icon
+                name="warn"
                 size="s"
               />
+            {:else if status.id === "logging_out"}<Icon name="refresh" size="s" />
             {/if}
             {status.label}
           </span>

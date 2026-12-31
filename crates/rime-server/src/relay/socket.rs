@@ -9,6 +9,7 @@ use super::{
   connections::{Connection, Delivery, SocketQueues},
   protocol::{self, Command},
   rate::TokenBucket,
+  ticket::Ticket,
   warn_overload,
 };
 
@@ -18,6 +19,7 @@ struct Session {
   last_received: Instant,
   has_command: bool,
   rate: MessageRate,
+  ticket: Option<Ticket>,
 }
 
 struct MessageRate {
@@ -44,7 +46,7 @@ impl Session {
     let parts: Vec<&RawValue> = serde_json::from_str(text).unwrap_or_default();
     match (protocol::command(&parts), allowed) {
       (Some(Command::Event(raw)), true) => {
-        let reply = relay.publish(connection.source, raw);
+        let reply = relay.publish(connection.source, self.ticket.as_ref(), raw);
         self.has_command |= reply[2].as_bool() == Some(true);
         Some(reply)
       }
@@ -72,6 +74,7 @@ pub(super) async fn serve(
   mut socket: WebSocket,
   relay: &Relay,
   connection: Connection,
+  ticket: Option<Ticket>,
   mut queues: SocketQueues,
 ) {
   let now = Instant::now();
@@ -83,6 +86,7 @@ pub(super) async fn serve(
       bucket: TokenBucket::new(now, per_second),
       exceeded: false,
     },
+    ticket,
   };
   let idle = relay.config.idle_timeout();
   let handshake_deadline =

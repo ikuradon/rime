@@ -49,7 +49,9 @@ test("on the devices page with kits: counts them and points at this page's add f
   expect(within(sheet).getByText("登録している復旧キット: 2 件")).toBeTruthy();
   expect(within(sheet).queryByText("まだありません")).toBeNull();
   expect(within(sheet).queryByRole("link", { name: "端末のページを開く" })).toBeNull();
-  expect(within(sheet).getByText(/このページの「端末を追加する」/u)).toBeTruthy();
+  expect(
+    within(sheet).getByText(/このシートを閉じて、このページの「端末を追加する」/u),
+  ).toBeTruthy();
   expect(within(sheet).queryByText(/端末のページの「端末を追加する」/u)).toBeNull();
 });
 

@@ -20,19 +20,25 @@
   import { deviceFacts, kitGraceMessage } from "../devices.ts";
   import { describeError } from "../messages.ts";
   import {
+    activeKeys,
     addedAfter,
+    handedOver,
     hasKit,
     liveOthers,
+    otherBrowsers,
     pendingBefore,
     revokedAfter,
     sameDevices,
   } from "../recovery-steps.ts";
   import { LIST_OLD, LIST_READING, ListReading } from "../list-reading.svelte.ts";
-  import { storageWatchdog } from "../storage-stall.ts";
+  import { storageWatchdog, within } from "../storage-stall.ts";
+  import { ignore, sleep } from "../time.ts";
   import { afterStartup } from "../sheet/availability.ts";
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
   import DeviceRevoked from "./DeviceRevoked.svelte";
+  import DiagnosticsLink from "./DiagnosticsLink.svelte";
+  import Starting from "./Starting.svelte";
   import Steps, { type Step, type StepState } from "./Steps.svelte";
 
   const tab = unsupportedReason(globalThis) === "install";
@@ -42,6 +48,10 @@
   /** 保存が応答しない。書き込みは後から済むこともあるので、保存していないとは言わない。 */
   const ANSWER_STALLED =
     "この端末の保存が応答しません。答えを保存できたかは確認できていません。この画面では、このまま次へ進めます。保存できていなければ、次に開いたときにもう一度たずねます。";
+
+  /** 許可が渡ったかを確かめ直す間隔と、一回の確かめを待つ上限。 */
+  const HANDOVER_RETRY_MS = 5000;
+  const HANDOVER_WAIT_MS = 30_000;
 
   /** 保存した答えの読み取り。失効と問いはこれを待たない（読めるまでは、まだ答えていないとみなす）。 */
   let savedAnswer: Promise<RecoveryFollowup | undefined> | undefined;
@@ -72,6 +82,13 @@
   const stale = $derived(reading.stale);
   const kit = $derived(list !== undefined && hasKit(list));
   const current = $derived(answered ? (kit ? 3 : 2) : 1);
+  const added = $derived(list === undefined ? [] : addedAfter(list, self));
+  /** 最後の段で、このタブの後にブラウザが加わった。許可が渡っていれば、残るのはこのタブの端末の失効だけ。 */
+  const joined = $derived(tab && current === 3 && added.length > 0 ? list : undefined);
+  /** 許可が渡ったことを、権限ログを読んで確かめた、有効な端末とキットの組。読めなければ捨てる。 */
+  let verified = $state<string>();
+  /** 確かめた組が、今の一覧の組と同じ。違えば、確かめ直すまで失効を勧めず、名前も出さない。 */
+  const handed = $derived(joined !== undefined && !stale && activeKeys(joined) === verified);
 
   function progress(step: number): StepState {
     return step < current ? "done" : step === current ? "now" : "todo";
@@ -116,6 +133,35 @@
       }
     });
   });
+
+  // このタブの端末の失効は、許可が渡ったと確かめてから勧める（t549）。一覧が新しくなるたびに確かめ直す。
+  $effect(() => {
+    const roster = stale ? undefined : joined;
+    if (roster === undefined) {
+      verified = undefined;
+      return;
+    }
+    const watch = new AbortController();
+    void untrack(() => confirmHandover(roster, watch.signal)).catch(ignore);
+    return () => {
+      watch.abort();
+    };
+  });
+
+  async function confirmHandover(roster: DeviceList, signal: AbortSignal): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop -- One check at a time. */
+    while (!signal.aborted) {
+      const check = app
+        .refreshMembership()
+        .then((members) => members !== undefined && handedOver(roster, self, members));
+      const confirmed = await within(check, HANDOVER_WAIT_MS, false);
+      if (signal.aborted) return;
+      verified = confirmed ? activeKeys(roster) : undefined;
+      if (confirmed) return;
+      await sleep(HANDOVER_RETRY_MS, signal);
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
 
   // ほかに有効な端末もキットも無ければ、たずねることが無い。失効の送信の間（`busy`）は待ち、終わったら改めて見る。
   // 保存に失敗しても繰り返さないよう、一つの一覧につき一度だけ試す（その後は「ほかにはない」か、次の一覧で）。
@@ -227,13 +273,14 @@
 </script>
 
 {#if app.phase === "loading"}
-  <p role="status">{app.loadingMessage}</p>
+  <Starting />
 {:else if app.phase === "revoked"}
   <DeviceRevoked />
 {:else if app.phase !== "ready" || list === undefined}
   <p class="error" role="alert">
     {LIST_UNREAD}{app.phase === "failed" ? app.failure : ""}
   </p>
+  {#if app.phase === "failed"}<DiagnosticsLink />{/if}
   <div class="actions">
     <button type="button" onclick={() => location.reload()}>もう一度読む</button>
   </div>
@@ -347,12 +394,28 @@
       </p>
     </section>
   {:else if tab}
-    {#if addedAfter(list, self)}
+    {#if joined !== undefined && !handed}
+      <section aria-labelledby="rest-title">
+        <h2 class="section" id="rest-title">このタブを開いたままにしてください</h2>
+        <p role="status">
+          ほかの有効な端末とキットのすべてに、アプリの許可が渡ったことを、まだ確かめられていません。確かめられるまで、このタブを閉じず、このタブの端末を失効させないでください。先に失効させると、許可を渡せる端末が無くなることがあります。
+        </p>
+      </section>
+    {:else if joined !== undefined}
       <section aria-labelledby="rest-title">
         <h2 class="section" id="rest-title">このタブの端末を失効させてください</h2>
         <p>
-          ホーム画面の Rime
-          を開き、「端末」でこのタブの端末（この一覧で「この端末」と出る端末）を失効させると、復旧は終わりです。
+          {added
+            .map(({ name }) => `「${name}」`)
+            .join("")}が読めるように、アプリの許可を渡しました。ホーム画面の Rime
+          がこの中にあれば、それを開き、「アプリの許可が届くのを待っています」と出ていなければ、「端末」でこのタブの端末（このタブの「端末」で「この端末」と出る端末）を失効させると、復旧は終わりです。
+        </p>
+        <p>
+          ホーム画面の Rime がこの中に無ければ、失効させる前に、このタブから<a
+            href={resolve("/devices?sheet=add")}
+          >
+            端末を追加する
+          </a>でホーム画面の Rime を加えてください。
         </p>
         <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
       </section>
@@ -361,9 +424,21 @@
         <h2 class="section" id="rest-title">ホーム画面の Rime を追加してください</h2>
         <p>
           Safari の共有ボタンから「ホーム画面に追加」を選び、ホーム画面の Rime
-          で「この端末を追加してもらう」を押して招待コードを作ります。そのコードを、このタブの「端末を追加する」に貼り付けてください。
+          で「この端末を追加してもらう」を押して招待コードを作ります。そのコードを、このタブの「端末を追加する」に貼り付けてください。追加した後も、復旧が終わるまで、このタブを閉じないでください。
+        </p>
+        <p>
+          ホーム画面にもう Rime
+          のアイコンがあるときは、追加するときに名前を変えると見分けられます。開くのは、新しく追加したほうです。
         </p>
         <p><a class="button" href={resolve("/devices?sheet=add")}>端末を追加する</a></p>
+        {#if list !== undefined && otherBrowsers(list, self).length > 0}
+          <!-- 前からあるブラウザが今も動くかは分からないので、このタブからは失効を勧めない。開けることが証拠になる。 -->
+          <p>
+            ホーム画面の Rime がもう端末の一覧にあって署名もできるなら、追加は要りません。その Rime
+            の「端末」で、このタブの端末（このタブの「端末」で「この端末」と出る端末）を失効させると、復旧は終わりです。許可が届くのを待っているなら、届くまでこのタブを開いたままにしてください。
+          </p>
+          <p><a href={resolve("/devices")}>端末の一覧で、この端末の名前を確かめる</a></p>
+        {/if}
       </section>
     {/if}
   {:else if app.push === "granted"}

@@ -555,18 +555,24 @@ async function proposedDecision(
   };
 }
 
-function reserveSignature(
+/**
+ * False: the limit is reached. Without an entry in its table nothing is signed, asked or refused: the claim is given
+ * back, and a later push tries again.
+ */
+async function reserveSignature(
   { options, context: { jobs }, identity, job }: Inbound,
   eventKind: number,
   now: number,
-) {
-  return reserveLocalSignature(
+): Promise<boolean> {
+  const reserved = await reserveLocalSignature(
     options.db,
     [jobs.api.origin, options.accountId, jobs.api.signer?.publicKey ?? ""],
     { client: identity.client, eventKind, job: job.job_id },
     now,
     options.jobWriter,
   );
+  if (reserved === "none") throw new NoReply();
+  return reserved === "reserved";
 }
 
 /**

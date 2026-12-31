@@ -1,5 +1,6 @@
+// oxlint-disable import/max-dependencies -- the attempt with its errors, its texts and the real driver's types
 /* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 4.3 の契約 1〜5 の順を一つずつ流す。作り物のアカウントは試行が読む所だけ */
-// oxlint-disable vitest/no-conditional-in-test, vitest/no-conditional-expect, eslint/no-await-in-loop, typescript/unbound-method -- the fake driver decides its terminal like sas-driver.ts; the R1 case walks V0 and V2 in order; env mocks are vi.fn
+// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test, vitest/no-conditional-expect, eslint/no-await-in-loop, typescript/unbound-method -- the fake driver decides its terminal like sas-driver.ts; the R1 case walks V0 and V2 in order; env mocks are vi.fn
 // D1 の照合の試行（docs/ui-s5-plan.md 2 章・8.2 の 1〜4・8〜10・13〜14）。ドライバは作り物で、`run` の呼び出しの中の
 // 同期の view（2.4 の 2）と、`run` の終わり方を試験が決める。
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
@@ -10,6 +11,7 @@ import { RegistrationBusy } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import {
   closedFailure,
+  sheetFailure,
   D1SasAttempt,
   runD1Sas,
   SAS_SETTLE_LIMIT_MS,
@@ -17,6 +19,7 @@ import {
   StopRequested,
   type AttemptEnv,
 } from "./d1-sas-attempt.svelte.ts";
+import { NOT_STARTED_TEXT, NotStarted } from "./not-started.ts";
 import { sasGuard } from "./device-sheets.ts";
 import { attemptAdded, type BrowserOffer } from "./qr-offer.ts";
 import { SasEnded, type SasUi } from "./sas-flow.ts";
@@ -306,6 +309,11 @@ test("closed texts drop the sheet action phrase", () => {
     "この端末で照合を完了できませんでした。登録には進んでいません。最初からやり直してください。",
   );
   expect(closedFailure(new DOMException("x", "AbortError"))).toBeUndefined();
+});
+
+test("a comparison that the browser ended at its start is not an add with an unknown result", () => {
+  expect(sheetFailure(new NotStarted())).toBe(NOT_STARTED_TEXT);
+  expect(closedFailure(new NotStarted())).toBe(NOT_STARTED_TEXT);
 });
 
 test("F2: a terminal before the stop removes the guard and records no stop", async () => {

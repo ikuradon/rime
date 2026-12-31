@@ -66,6 +66,7 @@ struct Worker {
   sender: Option<async_mpsc::Sender<Job>>,
   thread: Option<JoinHandle<()>>,
   known: Arc<crate::nip46::SessionSnapshot>,
+  tickets: Arc<crate::relay::ConnectTickets>,
   job_wakes: Arc<jobs::JobWakes>,
   ready: Arc<AtomicBool>,
   job_protocol: JobProtocol,
@@ -139,6 +140,7 @@ impl Store {
             if ready
               .send(Ok((
                 db.known.clone(),
+                db.tickets.clone(),
                 db.job_wakes.clone(),
                 db.storage.ready(),
               )))
@@ -154,13 +156,14 @@ impl Store {
           }
         }
       })?;
-    let (known, job_wakes, ready) = started
+    let (known, tickets, job_wakes, ready) = started
       .recv()
       .context("SQLite writer failed during startup")??;
     Ok(Self(Arc::new(Worker {
       sender: Some(sender),
       thread: Some(thread),
       known,
+      tickets,
       job_wakes,
       ready,
       job_protocol,
@@ -173,6 +176,10 @@ impl Store {
 
   pub(crate) fn known_clients(&self) -> Arc<crate::nip46::SessionSnapshot> {
     self.0.known.clone()
+  }
+
+  pub(crate) fn connect_tickets(&self) -> Arc<crate::relay::ConnectTickets> {
+    self.0.tickets.clone()
   }
 
   pub(crate) fn job_wakes(&self) -> &jobs::JobWakes {
@@ -287,6 +294,7 @@ pub(crate) struct Database {
   creation_rate: CreationRate,
   enrollment_rounds: enrollments::Rounds,
   known: Arc<crate::nip46::SessionSnapshot>,
+  tickets: Arc<crate::relay::ConnectTickets>,
   job_wakes: Arc<jobs::JobWakes>,
   job_built_in_relay: Option<String>,
   job_protocol: JobProtocol,
@@ -391,6 +399,7 @@ impl Database {
       creation_rate: CreationRate::default(),
       enrollment_rounds: enrollments::Rounds::default(),
       known: Arc::default(),
+      tickets: Arc::default(),
       job_wakes: Arc::default(),
       job_built_in_relay: None,
       job_protocol,
@@ -417,6 +426,7 @@ impl Database {
     db.start_nonce_writer()?;
     db.close_interrupted_job_leases()?;
     db.load_session_snapshot()?;
+    db.load_ticket_key();
     db.update_ready();
     Ok(db)
   }

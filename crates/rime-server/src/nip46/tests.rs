@@ -484,6 +484,32 @@ fn snapshot_rejects_stale_generation_and_drops_known_on_logout_or_block() {
   assert!(!snapshot.is_known(&signer, &client));
 }
 
+/// The relay lets in an app that logged out, but not one that never had a session.
+#[test]
+fn snapshot_tells_a_logged_out_app_from_one_without_a_row() {
+  let snapshot = SessionSnapshot::default();
+  let signer = Keys::generate().public_key();
+  let client = Keys::generate().public_key();
+  let logged_out = |generation| ClientSession {
+    signer_key: Hex32::from_bytes(signer.as_bytes()),
+    client_key: Hex32::from_bytes(client.as_bytes()),
+    state: ClientState::LoggedOut,
+    generation,
+    updated_at: NOW,
+    updated_by: Hex32::from_bytes(&[4; 32]),
+  };
+  // What `change_session` answers when a device ends a session that does not exist.
+  snapshot.apply(&logged_out(0));
+  assert_eq!(snapshot.state(&signer, &client), None);
+  snapshot.apply(&logged_out(2));
+  assert_eq!(
+    snapshot.state(&signer, &client),
+    Some(ClientState::LoggedOut)
+  );
+  snapshot.remove(&[(signer.to_bytes(), client.to_bytes())]);
+  assert_eq!(snapshot.state(&signer, &client), None);
+}
+
 #[tokio::test]
 async fn known_snapshot_reloads_only_approved_clients_after_restart() {
   let files = Files::new();
