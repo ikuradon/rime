@@ -11,7 +11,7 @@
 import { pendingField, type TransactionCensus } from "../storage/index.ts";
 import type { Diagnostic, WorkerDiagnostics } from "./diagnostics.ts";
 
-export type SwEventType = "push" | "notificationclick" | "message" | "activate";
+export type SwEventType = "push" | "notificationclick" | "message";
 
 /** A main-database transaction stuck this long is a hold. */
 export const HOLD_MS = 3_000;

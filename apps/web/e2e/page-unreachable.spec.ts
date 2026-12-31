@@ -24,9 +24,12 @@ const marked = (page: Page) =>
 /** `lost`: 何も届かない。`files`: HTML だけが届く。`navigator.onLine` は、どちらでも真のまま。 */
 async function connection(page: Page) {
   const state: { cut: "lost" | "files" | undefined; loads: number } = { cut: undefined, loads: 0 };
+  // SW を通るので（t569）、`route` には文書の読み込みが来ない。
+  page.on("request", (request) => {
+    if (request.isNavigationRequest()) state.loads += 1;
+  });
   await page.route("**/*", async (route) => {
     const request = route.request();
-    if (request.isNavigationRequest()) state.loads += 1;
     const file = new URL(request.url()).pathname.startsWith("/_app/immutable/nodes/");
     if (state.cut === "lost") await route.abort();
     else if (state.cut === "files" && file && !(await loadedAlready(page, request.url())))

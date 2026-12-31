@@ -33,9 +33,33 @@ async function file(path) {
   }
 }
 
+/**
+ * 文書の読み込みは SW を通るので（t569）、Playwright の `route` では待たせられない。試験は、行き先・待つ時間・状態を
+ * cookie `rime-test-document` に書いて頼む（`sheet-revoke-landing.spec.ts`）。行き先は、`/` のほかは検索部を問わない。
+ *
+ * @param {import("node:http").IncomingMessage} request
+ * @returns {Promise<number | null>} 製品のファイルの代わりに返す状態
+ */
+async function held(request) {
+  const asked = /(?:^|; )rime-test-document=([^;]+)/u.exec(request.headers.cookie ?? "")?.[1];
+  if (asked === undefined || request.headers["sec-fetch-mode"] !== "navigate") return null;
+  const [path = "", wait = "", status = ""] = decodeURIComponent(asked).split(" ");
+  const url = request.url ?? "/";
+  if (url !== path && (path === "/" || !url.startsWith(`${path}?`))) return null;
+  await new Promise((done) => {
+    setTimeout(done, Number(wait));
+  });
+  return status === "" ? null : Number(status);
+}
+
 createServer((request, response) => {
   const { pathname } = new URL(request.url ?? "/", "http://localhost");
   void (async () => {
+    const instead = await held(request);
+    if (instead !== null) {
+      response.writeHead(instead).end();
+      return;
+    }
     const path = (await file(decodeURIComponent(pathname))) ?? join(base, "index.html");
     const body = await readFile(path);
     response.writeHead(200, {
