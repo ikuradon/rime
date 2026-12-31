@@ -10,7 +10,7 @@ mod protocol;
 mod rate;
 mod socket;
 pub(crate) mod source;
-pub(crate) mod ticket;
+mod ticket;
 
 use std::{
   collections::BTreeSet,
@@ -27,11 +27,11 @@ use axum::{
     ConnectInfo, State, WebSocketUpgrade, rejection::ExtensionRejection,
     ws::rejection::WebSocketUpgradeRejection,
   },
-  http::{HeaderMap, StatusCode, header},
+  http::{HeaderMap, StatusCode, Uri, header},
   response::{IntoResponse, Response},
   routing::get,
 };
-use nostr::prelude::{Event, PublicKey};
+use nostr::prelude::{Event, PublicKey, Timestamp};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::mpsc;
 
@@ -43,7 +43,12 @@ pub use self::destination::{PreparedRelays, RelayDestinationPolicy, TooManyRelay
 pub use self::hub::RelayHub;
 pub use self::inbox::RelayRequest;
 pub use self::source::ForwardedHeader;
-use self::{connections::Connections, inbox::Inbox};
+pub use self::ticket::ConnectTickets;
+use self::{
+  connections::Connections,
+  inbox::{Inbox, Sender},
+  ticket::Ticket,
+};
 
 const NIP11_CONTENT_TYPE: &str = "application/nostr+json";
 
@@ -66,6 +71,7 @@ struct Relay {
   signers: Arc<dyn SignerKeys>,
   watched: Option<Arc<hub::SignerSnapshot>>,
   inbox: Option<Inbox>,
+  tickets: Arc<ConnectTickets>,
   rate_disconnects: AtomicU64,
   oversized_external_events: AtomicU64,
 }
@@ -88,6 +94,7 @@ pub(crate) fn routes(
 
 async fn upgrade_or_info(
   State(relay): State<Arc<Relay>>,
+  uri: Uri,
   headers: HeaderMap,
   peer: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
   upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -99,6 +106,7 @@ async fn upgrade_or_info(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
       };
       let source = source::group(addr.ip(), &headers, &relay.config);
+      let ticket = Ticket::from_query(uri.query());
       let (connection, queues) = match relay.connections.connect(source, &relay.config) {
         Ok(connection) => connection,
         Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
@@ -109,7 +117,7 @@ async fn upgrade_or_info(
         .on_upgrade(move |socket| async move {
           let _connected =
             crate::observability::relay_connected(crate::observability::RelayDirection::Inbound);
-          socket::serve(socket, &relay, connection, queues).await;
+          socket::serve(socket, &relay, connection, ticket, queues).await;
         })
     }
     Err(_) if accepts_info(&headers) => relay.info(),
@@ -154,6 +162,7 @@ impl Relay {
       signers,
       watched: None,
       inbox,
+      tickets: Arc::default(),
       rate_disconnects: AtomicU64::new(0),
       oversized_external_events: AtomicU64::new(0),
     }
@@ -164,10 +173,12 @@ impl Relay {
     watched: Arc<hub::SignerSnapshot>,
     requests: mpsc::Sender<RelayRequest>,
     known: Arc<dyn KnownClients>,
+    tickets: Arc<ConnectTickets>,
   ) -> Self {
     let mut relay = Self::new(config, watched.clone(), None);
     relay.inbox = Some(Inbox::new(requests, &relay.config, Some(known)));
     relay.watched = Some(watched);
+    relay.tickets = tickets;
     relay
   }
 
@@ -207,18 +218,23 @@ impl Relay {
       .into_response()
   }
 
-  fn publish(&self, source: IpAddr, raw: &RawValue) -> Value {
+  fn publish(&self, source: IpAddr, ticket: Option<&Ticket>, raw: &RawValue) -> Value {
     let Some(id) = protocol::event_id(raw) else {
       return protocol::notice("invalid: expected an event with a valid ID");
     };
-    match protocol::verified_event(raw).and_then(|event| self.forward(source, event)) {
+    match protocol::verified_event(raw).and_then(|event| self.forward(source, ticket, event)) {
       Ok(()) => json!(["OK", id, true, ""]),
       Err(inbox::DUPLICATE) => json!(["OK", id, true, inbox::DUPLICATE]),
       Err(reason) => json!(["OK", id, false, reason]),
     }
   }
 
-  fn forward(&self, source: IpAddr, event: Event) -> Result<(), &'static str> {
+  fn forward(
+    &self,
+    source: IpAddr,
+    ticket: Option<&Ticket>,
+    event: Event,
+  ) -> Result<(), &'static str> {
     let response = self.signers.contains(&event.pubkey);
     let recipient = protocol::recipient(&event);
     let local_recipient = recipient.filter(|key| self.signers.contains(key));
@@ -233,7 +249,12 @@ impl Relay {
     // tagged. The relay cannot classify encrypted payloads and must avoid feeding
     // locally authored traffic back into the request inbox.
     if !response && let (Some(signer), Some(inbox)) = (local_recipient, &self.inbox) {
-      self.admit(inbox, source, signer, &event, RelayRef::BuiltIn)?;
+      let now = Timestamp::now().as_secs();
+      let sender = Sender {
+        ip: source,
+        ticketed: ticket.is_some_and(|ticket| self.tickets.is_valid(ticket, &signer, now)),
+      };
+      self.admit(inbox, sender, signer, &event, RelayRef::BuiltIn)?;
     }
     self.connections.forward(&event);
     Ok(())
@@ -258,7 +279,7 @@ impl Relay {
   fn admit(
     &self,
     inbox: &Inbox,
-    source: IpAddr,
+    source: impl Into<Sender>,
     signer: PublicKey,
     event: &Arc<Event>,
     relay: RelayRef,

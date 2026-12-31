@@ -62,7 +62,6 @@ if (enabled) {
     ...anchorMarkers,
     ...f2Markers,
     "probeLanding",
-    "v6a",
     "NotificationProbe",
     "notification_probe",
     "probeVariant",
@@ -75,13 +74,7 @@ if (enabled) {
     "probe-landed",
   ];
   for (const [path, body] of contents) {
-    // A CSP digest may contain "v6a" by chance. Scan the rest of the HTML and all other output.
-    const searchable = path.endsWith(".html")
-      ? body.replaceAll(/<meta http-equiv="content-security-policy"[^>]*>/gu, (policy) =>
-          policy.replaceAll(/'sha256-[A-Za-z0-9+/]{43}='/gu, ""),
-        )
-      : body;
-    const marker = markers.find((value) => searchable.includes(value));
+    const marker = markers.find((value) => body.includes(value));
     if (marker !== undefined)
       throw new Error(`check-notification-probe: default build contains ${marker} in ${path}`);
   }

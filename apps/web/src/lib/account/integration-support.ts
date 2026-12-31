@@ -323,6 +323,14 @@ function fixture(
         .run(secondsAgo, Buffer.from(client, "hex"));
       if (result.changes !== 1) throw new Error("No client session for fixture");
     },
+    /** Removes the row of a connection. For a server that is stopped: it reads the rows at its start. */
+    loseClientSession(client: string): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare("DELETE FROM job_client_sessions WHERE client_key = ?")
+        .run(Buffer.from(client, "hex"));
+      if (result.changes !== 1) throw new Error("No client session for fixture");
+    },
     async close(): Promise<void> {
       await stop(server);
       await rm(directory, { recursive: true, force: true });

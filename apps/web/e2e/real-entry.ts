@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- Playwright の試験: ブラウザの中の試しの仕掛けを読む */
 // UI-S2 の本物の入口（ホーム・端末・通知の設定・診断）の試験の共通の手順（docs/ui-sheets.md 6.3 の UI-S2 のゲート）。
 // 試験用のビルドの作り物の起動（`routes/ui-harness/harness-app.ts`）を、`sessionStorage` の設定で選ぶ。
-import { expect, type Locator, type Page } from "@playwright/test";
+import { expect, type JSHandle, type Locator, type Page } from "@playwright/test";
 
 export interface HarnessApp {
   phase: "ready" | "none" | "failed";
@@ -33,20 +33,26 @@ export async function useHarnessApp(page: Page, config: HarnessApp): Promise<voi
   }, JSON.stringify(config));
 }
 
-/** 起動を待たせている（`hold`）とき、試験から起動を終える。 */
-export async function finishBoot(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => void>;
-    hooks["finishBoot"]?.();
-  });
+/**
+ * 試験用のビルドの仕掛け（`rimeUiHarness`）を呼ぶ。仕掛けは、画面とは別に読み込むファイル（`harness-app.ts`）が置く。
+ * 画面が先に出ることがあるので、置かれるまで待つ（t579: 待たずに呼ぶと何も起きず、後の確かめだけが落ちた）。
+ */
+export async function harnessCall(
+  page: Page,
+  name: "finishBoot" | "revoke" | "recordDiagnostic",
+): Promise<void> {
+  const hook = await page.waitForFunction((key) => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as
+      | Record<string, () => unknown>
+      | undefined;
+    return hooks?.[key];
+  }, name);
+  await (hook as JSHandle<() => unknown>).evaluate((run) => run());
 }
 
-/** 試験用のビルドの仕掛け（`rimeUiHarness`）を呼ぶ。 */
-export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic"): Promise<void> {
-  await page.evaluate(async (hook) => {
-    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => unknown>;
-    await hooks[hook]?.();
-  }, name);
+/** 起動を待たせている（`hold`）とき、試験から起動を終える。 */
+export async function finishBoot(page: Page): Promise<void> {
+  await harnessCall(page, "finishBoot");
 }
 
 /** 版 2 の bunker URI の作り物: 署名器に渡った範囲を読む・URI の様子を決める（`harness-connect.ts`）。 */

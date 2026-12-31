@@ -124,7 +124,8 @@ async function lifecycle({ world }) {
 async function cacheHeaders(page) {
   const response = await page.goto(`${webOrigin}/connect`);
   expect(await page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
-  expect(response.fromServiceWorker()).toBe(false);
+  // t569: the worker stands in between and passes the answer of the server on, unchanged.
+  expect(response.fromServiceWorker()).toBe(true);
   expect(response.headers()["cache-control"]).toBe("no-store");
   const [asset] = /\/_app\/immutable\/[^"]+\.js/u.exec(await response.text());
   const files = await Promise.all(

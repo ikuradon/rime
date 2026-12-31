@@ -293,6 +293,7 @@ export async function startServer(protocol, separate = false) {
           )
           .all(),
       latest: (client) => latest.get(client),
+      stateOf: (job) => db.prepare("SELECT state FROM jobs WHERE id = unhex(?)").get(job).state,
       subscribed: (key) =>
         db
           .prepare("SELECT count(*) AS n FROM push_subscriptions WHERE device_key = unhex(?)")

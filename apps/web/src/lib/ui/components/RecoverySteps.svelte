@@ -37,6 +37,8 @@
   import { createSheetController } from "../sheet/controller.svelte.ts";
   import DeviceDetailSheet from "./DeviceDetailSheet.svelte";
   import DeviceRevoked from "./DeviceRevoked.svelte";
+  import DiagnosticsLink from "./DiagnosticsLink.svelte";
+  import Starting from "./Starting.svelte";
   import Steps, { type Step, type StepState } from "./Steps.svelte";
 
   const tab = unsupportedReason(globalThis) === "install";
@@ -271,13 +273,14 @@
 </script>
 
 {#if app.phase === "loading"}
-  <p role="status">{app.loadingMessage}</p>
+  <Starting />
 {:else if app.phase === "revoked"}
   <DeviceRevoked />
 {:else if app.phase !== "ready" || list === undefined}
   <p class="error" role="alert">
     {LIST_UNREAD}{app.phase === "failed" ? app.failure : ""}
   </p>
+  {#if app.phase === "failed"}<DiagnosticsLink />{/if}
   <div class="actions">
     <button type="button" onclick={() => location.reload()}>もう一度読む</button>
   </div>

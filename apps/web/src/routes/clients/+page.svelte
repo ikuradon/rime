@@ -94,6 +94,7 @@
   import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
   import NotReady from "../../lib/ui/components/NotReady.svelte";
+  import Starting from "../../lib/ui/components/Starting.svelte";
   import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
   import { OLD_BELOW, READ_STALLED_NOTICE, tellStall } from "../../lib/ui/storage-stall.ts";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
@@ -1417,7 +1418,7 @@
   {/if}
 
   {#if app.phase === "loading"}
-    <p role="status">{app.loadingMessage}</p>
+    <Starting />
   {:else if app.phase !== "ready"}
     <NotReady />
   {:else}
@@ -1515,11 +1516,11 @@
           <span class={`badge ${status.tone}`} data-testid="status">
             {#if status.id === "blocked"}<Icon name="x" size="s" />
             {:else if status.id === "connected"}<Icon name="check" size="s" />
-            {:else if status.id === "reauthorize"}<Icon name="warn" size="s" />
-            {:else if status.id === "syncing" || status.id === "logging_out"}<Icon
-                name="refresh"
+            {:else if status.id === "unlinked" || status.id === "reauthorize"}<Icon
+                name="warn"
                 size="s"
               />
+            {:else if status.id === "logging_out"}<Icon name="refresh" size="s" />
             {/if}
             {status.label}
           </span>
